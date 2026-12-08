@@ -219,6 +219,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     ) {
       try {
         const st = await window.syncstageDesktop.getLocalServerStatus();
+        if (st?.publicMode && !st.publicUrl) {
+          onNotify('尚未获得公网邀请地址，请在开服设置填写公网 IPv4 或 DDNS。');
+          return;
+        }
         if (st?.publicMode && st?.publicUrl) {
           base = st.publicUrl;
         } else if (st?.lanUrl && !st.lanUrl.includes('127.0.0.1')) {

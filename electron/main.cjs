@@ -478,18 +478,17 @@ function createWindow() {
   // 1. OBS 风格屏幕 / 窗口采集处理器：根据前端弹窗选定的 sourceId 与音频模式精准采集
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
       if (sources.length === 0) {
         callback({});
         return;
       }
       const chosen =
-        (pendingCaptureConfig.sourceId &&
-          sources.find((s) => s.id === pendingCaptureConfig.sourceId)) ||
-        sources[0];
+        pendingCaptureConfig.sourceId ? sources.find((s) => s.id === pendingCaptureConfig.sourceId) : sources[0];
       const audioMode = pendingCaptureConfig.audioMode || 'system';
       pendingCaptureConfig = { sourceId: null, audioMode: 'system_no_self' };
 
+      if (!chosen) { callback({}); return; }
       // window / system_no_self 模式由原生 wasapi-capture.exe 独立采音（彻底消除好友自声回环），此处只采纯视频轨
       if (audioMode === 'none' || audioMode === 'window' || audioMode === 'system_no_self') {
         callback({ video: chosen });
@@ -616,7 +615,7 @@ ipcMain.handle('syncstage:start-wasapi-capture', async (event, opts) => {
   stopWasapiCapture();
   const binPath = resolveWasapiCapturePath();
   if (!binPath) {
-    return { ok: false, error: '未检测到 wasapi-capture.exe，已回退至系统音频采集' };
+    return { ok: false, error: '未检测到 wasapi-capture.exe，无法采集隔离音轨' };
   }
 
   const mode = opts?.mode === 'window' ? 'include' : 'exclude';
@@ -627,6 +626,9 @@ ipcMain.handle('syncstage:start-wasapi-capture', async (event, opts) => {
     const m = /^window:(\d+):/i.exec(srcId);
     if (!m) {
       return { ok: false, error: '所选采集源不是应用窗口，无法按窗口独占采音' };
+    }
+    if (BrowserWindow.getAllWindows().some(win => win.getMediaSourceId() === srcId)) {
+      return { ok: false, error: '所选窗口属于放映厅，请选择游戏窗口或使用「剔除本软件」采音。' };
     }
     args.push('--hwnd', m[1]);
   } else {
@@ -718,7 +720,8 @@ ipcMain.handle('syncstage:open-firewall-ports', async () => {
     `netsh advfirewall firewall delete rule name="SyncStage3D-UDP" >nul 2>&1`,
     `netsh advfirewall firewall add rule name="SyncStage3D-TCP" dir=in action=allow protocol=TCP localport=${webPort},7880,7881`,
     `netsh advfirewall firewall add rule name="SyncStage3D-UDP" dir=in action=allow protocol=UDP localport=7882,3478`,
-  ].join(' & ');
+  ];
+  const rulesCommand = cmds.slice(0, 3).join(' & ') + ' && ' + cmds[3];
 
   try {
     await execFileAsync(
@@ -726,7 +729,7 @@ ipcMain.handle('syncstage:open-firewall-ports', async () => {
       [
         '-NoProfile',
         '-Command',
-        `Start-Process cmd.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '/c ${cmds.replace(/'/g, "''")}'`,
+        `$p = Start-Process cmd.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '/c ${rulesCommand.replace(/'/g, "''")}'; exit $p.ExitCode`,
       ],
       { timeout: 30000, windowsHide: true }
     );
@@ -786,9 +789,19 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
+let pendingPortCleanup = null;
+app.on('before-quit', (event) => {
   stopWasapiCapture();
   localServer.stopSync();
+  if (pendingPortCleanup || localServer.mappedPortEntries.length) {
+    event.preventDefault();
+    if (!pendingPortCleanup) {
+      pendingPortCleanup = localServer.clearPortMappings().finally(() => {
+        pendingPortCleanup = null;
+        app.quit();
+      });
+    }
+  }
 });
 
 app.on('window-all-closed', () => {

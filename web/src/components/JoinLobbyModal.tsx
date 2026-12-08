@@ -1,3 +1,4 @@
+import { normalizeServerAddress } from '../utils/serverAddress';
 import React, { useCallback, useEffect, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
@@ -84,18 +85,6 @@ function getInitialSlot(): EndpointSlot {
     if (urls[saved]) return saved;
   }
   return 'lan';
-}
-
-function normalizeServerAddress(raw: string, slot: EndpointSlot): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  // 友好容错：好友直接粘贴 192.168.1.8:3001 或域名时自动补全协议前缀
-  const looksLocal =
-    /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(trimmed) ||
-    /:\d+$/.test(trimmed);
-  const scheme = slot === 'cloud' && !looksLocal ? 'https://' : looksLocal ? 'http://' : 'https://';
-  return `${scheme}${trimmed}`;
 }
 
 export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated }) => {
@@ -205,6 +194,12 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
   }, [e2eePassphrase]);
 
   const updateCurrentUrl = (val: string) => {
+    const hashAt = val.indexOf('#');
+    if (hashAt >= 0) {
+      const key = new URLSearchParams(val.slice(hashAt + 1)).get('e2ee');
+      if (key) setE2eePassphrase(key);
+      val = val.slice(0, hashAt);
+    }
     setSlotUrls((prev) => {
       const next = { ...prev, [slot]: val };
       localStorage.setItem(`syncstage_url_${slot}`, val);
@@ -231,11 +226,11 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
     setServerReachable('checking');
 
     const timer = window.setTimeout(() => {
-      fetch(`${normalizedServer}/api/health`, { signal: controller.signal })
+      fetch(`${normalizedServer}/api/health`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })
         .then((r) => r.json())
         .then((data) => {
           if (cancelled) return;
-          if (data?.status === 'ok') {
+          if (data?.status === 'ok' && data?.service === 'SyncStage-3D') {
             setServerReachable('ok');
             setHostOnline(Boolean(data.hostOnline));
             setDetectedLan(Boolean(data.clientIsLan));
@@ -325,6 +320,15 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
       setServerRequiresE2ee(false);
       setHealthTick((t) => t + 1);
 
+      if (publicMode && st.external) {
+        setErrorMsg('本机端口由另一份放映厅服务占用。请在那份服务中配置公网，或停止它后用本程序开服。');
+        return;
+      }
+      if (publicMode && (!st.publicUrl || st.upnpReport?.isCgnatSuspected ||
+          st.upnpReport?.failedPorts.includes(`TCP ${st.port}`))) {
+        setErrorMsg(`本机服务已启动。请先核对上方公网地址，并用异网设备访问 /api/health。若已手动转发 TCP ${st.port}，可在下方以房主身份进入。`);
+        return;
+      }
       if (autoEnter) {
         const effectiveNick = nickname.trim() || '房主';
         setNickname(effectiveNick);
@@ -816,7 +820,7 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
               {serverReachable === 'fail' && (
                 <span className="text-rose-400 flex items-center gap-1">
                   <XCircle className="w-3.5 h-3.5" />
-                  {slot === 'lan' && desktopMode ? '本机服务未启动' : '未连通'}
+                  {slot === 'home_wan' ? '房间服务未响应，请核对地址、TCP 端口转发及防火墙' : '房间服务未连通'}
                 </span>
               )}
               {normalizedServer && (

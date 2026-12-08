@@ -7,6 +7,8 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
+    "build:wasapi": "node tools/build-wasapi.cjs",
+    "predist:win": "node tools/build-wasapi.cjs --if-missing",
     "dist:win": "electron-builder --win portable nsis",
     "dist:mac": "electron-builder --mac dmg zip",
     "dist:linux": "electron-builder --linux AppImage",

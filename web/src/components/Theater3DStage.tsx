@@ -117,6 +117,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     myUserId,
     activeSpeakers,
     cameraMode,
+    sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
@@ -129,6 +130,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     myUserId,
     activeSpeakers,
     cameraMode,
+    sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
@@ -703,6 +705,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const animate = (nowPerf: number) => {
       animId = requestAnimationFrame(animate);
+      const backgroundShare = stateRef.current.sharingLocally && (document.hidden || !document.hasFocus());
+      if (backgroundShare && nowPerf - lastFrameTime < 100) return;
       const dt = Math.min(0.05, (nowPerf - lastFrameTime) / 1000);
       lastFrameTime = nowPerf;
       const nowMs = Date.now();
@@ -813,7 +817,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       }
 
       // 每 120ms 低开销采样巨幕左右边缘色彩，平滑驱动影院墙壁漫反射光
-      if (activeVideoEl && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
+      if (!backgroundShare && activeVideoEl && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
         lastSampleAt = nowMs;
         try {
           sampleCtx.drawImage(activeVideoEl, 0, 0, 8, 4);

@@ -241,10 +241,10 @@ class LocalServerManager {
       lanUrl: `http://${primaryLanIp}:${cfg.port}`,
       lanIp: primaryLanIp,
       lanIps,
-      publicMode: Boolean(cfg.publicMode),
+      publicMode: !external && Boolean(cfg.publicMode),
       publicIp: this.detectedPublicIp,
       customPublicHost: cfg.customPublicHost || '',
-      publicUrl,
+      publicUrl: !external && cfg.publicMode ? publicUrl : '',
       upnpReport: this.upnpReport,
       hostPassword: cfg.hostPassword,
       moviesDir: cfg.moviesDir,
@@ -405,6 +405,8 @@ class LocalServerManager {
 
     const cfg = Object.keys(patch).length > 0 ? this.saveConfigPatch(patch) : prevCfg;
 
+    if (modeChanged || (patch.port && patch.port !== prevCfg.port)) await this.clearPortMappings();
+
     if (this.serverProc) {
       if (Object.keys(patch).length > 0 || modeChanged) {
         try {
@@ -457,8 +459,14 @@ class LocalServerManager {
           { port: 7882, protocol: 'UDP', desc: 'LK-UDP' },
           { port: 3478, protocol: 'UDP', desc: 'TURN' },
         ];
-        this.mappedPortEntries = portEntries;
-        this.upnpReport = await mapHomePortsViaUpnp(lanIp, portEntries, publicNodeIp);
+        this.mappedLanIp = lanIp;
+        this.upnpReport = await mapHomePortsViaUpnp(lanIp, portEntries);
+        // The gateway knows its WAN address even when IP lookup services use a proxy.
+        if (isValidPublicIpv4(this.upnpReport.routerWanIp)) {
+          this.detectedPublicIp = this.upnpReport.routerWanIp;
+          if (!cfg.customPublicHost) publicNodeIp = this.detectedPublicIp;
+        }
+        this.mappedPortEntries = portEntries.filter(p => this.upnpReport.mappedPorts.includes(`${p.protocol} ${p.port}`));
       } else {
         this.upnpReport = null;
       }
@@ -557,13 +565,17 @@ class LocalServerManager {
     this.external = false;
   }
 
-  async stop() {
-    this.stopSync();
+  async clearPortMappings() {
     if (this.mappedPortEntries.length > 0) {
       const toClear = [...this.mappedPortEntries];
       this.mappedPortEntries = [];
-      await unmapHomePortsViaUpnp(toClear).catch(() => {});
+      await unmapHomePortsViaUpnp(toClear, this.mappedLanIp).catch(() => {});
     }
+  }
+
+  async stop() {
+    this.stopSync();
+    await this.clearPortMappings();
     this.upnpReport = null;
     await new Promise((r) => setTimeout(r, 250));
     return this.getStatus();

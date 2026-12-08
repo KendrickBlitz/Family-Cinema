@@ -51,6 +51,7 @@ interface ObsScreenShareModalProps {
     fps: number;
     hasAudio: boolean;
     codec?: string;
+    limitation?: string;
   } | null;
 }
 
@@ -247,6 +248,12 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                 ? `正在推送：${screenCaptureInfo.sourceName} (${screenCaptureInfo.width}×${screenCaptureInfo.height} @ ${screenCaptureInfo.fps}fps${screenCaptureInfo.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
                 : '自由选择单个窗口或整块显示器，实时调节 3D 银幕比例裁剪与推流音频增益'}
             </p>
+            {isScreenSharing && screenCaptureInfo?.limitation === 'cpu' && (
+              <p className="text-xs text-amber-300">编码受处理能力限制，可降低投屏分辨率。</p>
+            )}
+            {isScreenSharing && screenCaptureInfo?.limitation === 'bandwidth' && (
+              <p className="text-xs text-amber-300">发送带宽受限，可降低投屏码率或分辨率。</p>
+            )}
           </div>
           <button type="button" onClick={onClose} className="text-zinc-400 hover:text-white">
             <X className="w-5 h-5" />

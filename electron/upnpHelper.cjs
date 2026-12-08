@@ -1,5 +1,9 @@
 const dgram = require('node:dgram');
 const dns = require('node:dns').promises;
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { isIPv4 } = require('node:net');
+const execFileAsync = promisify(execFile);
 const http = require('node:http');
 const https = require('node:https');
 
@@ -17,6 +21,7 @@ function isValidPublicIpv4(ip) {
   if (a === 172 && b >= 16 && b <= 31) return false;
   if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return false;
+  if (a >= 224 || (a === 198 && (b === 18 || b === 19))) return false;
   return true;
 }
 
@@ -68,7 +73,7 @@ async function detectPublicIp() {
   const tasks = endpoints.map(async (u) => {
     const raw = await fetchText(u, 3500);
     const ip = raw.split(/\s+/)[0].trim();
-    if (!IPV4_RE.test(ip)) throw new Error('not ipv4');
+    if (!isValidPublicIpv4(ip)) throw new Error('not public IPv4');
     return ip;
   });
 
@@ -95,7 +100,25 @@ async function resolveHostToIpv4(hostOrIp) {
   }
 }
 
-function discoverIgdLocation(timeoutMs = 2200) {
+async function getWindowsGateway(lanIp) {
+  if (process.platform !== 'win32' || !isIPv4(lanIp)) return '';
+  // route print uses numeric columns for default routes on every Windows locale.
+  try {
+    const { stdout } = await execFileAsync('route.exe', ['print', '-4'], {
+      windowsHide: true, timeout: 2500,
+    });
+    const routes = stdout.split(/\r?\n/).map(line => line.trim().split(/\s+/))
+      .filter(([dest, mask, gateway, iface, metric]) =>
+        dest === '0.0.0.0' && mask === '0.0.0.0' && isIPv4(gateway) &&
+        iface === lanIp && /^\d+$/.test(metric));
+    routes.sort((a, b) => Number(a[4]) - Number(b[4]));
+    return routes[0]?.[2] || '';
+  } catch {
+    return '';
+  }
+}
+
+function discoverIgdLocation(lanIp, destination = '239.255.255.250', timeoutMs = 2500) {
   return new Promise((resolve) => {
     const targets = [
       'urn:schemas-upnp-org:service:WANIPConnection:1',
@@ -119,7 +142,8 @@ function discoverIgdLocation(timeoutMs = 2200) {
       clearTimeout(timer);
       finish(null);
     });
-    sock.on('message', (msg) => {
+    sock.on('message', (msg, peer) => {
+      if (destination !== '239.255.255.250' && peer.address !== destination) return;
       const text = msg.toString('utf8');
       const m = /^LOCATION:\s*(.+)$/im.exec(text);
       if (m && m[1]) {
@@ -128,12 +152,15 @@ function discoverIgdLocation(timeoutMs = 2200) {
       }
     });
 
-    sock.bind(0, () => {
+    sock.bind(0, lanIp || '0.0.0.0', () => {
+      if (lanIp && destination === '239.255.255.250') {
+        try { sock.setMulticastInterface(lanIp); } catch { finish(null); return; }
+      }
       for (const st of targets) {
         const packet = Buffer.from(
           [
             'M-SEARCH * HTTP/1.1',
-            'HOST: 239.255.255.250:1900',
+            `HOST: ${destination}:1900`,
             'MAN: "ssdp:discover"',
             'MX: 2',
             `ST: ${st}`,
@@ -141,7 +168,7 @@ function discoverIgdLocation(timeoutMs = 2200) {
             '',
           ].join('\r\n')
         );
-        sock.send(packet, 0, packet.length, 1900, '239.255.255.250', () => {});
+        sock.send(packet, 0, packet.length, 1900, destination, () => {});
       }
     });
   });
@@ -210,8 +237,8 @@ function sendSoapRequest(controlUrl, serviceType, action, bodyXml, timeoutMs = 2
   });
 }
 
-async function findIgdControl() {
-  const location = await discoverIgdLocation(2200);
+async function discoverControl(lanIp, destination) {
+  const location = await discoverIgdLocation(lanIp, destination);
   if (!location) return null;
   try {
     const xml = await fetchText(location, 2500);
@@ -221,7 +248,14 @@ async function findIgdControl() {
   }
 }
 
-async function mapHomePortsViaUpnp(lanIp, portEntries, detectedPublicIp) {
+async function findIgdControl(lanIp) {
+  const control = await discoverControl(lanIp);
+  if (control) return control;
+  const gateway = await getWindowsGateway(lanIp);
+  return gateway ? discoverControl(lanIp, gateway) : null;
+}
+
+async function mapHomePortsViaUpnp(lanIp, portEntries) {
   const report = {
     supported: false,
     routerWanIp: '',
@@ -231,7 +265,7 @@ async function mapHomePortsViaUpnp(lanIp, portEntries, detectedPublicIp) {
     note: '',
   };
 
-  const igd = await findIgdControl();
+  const igd = await findIgdControl(lanIp);
   if (!igd) {
     report.failedPorts = portEntries.map((p) => `${p.protocol} ${p.port}`);
     report.note = '未发现支持 UPnP 的路由器（可能路由器未开启 UPnP 或处于多层光猫路由下），请在路由器手动添加以下端口转发';
@@ -245,10 +279,7 @@ async function mapHomePortsViaUpnp(lanIp, portEntries, detectedPublicIp) {
     const m = /<NewExternalIPAddress>\s*([^<]+)\s*<\/NewExternalIPAddress>/i.exec(extXml);
     if (m && m[1]) {
       report.routerWanIp = m[1].trim();
-      if (
-        isPrivateOrCgnatIpv4(report.routerWanIp) ||
-        (detectedPublicIp && report.routerWanIp !== detectedPublicIp)
-      ) {
+      if (isPrivateOrCgnatIpv4(report.routerWanIp)) {
         report.isCgnatSuspected = true;
       }
     }
@@ -274,9 +305,9 @@ async function mapHomePortsViaUpnp(lanIp, portEntries, detectedPublicIp) {
   }
 
   if (report.isCgnatSuspected) {
-    report.note = `检测到路由器 WAN 口 IP (${report.routerWanIp}) 与公网 IP (${detectedPublicIp || '未知'}) 不一致，可能是光猫未改桥接或运营商 CGNAT 大内网；若外网连不上请改光猫桥接或联系宽带客服申请公网 IP`;
+    report.note = `检测到路由器 WAN IPv4 (${report.routerWanIp}) 属于非公网地址，可能存在上级 NAT；若外网连不上请改光猫桥接或联系宽带客服申请公网 IP`;
   } else if (report.failedPorts.length === 0) {
-    report.note = `已通过路由器 UPnP 自动打通全部 ${report.mappedPorts.length} 个公网端口！`;
+    report.note = `路由器已接受 ${report.mappedPorts.length} 项端口映射；外网可达性仍需异网设备验证。`;
   } else if (report.mappedPorts.length > 0) {
     report.note = `UPnP 已映射 ${report.mappedPorts.join(', ')}；以下端口需在路由器手动放行：${report.failedPorts.join(', ')}`;
   } else {
@@ -286,8 +317,8 @@ async function mapHomePortsViaUpnp(lanIp, portEntries, detectedPublicIp) {
   return report;
 }
 
-async function unmapHomePortsViaUpnp(portEntries) {
-  const igd = await findIgdControl();
+async function unmapHomePortsViaUpnp(portEntries, lanIp) {
+  const igd = await findIgdControl(lanIp);
   if (!igd) return;
   for (const item of portEntries) {
     try {

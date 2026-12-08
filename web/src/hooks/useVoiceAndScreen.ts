@@ -238,6 +238,7 @@ export function useVoiceAndScreen({
     fps: number;
     hasAudio: boolean;
     codec?: string;
+    limitation?: string;
   } | null>(null);
 
   const [denoiseMode, setDenoiseMode] = useState<DenoiseMode>('rnnoise');
@@ -772,7 +773,7 @@ export function useVoiceAndScreen({
       }
     } else {
       await audioTrack.restartTrack({
-        echoCancellation: mode === 'browser',
+        echoCancellation: true,
         autoGainControl: mode === 'browser',
         noiseSuppression: mode === 'browser',
       });
@@ -831,7 +832,8 @@ export function useVoiceAndScreen({
       let newStream: MediaStream | null = null;
       let replacedOldTracks = false;
       try {
-        let effectiveAudioMode = config.audioMode;
+        const effectiveAudioMode = config.audioMode;
+        let audioNotice: string | undefined;
         const wantsWasapi =
           Boolean(window.syncstageDesktop?.startWasapiCapture) &&
           (effectiveAudioMode === 'window' || effectiveAudioMode === 'system_no_self');
@@ -842,11 +844,7 @@ export function useVoiceAndScreen({
             audioMode: effectiveAudioMode,
           });
           if (wantsWasapi && prep && prep.wasapiAvailable === false) {
-            effectiveAudioMode = 'system';
-            await window.syncstageDesktop.prepareCapture({
-              sourceId: config.sourceId,
-              audioMode: 'system',
-            });
+            return { ok: false, error: '缺少 WASAPI 采音组件。请修复桌面安装，或选择「仅画面无声」继续投屏。' };
           }
         }
 
@@ -914,7 +912,7 @@ export function useVoiceAndScreen({
               maxFramerate: config.fps,
             },
           },
-          videoEncoding: {
+          screenShareEncoding: {
             maxBitrate: targetBitrate,
             maxFramerate: config.fps,
           },
@@ -967,7 +965,7 @@ export function useVoiceAndScreen({
             mixerSource = workletNode;
             hasAudio = true;
           } else {
-            console.warn('WASAPI 进程级采音未就绪:', capRes.error);
+            audioNotice = `当前投屏只有画面。进程采音失败：${capRes.error || '设备不可用'}`;
           }
         }
 
@@ -1079,10 +1077,11 @@ export function useVoiceAndScreen({
                     prev
                       ? {
                           ...prev,
-                          fps: liveFps > 0 ? liveFps : prev.fps,
+                          fps: typeof report.framesPerSecond === 'number' ? liveFps : prev.fps,
                           width: liveW > 0 ? liveW : prev.width,
                           height: liveH > 0 ? liveH : prev.height,
                           codec: liveCodec || prev.codec,
+                          limitation: report.qualityLimitationReason,
                         }
                       : prev
                   );
@@ -1095,7 +1094,7 @@ export function useVoiceAndScreen({
         setIsScreenSharing(true);
         socketRef.current?.emit('room:set_screen_transform', config.transform);
         socketRef.current?.emit('screenshare:announce', { active: true });
-        return { ok: true, notice: codecPlan.fallbackNotice };
+        return { ok: true, notice: [audioNotice, codecPlan.fallbackNotice].filter(Boolean).join(' · ') || undefined };
       } catch (err) {
         if (newStream) {
           newStream.getTracks().forEach((t) => t.stop());
