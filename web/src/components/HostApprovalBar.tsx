@@ -74,6 +74,7 @@ interface HostApprovalBarProps {
     height: number;
     fps: number;
     hasAudio: boolean;
+    codec?: string;
   } | null;
   onOpenScreenShareModal: () => void;
   onAdjustSecondaryOffset: (nextOffset: number) => Promise<void>;
@@ -823,7 +824,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             >
               <MonitorUp className="w-3.5 h-3.5" />
               {isScreenSharing
-                ? `投屏导播 (${screenCaptureInfo?.height || 1080}p${screenCaptureInfo?.fps || 60})`
+                ? `投屏导播 (${screenCaptureInfo?.height || 1080}p${screenCaptureInfo?.fps || 60}${screenCaptureInfo?.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
                 : 'OBS 投屏'}
             </button>
           )}

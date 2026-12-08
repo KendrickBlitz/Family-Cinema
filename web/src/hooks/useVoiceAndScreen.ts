@@ -25,6 +25,10 @@ import {
   type TheaterMember,
 } from '../types';
 import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
+import {
+  probeVideoCodecCapabilities,
+  resolvePublishVideoCodec,
+} from '../utils/codecCapabilities';
 
 // 零延迟立体声 48kHz Float32 PCM 环形缓冲 AudioWorklet（用于接收 Electron wasapi-capture.exe 进程级无回环音频）
 const WASAPI_PCM_WORKLET_CODE = `
@@ -233,6 +237,7 @@ export function useVoiceAndScreen({
     height: number;
     fps: number;
     hasAudio: boolean;
+    codec?: string;
   } | null>(null);
 
   const [denoiseMode, setDenoiseMode] = useState<DenoiseMode>('rnnoise');
@@ -811,11 +816,17 @@ export function useVoiceAndScreen({
    * OBS 风格高级投屏：支持指定屏幕/窗口采集、分辨率/FPS/码率/内容提示、推流前独立音量增益+防爆音限幅+实时电平表
    */
   const startScreenShare = useCallback(
-    async (config: ScreenSharePublishConfig): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      config: ScreenSharePublishConfig
+    ): Promise<{ ok: boolean; error?: string; notice?: string }> => {
       const room = roomRef.current;
       if (!room || !connected) {
         return { ok: false, error: 'LiveKit 音视频引擎未连接，请确认服务器已开启 LiveKit (端口 7880)' };
       }
+
+      const e2eeOn = Boolean(e2eePassphrase);
+      const codecCaps = await probeVideoCodecCapabilities(e2eeOn);
+      const codecPlan = resolvePublishVideoCodec(config.videoCodec || 'h264', codecCaps, e2eeOn);
 
       let newStream: MediaStream | null = null;
       let replacedOldTracks = false;
@@ -890,20 +901,21 @@ export function useVoiceAndScreen({
         };
 
         publishedScreenVideoTrackRef.current = videoTrack;
-        // 优先启用 GPU 硬件 H.264 编码（相对默认软件 VP8 可大幅降低 CPU 占用并稳住 60fps），并保留 VP8 兼容备份
+        // 三层兼容保障：按本机 GPU 探测结果选定主编码器（H.264 / H.265 / AV1 / VP9），并附带 backupCodec（H.264/VP8）按需双轨回退防老设备黑屏
+        const targetBitrate = Math.max(1500, config.maxBitrateKbps) * 1000;
         const videoPub = await room.localParticipant.publishTrack(videoTrack, {
           source: Track.Source.ScreenShare,
           simulcast: false,
-          videoCodec: 'h264',
+          videoCodec: codecPlan.primary,
           backupCodec: {
-            codec: 'vp8',
+            codec: codecPlan.backup,
             encoding: {
-              maxBitrate: Math.max(1500, config.maxBitrateKbps) * 1000,
+              maxBitrate: targetBitrate,
               maxFramerate: config.fps,
             },
           },
           videoEncoding: {
-            maxBitrate: Math.max(1500, config.maxBitrateKbps) * 1000,
+            maxBitrate: targetBitrate,
             maxFramerate: config.fps,
           },
           degradationPreference:
@@ -1040,9 +1052,10 @@ export function useVoiceAndScreen({
           height: settings.height || targetRes.height,
           fps: Math.round(settings.frameRate || config.fps),
           hasAudio,
+          codec: codecPlan.primary.toUpperCase(),
         });
 
-        // 每 2 秒读取真实 WebRTC 出站编码帧率，实时反映实际推流 FPS
+        // 每 2 秒读取真实 WebRTC 出站编码帧率与实际协商编码格式（H265/AV1/H264/VP9/VP8）
         statsTimerRef.current = window.setInterval(async () => {
           try {
             const sender = videoPub?.track?.sender;
@@ -1053,14 +1066,23 @@ export function useVoiceAndScreen({
                 const liveFps = Math.round(Number(report.framesPerSecond || 0));
                 const liveW = Number(report.frameWidth || 0);
                 const liveH = Number(report.frameHeight || 0);
-                if (liveFps > 0) {
+                let liveCodec: string | undefined;
+                if (report.codecId) {
+                  const codecReport = stats.get(report.codecId) as { mimeType?: string } | undefined;
+                  if (codecReport?.mimeType) {
+                    const parts = codecReport.mimeType.split('/');
+                    if (parts[1]) liveCodec = parts[1].toUpperCase();
+                  }
+                }
+                if (liveFps > 0 || liveCodec) {
                   setScreenCaptureInfo((prev) =>
                     prev
                       ? {
                           ...prev,
-                          fps: liveFps,
+                          fps: liveFps > 0 ? liveFps : prev.fps,
                           width: liveW > 0 ? liveW : prev.width,
                           height: liveH > 0 ? liveH : prev.height,
+                          codec: liveCodec || prev.codec,
                         }
                       : prev
                   );
@@ -1073,7 +1095,7 @@ export function useVoiceAndScreen({
         setIsScreenSharing(true);
         socketRef.current?.emit('room:set_screen_transform', config.transform);
         socketRef.current?.emit('screenshare:announce', { active: true });
-        return { ok: true };
+        return { ok: true, notice: codecPlan.fallbackNotice };
       } catch (err) {
         if (newStream) {
           newStream.getTracks().forEach((t) => t.stop());
@@ -1087,7 +1109,7 @@ export function useVoiceAndScreen({
         };
       }
     },
-    [connected, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
+    [connected, e2eePassphrase, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
   );
 
   const setScreenAudioGain = useCallback(

@@ -54,6 +54,7 @@ export interface CaptureSourceItem {
 }
 
 export type ScreenShareAudioMode = 'window' | 'system_no_self' | 'system' | 'none';
+export type ScreenShareVideoCodec = 'auto' | 'h264' | 'h265' | 'av1' | 'vp9';
 
 export interface ScreenSharePublishConfig {
   sourceId: string | null;
@@ -62,6 +63,7 @@ export interface ScreenSharePublishConfig {
   fps: 15 | 30 | 60;
   maxBitrateKbps: number;
   contentHint: 'motion' | 'detail';
+  videoCodec: ScreenShareVideoCodec;
   audioMode: ScreenShareAudioMode;
   audioGain: number;
   audioMuted: boolean;

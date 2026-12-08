@@ -18,18 +18,27 @@ import {
   type ScreenAspectMode,
   type ScreenShareAudioMode,
   type ScreenSharePublishConfig,
+  type ScreenShareVideoCodec,
   type ScreenTransformConfig,
 } from '../types';
+import {
+  probeVideoCodecCapabilities,
+  type CodecCapabilityMap,
+} from '../utils/codecCapabilities';
 
 interface ObsScreenShareModalProps {
   open: boolean;
   onClose: () => void;
   isScreenSharing: boolean;
   livekitConnected: boolean;
+  e2eeActive: boolean;
   currentTransform: ScreenTransformConfig;
   onUpdateTransform: (next: ScreenTransformConfig) => void;
-  onStartShare: (cfg: ScreenSharePublishConfig) => Promise<{ ok: boolean; error?: string }>;
+  onStartShare: (
+    cfg: ScreenSharePublishConfig
+  ) => Promise<{ ok: boolean; error?: string; notice?: string }>;
   onStopShare: () => Promise<void>;
+  onNotify?: (msg: string) => void;
   screenAudioGain: number;
   onChangeScreenAudioGain: (gain: number) => void;
   screenAudioMuted: boolean;
@@ -41,6 +50,7 @@ interface ObsScreenShareModalProps {
     height: number;
     fps: number;
     hasAudio: boolean;
+    codec?: string;
   } | null;
 }
 
@@ -105,10 +115,12 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   onClose,
   isScreenSharing,
   livekitConnected,
+  e2eeActive,
   currentTransform,
   onUpdateTransform,
   onStartShare,
   onStopShare,
+  onNotify,
   screenAudioGain,
   onChangeScreenAudioGain,
   screenAudioMuted,
@@ -129,6 +141,12 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const [fps, setFps] = useState<15 | 30 | 60>(60);
   const [maxBitrateKbps, setMaxBitrateKbps] = useState<number>(8000);
   const [contentHint, setContentHint] = useState<'motion' | 'detail'>('motion');
+  const [videoCodec, setVideoCodec] = useState<ScreenShareVideoCodec>(() => {
+    const saved = localStorage.getItem('syncstage_share_codec') as ScreenShareVideoCodec | null;
+    if (saved && ['auto', 'h264', 'h265', 'av1', 'vp9'].includes(saved)) return saved;
+    return 'h264';
+  });
+  const [codecCaps, setCodecCaps] = useState<CodecCapabilityMap | null>(null);
   const [audioMode, setAudioMode] = useState<ScreenShareAudioMode>(() =>
     isDesktop ? 'system_no_self' : 'system'
   );
@@ -140,6 +158,17 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   useEffect(() => {
     setTransform(currentTransform);
   }, [currentTransform, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    probeVideoCodecCapabilities(e2eeActive).then((caps) => {
+      if (!cancelled) setCodecCaps(caps);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, e2eeActive]);
 
   const loadSources = useCallback(async () => {
     if (!window.syncstageDesktop?.listCaptureSources) return;
@@ -187,6 +216,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
         fps,
         maxBitrateKbps,
         contentHint,
+        videoCodec,
         audioMode,
         audioGain: screenAudioGain,
         audioMuted: screenAudioMuted,
@@ -195,6 +225,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
       if (!res.ok) {
         setErrorMsg(res.error || '启动投屏失败');
       } else {
+        if (res.notice) onNotify?.(res.notice);
         onClose();
       }
     } finally {
@@ -213,7 +244,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             </h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
               {isScreenSharing && screenCaptureInfo
-                ? `正在推送：${screenCaptureInfo.sourceName} (${screenCaptureInfo.width}×${screenCaptureInfo.height} @ ${screenCaptureInfo.fps}fps)`
+                ? `正在推送：${screenCaptureInfo.sourceName} (${screenCaptureInfo.width}×${screenCaptureInfo.height} @ ${screenCaptureInfo.fps}fps${screenCaptureInfo.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
                 : '自由选择单个窗口或整块显示器，实时调节 3D 银幕比例裁剪与推流音频增益'}
             </p>
           </div>
@@ -403,6 +434,58 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                   <option value={12000}>12 Mbps</option>
                 </select>
               </div>
+            </div>
+
+            {/* 视频编码器选择（硬件能力自动探测 + LiveKit backupCodec 自动双轨兼容老设备） */}
+            <div className="pt-1 border-t border-zinc-800/80 space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <label className="text-zinc-300 font-medium">视频编码器 (含 H.264 自动兼容备份)</label>
+                {codecCaps && videoCodec !== 'auto' && (
+                  <span
+                    className={`text-[10px] font-medium ${
+                      codecCaps[videoCodec].e2eeBlocked || !codecCaps[videoCodec].webrtcSend
+                        ? 'text-rose-300'
+                        : codecCaps[videoCodec].hardwareEncode
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {codecCaps[videoCodec].badge}
+                  </span>
+                )}
+              </div>
+              <select
+                value={videoCodec}
+                onChange={(e) => {
+                  const v = e.target.value as ScreenShareVideoCodec;
+                  setVideoCodec(v);
+                  try {
+                    localStorage.setItem('syncstage_share_codec', v);
+                  } catch {}
+                }}
+                className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1 text-[11px] text-white"
+              >
+                <option value="h264">
+                  H.264（默认最稳 · 全显卡硬编）{codecCaps ? ` · ${codecCaps.h264.badge}` : ''}
+                </option>
+                <option value="h265" disabled={Boolean(codecCaps && !codecCaps.h265.selectable)}>
+                  H.265 / HEVC（省流 30% · 支持 E2EE）{codecCaps ? ` · ${codecCaps.h265.badge}` : ''}
+                </option>
+                <option value="av1" disabled={Boolean(codecCaps && !codecCaps.av1.selectable)}>
+                  AV1（极省流 40% · 需40系/Arc硬编）{codecCaps ? ` · ${codecCaps.av1.badge}` : ''}
+                </option>
+                <option value="auto">
+                  自动优选（有 H.265 硬编则用 H.265，否则 H.264）
+                </option>
+                <option value="vp9" disabled={Boolean(codecCaps && !codecCaps.vp9.selectable)}>
+                  VP9（备用开源编码）{codecCaps ? ` · ${codecCaps.vp9.badge}` : ''}
+                </option>
+              </select>
+              <p className="text-[10px] text-zinc-400 leading-relaxed">
+                {codecCaps && videoCodec !== 'auto'
+                  ? codecCaps[videoCodec].note
+                  : '启用 H.265 / AV1 时自动挂载 H.264 备份轨：若房间内有老设备不支持解码，LiveKit 将自动向其下发 H.264，绝不黑屏。'}
+              </p>
             </div>
           </div>
 

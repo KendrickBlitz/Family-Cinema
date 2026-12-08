@@ -717,10 +717,12 @@ export default function App() {
         onClose={() => setShowObsModal(false)}
         isScreenSharing={voice.isScreenSharing}
         livekitConnected={voice.connected}
+        e2eeActive={Boolean(e2eePassphrase)}
         currentTransform={roomState?.screenTransform || DEFAULT_SCREEN_TRANSFORM}
         onUpdateTransform={handleUpdateScreenTransform}
         onStartShare={voice.startScreenShare}
         onStopShare={voice.stopScreenShare}
+        onNotify={showToast}
         screenAudioGain={voice.screenAudioGain}
         onChangeScreenAudioGain={voice.setScreenAudioGain}
         screenAudioMuted={voice.screenAudioMuted}

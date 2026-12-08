@@ -5,12 +5,17 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { LocalServerManager } = require('./localServer.cjs');
 
-// 高帧率 60fps 投屏防后台降频开关：切到游戏/播放器窗口时绝不将 SyncStage 渲染与编码降为 5~10fps
+// 高帧率 60fps 投屏防后台降频 + GPU 硬件 H.264 / H.265 (HEVC) / AV1 编解码加速开关
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch(
+  'enable-features',
+  'WebRtcAllowH265Send,WebRtcAllowH265Receive,PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport'
+);
 
 const execFileAsync = promisify(execFile);
 
