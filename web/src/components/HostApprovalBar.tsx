@@ -41,6 +41,7 @@ import type {
   StreamMode,
   TheaterCameraMode,
 } from '../types';
+import type { LiveTimeshiftState } from '../hooks/useSyncPlayer';
 import { computeE2eeFingerprint, encryptJsonPayload } from '../utils/e2eeCrypto';
 
 interface HostApprovalBarProps {
@@ -55,8 +56,13 @@ interface HostApprovalBarProps {
   driftMs: number;
   currentMediaTime: number;
   mediaDuration: number;
+  liveTimeshift: LiveTimeshiftState;
   wanEgressMbps: number;
   onSyncNow: () => void;
+  onSyncAllLatest: () => void;
+  onSeekLiveLocal: (targetSec: number) => void;
+  onToggleLocalLivePause: () => void;
+  onJumpLiveSelf: () => void;
   cameraMode: TheaterCameraMode;
   onChangeCameraMode: (mode: TheaterCameraMode) => void;
   isFullscreen: boolean;
@@ -115,8 +121,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   driftMs,
   currentMediaTime,
   mediaDuration,
+  liveTimeshift,
   wanEgressMbps,
   onSyncNow,
+  onSyncAllLatest,
+  onSeekLiveLocal,
+  onToggleLocalLivePause,
+  onJumpLiveSelf,
   cameraMode,
   onChangeCameraMode,
   isFullscreen,
@@ -166,6 +177,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [selectedWanProfile, setSelectedWanProfile] = useState<NasWanProfile>('wan_4m');
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
+  const [liveSeekDraft, setLiveSeekDraft] = useState<number | null>(null);
 
   const prevKnockCount = useRef(0);
 
@@ -480,20 +492,42 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
   const isVodOrNas =
     roomState?.sourceMode === 'nas_movie' ||
-    (roomState?.sourceMode === 'direct_stream' && roomState.mode === 'vod');
+    (roomState?.sourceMode === 'direct_stream' &&
+      roomState.mode === 'vod' &&
+      Boolean(roomState.streamUrl));
+  const isLiveDirectStream =
+    roomState?.sourceMode === 'direct_stream' &&
+    roomState.mode === 'live' &&
+    Boolean(roomState.streamUrl);
   const totalDuration = roomState?.nasMovie?.durationSec || mediaDuration || 0;
   const displayedTime = seekDraft !== null ? seekDraft : currentMediaTime;
   const commitSeek = (val: number) => {
+    const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration, val) : val);
     setSeekDraft(null);
     socket?.emit('player:control', {
-      mediaTime: val,
+      mediaTime: clamped,
       isPlaying: roomState?.isPlaying ?? true,
     });
   };
 
+  const liveWindowStart = liveTimeshift.windowStart;
+  const liveWindowEnd = liveTimeshift.windowEnd;
+  const liveSpan = Math.max(0, liveWindowEnd - liveWindowStart);
+  const liveSliderVal =
+    liveSeekDraft !== null
+      ? Math.max(liveWindowStart, Math.min(liveWindowEnd, liveSeekDraft))
+      : Math.max(liveWindowStart, Math.min(liveWindowEnd, liveTimeshift.currentTime));
+  const liveBehindSec =
+    liveSpan > 0 ? Math.max(0, liveWindowEnd - liveSliderVal) : liveTimeshift.behindLiveSec;
+  const commitLiveSeek = (val: number) => {
+    setLiveSeekDraft(null);
+    onSeekLiveLocal(val);
+  };
+
   return (
     <>
-      <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
+      <header className="relative z-30 flex flex-col border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
+        <div className="flex flex-wrap items-center justify-between gap-2 w-full">
         {/* 左侧：信号源、E2EE 盲中继护盾与带宽状态 */}
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {e2eePassphrase ? (
@@ -563,15 +597,28 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             (roomState?.streamUrl || roomState?.nasMovie) && (
               <button
                 type="button"
-                onClick={onSyncNow}
+                onClick={isLiveDirectStream ? onSyncAllLatest : onSyncNow}
+                title={
+                  isLiveDirectStream
+                    ? '点击刷新：所有人立即同步至最新实时直播画面'
+                    : '点击立即校准本机播放进度'
+                }
                 className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-2 py-1 text-xs text-zinc-300 transition"
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    Math.abs(driftMs) < 350 ? 'bg-emerald-400' : 'bg-amber-400'
+                    isLiveDirectStream && liveTimeshift.isTimeshifting
+                      ? 'bg-amber-400'
+                      : Math.abs(driftMs) < 350
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400'
                   }`}
                 />
-                <span>{(driftMs / 1000).toFixed(2)}s</span>
+                <span>
+                  {isLiveDirectStream && liveTimeshift.isTimeshifting
+                    ? `回播 -${Math.round(liveTimeshift.behindLiveSec)}s`
+                    : `${(driftMs / 1000).toFixed(2)}s`}
+                </span>
                 <RefreshCw className="w-3 h-3 text-zinc-400" />
               </button>
             )}
@@ -624,43 +671,6 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             </div>
           )}
 
-          {isHost && isVodOrNas && (
-            <div className="hidden xl:flex items-center gap-2 rounded-xl bg-zinc-900 border border-zinc-800 px-2.5 py-1 text-xs">
-              <button
-                type="button"
-                onClick={() =>
-                  socket?.emit('player:control', { isPlaying: !roomState?.isPlaying })
-                }
-                className="text-zinc-200 hover:text-white"
-              >
-                {roomState?.isPlaying ? (
-                  <Pause className="w-3.5 h-3.5" />
-                ) : (
-                  <Play className="w-3.5 h-3.5" />
-                )}
-              </button>
-              {totalDuration > 0 && (
-                <>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.floor(totalDuration)}
-                    value={Math.min(Math.floor(totalDuration), Math.floor(displayedTime))}
-                    onChange={(e) => setSeekDraft(Number(e.target.value))}
-                    onMouseUp={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
-                    onTouchEnd={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
-                    onKeyUp={(e) => {
-                      if (seekDraft !== null) commitSeek(seekDraft);
-                    }}
-                    className="w-24"
-                  />
-                  <span className="text-[11px] text-zinc-400 tabular-nums">
-                    {formatDuration(displayedTime)} / {formatDuration(totalDuration)}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
         </div>
 
         {/* 中部：三视角切换 */}
@@ -836,6 +846,202 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             <LogOut className="w-3.5 h-3.5" />
           </button>
         </div>
+        </div>
+
+        {/* 第二行：独立通栏长进度条（点播/NAS 精细微调 + 直播本地回播 & 一键刷新全员最新） */}
+        {isVodOrNas && (
+          <div className="flex items-center gap-2.5 w-full mt-2 pt-2 border-t border-zinc-800/70 text-xs">
+            {isHost ? (
+              <button
+                type="button"
+                onClick={() =>
+                  socket?.emit('player:control', { isPlaying: !roomState?.isPlaying })
+                }
+                title={roomState?.isPlaying ? '暂停全员播放' : '继续全员播放'}
+                className="inline-flex items-center justify-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 p-1.5 text-zinc-100 transition shrink-0"
+              >
+                {roomState?.isPlaying ? (
+                  <Pause className="w-3.5 h-3.5" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 shrink-0">
+                {roomState?.isPlaying ? (
+                  <>
+                    <Play className="w-3 h-3 text-emerald-400" /> 播放中
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3 h-3 text-amber-400" /> 已暂停
+                  </>
+                )}
+              </span>
+            )}
+
+            {isHost && totalDuration > 0 && (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => commitSeek(displayedTime - 5)}
+                  title="快退 5 秒"
+                  className="rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
+                >
+                  -5s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => commitSeek(displayedTime + 5)}
+                  title="快进 5 秒"
+                  className="rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
+                >
+                  +5s
+                </button>
+              </div>
+            )}
+
+            <span className="text-[11px] font-mono text-zinc-200 tabular-nums shrink-0 min-w-[44px] text-right">
+              {formatDuration(displayedTime)}
+            </span>
+
+            {totalDuration > 0 ? (
+              <input
+                type="range"
+                min={0}
+                max={totalDuration}
+                step={totalDuration <= 300 ? 0.5 : 1}
+                disabled={!isHost}
+                value={Math.min(totalDuration, Math.max(0, displayedTime))}
+                onChange={(e) => {
+                  if (!isHost) return;
+                  setSeekDraft(Number(e.target.value));
+                }}
+                onPointerUp={(e) => {
+                  if (!isHost) return;
+                  commitSeek(Number((e.target as HTMLInputElement).value));
+                }}
+                onKeyUp={() => {
+                  if (!isHost) return;
+                  if (seekDraft !== null) commitSeek(seekDraft);
+                }}
+                onBlur={() => {
+                  if (!isHost) return;
+                  if (seekDraft !== null) commitSeek(seekDraft);
+                }}
+                className={`flex-1 min-w-0 h-2 rounded-lg accent-sky-500 ${
+                  isHost ? 'cursor-pointer' : 'cursor-default opacity-80'
+                }`}
+              />
+            ) : (
+              <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                <div className="h-full w-1/3 bg-sky-600/60 animate-pulse rounded-full" />
+              </div>
+            )}
+
+            <span className="text-[11px] font-mono text-zinc-400 tabular-nums shrink-0 min-w-[44px]">
+              {totalDuration > 0 ? formatDuration(totalDuration) : '--:--'}
+            </span>
+          </div>
+        )}
+
+        {isLiveDirectStream && (
+          <div className="flex items-center gap-2.5 w-full mt-2 pt-2 border-t border-zinc-800/70 text-xs">
+            <button
+              type="button"
+              onClick={onToggleLocalLivePause}
+              title={liveTimeshift.localPaused ? '继续本机回播' : '暂停本机画面（不影响他人）'}
+              className="inline-flex items-center justify-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 p-1.5 text-zinc-100 transition shrink-0"
+            >
+              {liveTimeshift.localPaused ? (
+                <Play className="w-3.5 h-3.5 text-amber-300" />
+              ) : (
+                <Pause className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={liveSpan < 2}
+                onClick={() => onSeekLiveLocal(liveSliderVal - 10)}
+                title="本机回看 10 秒"
+                className="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
+              >
+                -10s
+              </button>
+              <button
+                type="button"
+                disabled={liveSpan < 2}
+                onClick={() => onSeekLiveLocal(liveSliderVal + 10)}
+                title="本机快进 10 秒"
+                className="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
+              >
+                +10s
+              </button>
+            </div>
+
+            {liveTimeshift.isTimeshifting ? (
+              <button
+                type="button"
+                onClick={onJumpLiveSelf}
+                title="当前正在本机回播，点击仅让自己回到实时直播"
+                className="inline-flex items-center gap-1 rounded-full bg-amber-950/80 hover:bg-amber-900 border border-amber-500/70 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200 shrink-0 transition"
+              >
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                <span>回播 -{formatDuration(liveBehindSec)}</span>
+                <span className="text-[10px] text-amber-300/80 underline ml-0.5">回实时</span>
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-950/60 border border-emerald-700/60 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 shrink-0">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                直播实时
+              </span>
+            )}
+
+            {liveSpan >= 1 ? (
+              <input
+                type="range"
+                min={liveWindowStart}
+                max={liveWindowEnd}
+                step={0.5}
+                value={liveSliderVal}
+                onChange={(e) => setLiveSeekDraft(Number(e.target.value))}
+                onPointerUp={(e) => commitLiveSeek(Number((e.target as HTMLInputElement).value))}
+                onKeyUp={() => {
+                  if (liveSeekDraft !== null) commitLiveSeek(liveSeekDraft);
+                }}
+                onBlur={() => {
+                  if (liveSeekDraft !== null) commitLiveSeek(liveSeekDraft);
+                }}
+                title="可自由拖动本机回看已缓存的直播画面（不影响他人）"
+                className={`flex-1 min-w-0 h-2 rounded-lg cursor-pointer ${
+                  liveTimeshift.isTimeshifting ? 'accent-amber-500' : 'accent-emerald-500'
+                }`}
+              />
+            ) : (
+              <div className="flex-1 flex items-center gap-2 min-w-0">
+                <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                  <div className="h-full w-full bg-emerald-500/70 rounded-full" />
+                </div>
+              </div>
+            )}
+
+            <span className="text-[11px] font-mono text-zinc-400 tabular-nums shrink-0">
+              {liveSpan >= 2 ? `可回播 ${formatDuration(liveSpan)}` : '缓存中...'}
+            </span>
+
+            <button
+              type="button"
+              onClick={onSyncAllLatest}
+              title="刷新并通知房间内所有人一起跳到最新实时直播画面"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 px-2.5 py-1 text-[11px] font-semibold text-white shrink-0 transition shadow"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>刷新全员最新</span>
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}

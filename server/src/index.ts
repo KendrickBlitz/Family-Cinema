@@ -653,6 +653,7 @@ async function main() {
 
   const lastSoundAt = new Map<string, number>();
   const lastReactAt = new Map<string, number>();
+  const lastSyncAllAt = new Map<string, number>();
 
   io.on('connection', (socket) => {
     const session = socket.data.session as ApprovedSession;
@@ -845,6 +846,22 @@ async function main() {
         io.emit('room:state', snapshotNow());
       }
     );
+
+    // 全员刷新同步至最新直播实时画面（退出所有人的本地回播状态并跳至直播最新前沿）
+    socket.on('player:sync_all_live', () => {
+      const snap = snapshotNow();
+      if (snap.sourceMode === 'webrtc_screenshare') return;
+      if (snap.sourceMode === 'direct_stream' && !snap.streamUrl) return;
+      const now = Date.now();
+      const prev = lastSyncAllAt.get(session.userId) || 0;
+      if (session.role !== 'host' && now - prev < 3000) return;
+      lastSyncAllAt.set(session.userId, now);
+      io.emit('player:force_live_edge', {
+        triggeredBy: session.nickname,
+        role: session.role,
+        serverTime: now,
+      });
+    });
 
     socket.on('screenshare:announce', (payload: { active: boolean }) => {
       if (!session.canScreenShare && session.role !== 'host') return;

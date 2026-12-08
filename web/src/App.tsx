@@ -213,6 +213,9 @@ export default function App() {
     isSomeoneSpeaking: voice.isSomeoneSpeaking,
   });
 
+  const syncPlayerRef = useRef(syncPlayer);
+  syncPlayerRef.current = syncPlayer;
+
   useEffect(() => {
     if (!auth) return;
 
@@ -287,6 +290,11 @@ export default function App() {
 
     sock.on('sound:catalog_updated', (d: { sounds: SoundItem[] }) => {
       if (Array.isArray(d?.sounds)) hydrateEncryptedSoundList(d.sounds);
+    });
+
+    sock.on('player:force_live_edge', (d: { triggeredBy?: string }) => {
+      syncPlayerRef.current.jumpToLiveEdge(true);
+      showToast(`🔄 ${d?.triggeredBy || '成员'} 已刷新全员画面至最新实时进度`);
     });
 
     // 播放音效（若是客户端 E2EE 加密上传的 .enc 密文文件，拉取到内存解密后通过临时 Blob 播放）
@@ -664,8 +672,13 @@ export default function App() {
         driftMs={syncPlayer.driftMs}
         currentMediaTime={syncPlayer.currentMediaTime}
         mediaDuration={syncPlayer.mediaDuration}
+        liveTimeshift={syncPlayer.liveTimeshift}
         wanEgressMbps={wanEgressMbps}
         onSyncNow={() => syncPlayer.syncNow(true)}
+        onSyncAllLatest={() => socket?.emit('player:sync_all_live')}
+        onSeekLiveLocal={syncPlayer.seekLiveLocal}
+        onToggleLocalLivePause={syncPlayer.toggleLocalLivePause}
+        onJumpLiveSelf={() => syncPlayer.jumpToLiveEdge(true)}
         cameraMode={cameraMode}
         onChangeCameraMode={setCameraMode}
         isFullscreen={isFullscreen}
