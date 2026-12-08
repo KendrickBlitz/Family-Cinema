@@ -14,6 +14,7 @@ import {
   MonitorUp,
   Radio,
   Lock,
+  Trash2,
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
@@ -113,9 +114,36 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   const [uploadCategory, setUploadCategory] = useState<SoundCategory>('meme');
   const [uploadEmoji, setUploadEmoji] = useState('🔊');
   const [uploading, setUploading] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingSoundId, setDeletingSoundId] = useState<string | null>(null);
+  const [sfxNotice, setSfxNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const confirmDeleteTimerRef = useRef<number | null>(null);
+  const sfxNoticeTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastNonZeroSfxRef = useRef<number>(0.35);
   if (sfxVolume > 0) lastNonZeroSfxRef.current = sfxVolume;
+
+  useEffect(() => {
+    return () => {
+      if (confirmDeleteTimerRef.current) window.clearTimeout(confirmDeleteTimerRef.current);
+      if (sfxNoticeTimerRef.current) window.clearTimeout(sfxNoticeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'sfx') {
+      setConfirmDeleteId(null);
+    }
+  }, [activeTab]);
+
+  const showSfxNotice = (type: 'ok' | 'err', text: string) => {
+    setSfxNotice({ type, text });
+    if (sfxNoticeTimerRef.current) window.clearTimeout(sfxNoticeTimerRef.current);
+    sfxNoticeTimerRef.current = window.setTimeout(() => {
+      setSfxNotice(null);
+      sfxNoticeTimerRef.current = null;
+    }, 3500);
+  };
 
   const [recordingClip, setRecordingClip] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -186,15 +214,60 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
         form.append('file', file);
       }
 
-      await fetch(`${serverUrl}/api/sounds/upload`, {
+      const res = await fetch(`${serverUrl}/api/sounds/upload`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        showSfxNotice('err', errData?.error || '音频上传失败，请检查文件格式或大小');
+        return;
+      }
       setUploadName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
+      showSfxNotice('ok', `已上传自定义音效「${cleanName}」`);
+    } catch {
+      showSfxNotice('err', '网络异常，上传自定义音效失败');
     } finally {
       setUploading(false);
+    }
+  };
+
+  // 删除已上传的自定义音效（二次点击确认防误触）
+  const handleDeleteSound = async (s: SoundItem) => {
+    if (deletingSoundId) return;
+    if (confirmDeleteId !== s.id) {
+      setConfirmDeleteId(s.id);
+      if (confirmDeleteTimerRef.current) window.clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = window.setTimeout(() => {
+        setConfirmDeleteId((cur) => (cur === s.id ? null : cur));
+        confirmDeleteTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+
+    if (confirmDeleteTimerRef.current) {
+      window.clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = null;
+    }
+    setConfirmDeleteId(null);
+    setDeletingSoundId(s.id);
+    try {
+      const res = await fetch(`${serverUrl}/api/sounds/${encodeURIComponent(s.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        showSfxNotice('err', errData?.error || '删除自定义音效失败');
+        return;
+      }
+      showSfxNotice('ok', `已删除自定义音效「${s.name}」`);
+    } catch {
+      showSfxNotice('err', '网络异常，删除自定义音效失败');
+    } finally {
+      setDeletingSoundId(null);
     }
   };
 
@@ -767,42 +840,90 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2">
-              {filteredSounds.map((s) => (
-                <div
-                  key={s.id}
-                  className="group relative flex flex-col justify-between rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 p-2.5 transition"
-                >
-                  <button
-                    type="button"
-                    onClick={() => socket?.emit('sound:trigger', { soundId: s.id })}
-                    className="text-left"
-                  >
-                    <div className="text-lg mb-0.5">{s.emoji}</div>
-                    <div className="font-semibold text-zinc-100 truncate">{s.name}</div>
-                    <div className="text-[10px] text-zinc-500">
-                      {s.builtin
-                        ? '内置道具'
-                        : `${s.encrypted ? '🔒 E2EE 密文 · ' : ''}${s.uploadedBy || '好友'}`}
-                    </div>
-                  </button>
+            {sfxNotice && (
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                  sfxNotice.type === 'err'
+                    ? 'border-rose-700/80 bg-rose-950/60 text-rose-200'
+                    : 'border-emerald-700/70 bg-emerald-950/50 text-emerald-200'
+                }`}
+              >
+                {sfxNotice.text}
+              </div>
+            )}
 
-                  {user.role === 'host' && s.category === 'bgm' && (
+            <div className="grid grid-cols-2 gap-2">
+              {filteredSounds.map((s) => {
+                const canDelete =
+                  !s.builtin &&
+                  (user.role === 'host' ||
+                    (Boolean(s.uploadedByUserId) && s.uploadedByUserId === user.userId));
+                const isConfirming = confirmDeleteId === s.id;
+                const isDeleting = deletingSoundId === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    className="group relative flex flex-col justify-between rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 p-2.5 transition"
+                  >
+                    {canDelete && (
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteSound(s);
+                        }}
+                        title={isConfirming ? '再次点击确认删除该自定义音效' : '删除该自定义音效'}
+                        className={`absolute top-1.5 right-1.5 z-10 flex items-center gap-0.5 rounded-md border transition disabled:opacity-50 ${
+                          isConfirming
+                            ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white px-1.5 py-0.5 text-[10px] font-semibold shadow'
+                            : 'bg-zinc-950/80 border-zinc-700/80 text-zinc-400 hover:text-rose-300 hover:border-rose-500/70 hover:bg-rose-950/80 p-1 opacity-80 group-hover:opacity-100'
+                        }`}
+                      >
+                        {isDeleting ? (
+                          <span className="px-1 text-[10px]">...</span>
+                        ) : isConfirming ? (
+                          <span>确认删除</span>
+                        ) : (
+                          <Trash2 className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() =>
-                        socket?.emit('bgm:set', {
-                          soundId: roomState?.bgmTrack?.soundId === s.id ? null : s.id,
-                          isPlaying: true,
-                        })
-                      }
-                      className="mt-1.5 rounded bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 py-0.5 text-[10px]"
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        socket?.emit('sound:trigger', { soundId: s.id });
+                      }}
+                      className={`text-left ${canDelete ? 'pr-6' : ''}`}
                     >
-                      {roomState?.bgmTrack?.soundId === s.id ? '停止中场 BGM' : '设为全场 BGM'}
+                      <div className="text-lg mb-0.5">{s.emoji}</div>
+                      <div className="font-semibold text-zinc-100 truncate">{s.name}</div>
+                      <div className="text-[10px] text-zinc-500 truncate">
+                        {s.builtin
+                          ? '内置道具'
+                          : `${s.encrypted ? '🔒 E2EE 密文 · ' : ''}${s.uploadedBy || '好友'}`}
+                      </div>
                     </button>
-                  )}
-                </div>
-              ))}
+
+                    {user.role === 'host' && s.category === 'bgm' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          socket?.emit('bgm:set', {
+                            soundId: roomState?.bgmTrack?.soundId === s.id ? null : s.id,
+                            isPlaying: true,
+                          })
+                        }
+                        className="mt-1.5 rounded bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 py-0.5 text-[10px]"
+                      >
+                        {roomState?.bgmTrack?.soundId === s.id ? '停止中场 BGM' : '设为全场 BGM'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <form

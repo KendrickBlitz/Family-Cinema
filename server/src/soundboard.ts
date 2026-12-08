@@ -19,6 +19,7 @@ export interface SoundItem {
   encryptedMeta?: string;
   mimeType?: string;
   uploadedBy?: string;
+  uploadedByUserId?: string;
   createdAt?: number;
 }
 
@@ -261,6 +262,11 @@ export class SoundboardStore {
     }
   }
 
+  async getById(id: string): Promise<SoundItem | undefined> {
+    const items = await this.list();
+    return items.find((i) => i.id === id);
+  }
+
   private async saveList(items: SoundItem[]) {
     await fs.writeFile(this.metaPath, JSON.stringify(items, null, 2), 'utf-8');
   }
@@ -271,6 +277,7 @@ export class SoundboardStore {
     category: SoundCategory;
     emoji: string;
     uploadedBy: string;
+    uploadedByUserId?: string;
     encrypted?: boolean;
     encryptedMeta?: string;
     mimeType?: string;
@@ -293,6 +300,7 @@ export class SoundboardStore {
         encryptedMeta: params.encryptedMeta || '',
         mimeType: params.mimeType || 'audio/webm',
         uploadedBy: params.uploadedBy,
+        uploadedByUserId: params.uploadedByUserId,
         createdAt: Date.now(),
       };
       const items = await this.list();
@@ -325,6 +333,7 @@ export class SoundboardStore {
       builtin: false,
       encrypted: false,
       uploadedBy: params.uploadedBy,
+      uploadedByUserId: params.uploadedByUserId,
       createdAt: Date.now(),
     };
 

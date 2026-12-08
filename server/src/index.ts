@@ -525,6 +525,7 @@ async function main() {
         category,
         emoji,
         uploadedBy: session.nickname,
+        uploadedByUserId: session.userId,
         encrypted: isEncrypted,
         encryptedMeta: fields.encryptedMeta || '',
         mimeType: fields.mimeType || 'audio/webm',
@@ -540,12 +541,29 @@ async function main() {
   app.delete<{ Params: { id: string } }>('/api/sounds/:id', async (req, reply) => {
     const session = verifyRequestSession(req, reply);
     if (!session) return;
-    if (session.role !== 'host') {
-      return reply.code(403).send({ error: '仅房主可删除自定义音频' });
+    const target = await soundStore.getById(req.params.id);
+    if (!target) {
+      return reply.code(404).send({ error: '未找到该自定义音频' });
     }
-    const ok = await soundStore.remove(req.params.id);
-    if (ok) io.emit('sound:catalog_updated', { sounds: await soundStore.list() });
-    return { ok };
+    if (target.builtin) {
+      return reply.code(400).send({ error: '内置默认音效不可删除' });
+    }
+    const isUploader = Boolean(
+      target.uploadedByUserId && target.uploadedByUserId === session.userId
+    );
+    if (session.role !== 'host' && !isUploader) {
+      return reply.code(403).send({ error: '仅房主或上传者本人可删除该自定义音频' });
+    }
+    const ok = await soundStore.remove(target.id);
+    if (!ok) {
+      return reply.code(404).send({ error: '删除音频失败或已被移除' });
+    }
+    if (snapshotNow().bgmTrack?.soundId === target.id) {
+      roomStore.setBgm(null);
+      io.emit('room:state', snapshotNow());
+    }
+    io.emit('sound:catalog_updated', { sounds: await soundStore.list() });
+    return { ok: true, deletedId: target.id };
   });
 
   // ==================== Socket.IO 双命名空间 + 零知识盲转发 ====================

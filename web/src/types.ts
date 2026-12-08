@@ -250,6 +250,7 @@ export interface SoundItem {
   encryptedMeta?: string;
   mimeType?: string;
   uploadedBy?: string;
+  uploadedByUserId?: string;
 }
 
 export interface SoundPlayEvent {
