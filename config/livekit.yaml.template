@@ -1,0 +1,28 @@
+port: 7880
+bind_addresses:
+  - ""
+
+rtc:
+  # 单端口 UDP 7882 复用：无论局域网千兆直通还是家宽小人数直连，仅占用 1 个 UDP 端口，彻底规避高位多端口 PCDN 风控
+  udp_port: 7882
+  tcp_port: 7881
+__RTC_IP_CONFIG__
+  enable_loopback_candidate: false
+  congestion_control:
+    enabled: true
+
+turn:
+  enabled: true
+  udp_port: 3478
+
+keys:
+  __LIVEKIT_API_KEY__: "__LIVEKIT_API_SECRET__"
+
+room:
+  auto_create: true
+  empty_timeout: 600
+  max_participants: 35
+
+logging:
+  level: info
+  json: false

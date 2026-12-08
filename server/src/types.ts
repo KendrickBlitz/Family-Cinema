@@ -1,0 +1,123 @@
+export type StreamMode = 'vod' | 'live';
+export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
+export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
+export type TheaterReactionType = 'cheer' | 'oooh' | 'clap' | 'nooo' | 'fireworks';
+export type SoundCategory = 'meme' | 'cheer' | 'boo' | 'custom' | 'bgm';
+export type ScreenAspectMode = 'contain' | 'cover' | 'stretch' | '16:9' | '21:9' | '4:3';
+
+export interface ScreenTransformConfig {
+  aspectMode: ScreenAspectMode;
+  cropTop: number;
+  cropBottom: number;
+  cropLeft: number;
+  cropRight: number;
+}
+
+export interface SecondaryPipConfig {
+  enabled: boolean;
+  corner: 'br' | 'bl' | 'tr' | 'tl';
+  scale: number;
+  cropTop: number;
+  cropBottom: number;
+  cropLeft: number;
+  cropRight: number;
+}
+
+export interface FanAvatar {
+  jacketColor: string;
+  hairStyle: number;
+  accessory: 'none' | 'cap' | 'glasses' | 'headband';
+  glowstickColor: string;
+  badgeText: string;
+}
+
+export interface KnockRequestItem {
+  knockId: string;
+  lobbySocketId: string;
+  nickname: string;
+  note: string;
+  avatar: FanAvatar;
+  ipMasked: string;
+  isLan: boolean;
+  requestedAt: number;
+}
+
+export interface ApprovedSession {
+  sessionId: string;
+  userId: string;
+  nickname: string;
+  role: 'host' | 'viewer';
+  canScreenShare: boolean;
+  isLan: boolean;
+  avatar: FanAvatar;
+  activeSocketId: string | null;
+  disconnectedAt: number | null;
+}
+
+export interface TheaterMember {
+  userId: string;
+  nickname: string;
+  role: 'host' | 'viewer';
+  canScreenShare: boolean;
+  isLan: boolean;
+  seatId: number | null;
+  driftMs: number;
+  avatar: FanAvatar;
+}
+
+export interface SecondaryAudioStream {
+  streamUrl: string;
+  streamTitle: string;
+  referer?: string;
+  offsetSec: number;
+  pip?: SecondaryPipConfig;
+}
+
+export interface ActiveNasMovieState {
+  ticket: string;
+  filename: string;
+  durationSec: number;
+  wanProfile: NasWanProfile;
+  needsRemux: boolean;
+  hasSubtitle: boolean;
+  audioTrackIndex: number;
+}
+
+export interface RoomStateSnapshot {
+  deployMode: string;
+  e2eeRequired: boolean;
+  homeUploadLimitMbps: number;
+  wanEgressMbps: number;
+  activeWanStreams: number;
+  sourceMode: ScreenSourceMode;
+  screenSharerIdentity: string | null;
+  screenSharerName: string | null;
+  streamUrl: string;
+  streamTitle: string;
+  mode: StreamMode;
+  referer?: string;
+  // 零知识端到端加密信封：开启 E2EE 时 streamUrl/streamTitle/referer/secondaryStream 在服务端均为空或占位符，真实内容仅存于此 AES-256-GCM 密文中
+  encryptedMediaEnvelope?: string | null;
+  nasMovie: ActiveNasMovieState | null;
+  secondaryStream: SecondaryAudioStream | null;
+  screenTransform: ScreenTransformConfig;
+  isPlaying: boolean;
+  baseMediaTime: number;
+  baseServerTime: number;
+  playbackRate: number;
+  targetLiveLatencySec: number;
+  curtainOpen: boolean;
+  propsMuted: boolean;
+  bgmTrack: {
+    soundId: string;
+    name: string;
+    url: string;
+    encrypted?: boolean;
+    encryptedMeta?: string;
+    mimeType?: string;
+    isPlaying: boolean;
+    startedAt: number;
+  } | null;
+  serverNow: number;
+  members: TheaterMember[];
+}

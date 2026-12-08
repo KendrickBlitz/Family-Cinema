@@ -1,0 +1,55 @@
+{
+    email __ACME_EMAIL__
+    # 允许局域网 IP 访问时自动签发内部自签名 HTTPS 证书（确保内网无域名也能启用麦克风、RNNoise 与投屏）
+    auto_https disable_redirects
+}
+
+(syncstage_routes) {
+    encode gzip zstd
+
+    @cors_preflight method OPTIONS
+    handle @cors_preflight {
+        header Access-Control-Allow-Origin "*"
+        header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS, HEAD"
+        header Access-Control-Allow-Headers "Authorization, Content-Type, Range"
+        header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges"
+        respond "" 204
+    }
+
+    handle_path /livekit/* {
+        reverse_proxy host.docker.internal:7880
+    }
+
+    handle /socket.io/* {
+        reverse_proxy syncstage-server:3001
+    }
+
+    handle /api/* {
+        header Access-Control-Allow-Origin "*"
+        header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges"
+        reverse_proxy syncstage-server:3001 {
+            flush_interval -1
+        }
+    }
+
+    handle /uploads/* {
+        header Access-Control-Allow-Origin "*"
+        reverse_proxy syncstage-server:3001
+    }
+
+    handle {
+        header {
+            Content-Security-Policy "default-src 'self' https: http: data: blob: wss: ws:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src * data: blob:; img-src * data: blob:; connect-src * data: blob:;"
+        }
+        reverse_proxy syncstage-web:80
+    }
+}
+
+# 1. 公网域名入口（当配置了真实域名且 80/443 可达时自动申请公网证书；非标端口或无域名时见下方内网/通用回退入口）
+__DOMAIN_BLOCK__
+
+# 2. 家庭局域网 IP / 本地直连 HTTPS 入口（支持 https://192.168.x.x:端口 免走云服务器直连）
+https://__LAN_IP__, https://localhost, https://127.0.0.1 {
+    tls internal
+    import syncstage_routes
+}

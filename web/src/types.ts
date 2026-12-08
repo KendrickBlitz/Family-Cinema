@@ -1,0 +1,283 @@
+export type StreamMode = 'vod' | 'live';
+export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
+export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
+export type TheaterCameraMode = 'seat' | 'focus' | 'overview';
+export type TheaterReactionType = 'cheer' | 'oooh' | 'clap' | 'nooo' | 'fireworks';
+export type SoundCategory = 'meme' | 'cheer' | 'boo' | 'custom' | 'bgm';
+export type DenoiseMode = 'rnnoise' | 'browser' | 'off';
+export type ScreenAspectMode = 'contain' | 'cover' | 'stretch' | '16:9' | '21:9' | '4:3';
+
+export interface ScreenTransformConfig {
+  aspectMode: ScreenAspectMode;
+  cropTop: number;
+  cropBottom: number;
+  cropLeft: number;
+  cropRight: number;
+}
+
+export const DEFAULT_SCREEN_TRANSFORM: ScreenTransformConfig = {
+  aspectMode: 'contain',
+  cropTop: 0,
+  cropBottom: 0,
+  cropLeft: 0,
+  cropRight: 0,
+};
+
+export interface SecondaryPipConfig {
+  enabled: boolean;
+  corner: 'br' | 'bl' | 'tr' | 'tl';
+  scale: number;
+  cropTop: number;
+  cropBottom: number;
+  cropLeft: number;
+  cropRight: number;
+}
+
+export interface CaptureSourceItem {
+  id: string;
+  name: string;
+  kind: 'screen' | 'window';
+  displayId: string;
+  thumbnailDataUrl: string;
+  appIconDataUrl: string;
+}
+
+export interface ScreenSharePublishConfig {
+  sourceId: string | null;
+  sourceName: string;
+  resolution: '720p' | '1080p' | '1440p';
+  fps: 15 | 30 | 60;
+  maxBitrateKbps: number;
+  contentHint: 'motion' | 'detail';
+  audioMode: 'system' | 'none';
+  audioGain: number;
+  audioMuted: boolean;
+  transform: ScreenTransformConfig;
+}
+
+export interface ResolvedStreamOption {
+  id: string;
+  label: string;
+  url: string;
+  protocol: 'hls' | 'flv' | 'mp4' | 'other';
+  width?: number;
+  height?: number;
+  fps?: number;
+  tbrKbps?: number;
+  referer?: string;
+  userAgent?: string;
+  lineName?: string;
+}
+
+export interface ResolvedStreamResult {
+  platform: string;
+  title: string;
+  author?: string;
+  isLive: boolean;
+  originalUrl: string;
+  referer?: string;
+  options: ResolvedStreamOption[];
+  warning?: string;
+}
+
+export interface FanAvatar {
+  jacketColor: string;
+  hairStyle: number;
+  accessory: 'none' | 'cap' | 'glasses' | 'headband';
+  glowstickColor: string;
+  badgeText: string;
+}
+
+export interface AuthUser {
+  userId: string;
+  nickname: string;
+  role: 'host' | 'viewer';
+  canScreenShare: boolean;
+  isLan?: boolean;
+  avatar: FanAvatar;
+}
+
+export interface AuthSessionBundle {
+  serverUrl: string;
+  token: string;
+  user: AuthUser;
+  livekitUrl: string;
+  livekitToken: string;
+  // 仅驻留本地内存、绝不发往服务器的零知识端到端密钥暗语
+  e2eePassphrase: string;
+}
+
+export interface KnockRequestItem {
+  knockId: string;
+  lobbySocketId: string;
+  nickname: string;
+  note: string;
+  avatar: FanAvatar;
+  ipMasked: string;
+  isLan: boolean;
+  requestedAt: number;
+}
+
+export interface TheaterMember {
+  userId: string;
+  nickname: string;
+  role: 'host' | 'viewer';
+  canScreenShare: boolean;
+  isLan: boolean;
+  seatId: number | null;
+  driftMs: number;
+  avatar: FanAvatar;
+}
+
+export interface SecondaryAudioStream {
+  streamUrl: string;
+  streamTitle: string;
+  referer?: string;
+  offsetSec: number;
+  pip?: SecondaryPipConfig;
+}
+
+export interface EncryptedMediaClearPayload {
+  streamUrl: string;
+  streamTitle: string;
+  referer?: string;
+  secondaryStream: SecondaryAudioStream | null;
+}
+
+export interface ActiveNasMovieState {
+  ticket: string;
+  filename: string;
+  durationSec: number;
+  wanProfile: NasWanProfile;
+  needsRemux: boolean;
+  hasSubtitle: boolean;
+  audioTrackIndex: number;
+}
+
+export interface NasEntryItem {
+  name: string;
+  relPath: string;
+  isDir: boolean;
+  sizeBytes: number;
+  ext: string;
+  hasExternalSub: boolean;
+}
+
+export interface ProbedMediaInfo {
+  relPath: string;
+  filename: string;
+  sizeBytes: number;
+  durationSec: number;
+  videoCodec: string;
+  audioTracks: Array<{ index: number; codec: string; language?: string; title?: string }>;
+  embeddedSubCount: number;
+  externalSubRelPath: string | null;
+  needsAudioRemux: boolean;
+}
+
+export interface RoomStateSnapshot {
+  deployMode: string;
+  e2eeRequired: boolean;
+  homeUploadLimitMbps: number;
+  wanEgressMbps: number;
+  activeWanStreams: number;
+  sourceMode: ScreenSourceMode;
+  screenSharerIdentity: string | null;
+  screenSharerName: string | null;
+  streamUrl: string;
+  streamTitle: string;
+  mode: StreamMode;
+  referer?: string;
+  encryptedMediaEnvelope?: string | null;
+  nasMovie: ActiveNasMovieState | null;
+  secondaryStream: SecondaryAudioStream | null;
+  screenTransform?: ScreenTransformConfig;
+  isPlaying: boolean;
+  baseMediaTime: number;
+  baseServerTime: number;
+  playbackRate: number;
+  targetLiveLatencySec: number;
+  curtainOpen: boolean;
+  propsMuted: boolean;
+  bgmTrack: {
+    soundId: string;
+    name: string;
+    url: string;
+    encrypted?: boolean;
+    encryptedMeta?: string;
+    mimeType?: string;
+    isPlaying: boolean;
+    startedAt: number;
+  } | null;
+  serverNow: number;
+  members: TheaterMember[];
+}
+
+export interface ChatMessageItem {
+  id: string;
+  userId: string;
+  nickname: string;
+  role: 'host' | 'viewer';
+  text: string;
+  encryptedChatEnvelope?: string;
+  danmaku: boolean;
+  color: string;
+  timestamp: number;
+}
+
+export interface SoundItem {
+  id: string;
+  name: string;
+  category: SoundCategory;
+  emoji: string;
+  url: string;
+  builtin?: boolean;
+  encrypted?: boolean;
+  encryptedMeta?: string;
+  mimeType?: string;
+  uploadedBy?: string;
+}
+
+export interface SoundPlayEvent {
+  soundId: string;
+  name: string;
+  url: string;
+  emoji: string;
+  encrypted?: boolean;
+  encryptedMeta?: string;
+  mimeType?: string;
+  triggeredBy: string;
+  seatId: number | null;
+  serverStartTime: number;
+}
+
+export interface TheaterReactionEvent {
+  id: string;
+  userId: string;
+  nickname: string;
+  seatId: number | null;
+  type: TheaterReactionType;
+  timestamp: number;
+}
+
+export interface VoiceClipEvent {
+  id: string;
+  userId: string;
+  nickname: string;
+  badgeText: string;
+  seatId: number | null;
+  encryptedAudioB64?: string;
+  plainAudioB64?: string;
+  mimeType?: string;
+  timestamp: number;
+}
+
+export function getSeatPosition3D(seatId: number): [number, number, number] {
+  const clamped = Math.max(1, Math.min(21, seatId));
+  const row = Math.floor((clamped - 1) / 7);
+  const col = (clamped - 1) % 7;
+  const x = (col - 3) * 1.35;
+  const y = row * 0.58;
+  const z = -1.8 + row * 2.15;
+  return [x, y, z];
+}

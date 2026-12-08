@@ -1,0 +1,496 @@
+import crypto from 'node:crypto';
+import type {
+  ActiveNasMovieState,
+  ApprovedSession,
+  FanAvatar,
+  KnockRequestItem,
+  NasWanProfile,
+  RoomStateSnapshot,
+  ScreenAspectMode,
+  ScreenSourceMode,
+  ScreenTransformConfig,
+  SecondaryAudioStream,
+  StreamMode,
+  TheaterMember,
+} from './types.js';
+
+export const DEFAULT_SCREEN_TRANSFORM: ScreenTransformConfig = {
+  aspectMode: 'contain',
+  cropTop: 0,
+  cropBottom: 0,
+  cropLeft: 0,
+  cropRight: 0,
+};
+
+export const TOTAL_THEATER_SEATS = 21;
+
+export function createDefaultAvatar(nickname: string): FanAvatar {
+  const palette = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
+  const sticks = ['#22d3ee', '#a855f7', '#facc15', '#4ade80', '#fb7185'];
+  const hash = Array.from(nickname).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  return {
+    jacketColor: palette[hash % palette.length],
+    hairStyle: hash % 4,
+    accessory: 'none',
+    glowstickColor: sticks[(hash >> 1) % sticks.length],
+    badgeText: nickname.slice(0, 8),
+  };
+}
+
+export class TheaterRoomStore {
+  private graceMs: number;
+  private deployMode: string;
+  private e2eeRequired: boolean;
+  private homeUploadLimitMbps: number;
+
+  private knockQueue = new Map<string, KnockRequestItem>();
+  private sessions = new Map<string, ApprovedSession>();
+  private memberRuntime = new Map<string, { seatId: number | null; driftMs: number }>();
+
+  private state: Omit<
+    RoomStateSnapshot,
+    | 'serverNow'
+    | 'members'
+    | 'deployMode'
+    | 'e2eeRequired'
+    | 'homeUploadLimitMbps'
+    | 'wanEgressMbps'
+    | 'activeWanStreams'
+  > = {
+    sourceMode: 'direct_stream',
+    screenSharerIdentity: null,
+    screenSharerName: null,
+    streamUrl: '',
+    streamTitle: '等待房主选流、从 NAS 点片或开启 E2EE 投屏',
+    mode: 'live',
+    referer: '',
+    encryptedMediaEnvelope: null,
+    nasMovie: null,
+    secondaryStream: null,
+    screenTransform: { ...DEFAULT_SCREEN_TRANSFORM },
+    isPlaying: false,
+    baseMediaTime: 0,
+    baseServerTime: Date.now(),
+    playbackRate: 1.0,
+    targetLiveLatencySec: 8,
+    curtainOpen: true,
+    propsMuted: false,
+    bgmTrack: null,
+  };
+
+  constructor(
+    opts: {
+      reconnectGraceSec?: number;
+      deployMode?: string;
+      e2eeRequired?: boolean;
+      homeUploadLimitMbps?: number;
+    } = {}
+  ) {
+    this.graceMs = (opts.reconnectGraceSec ?? 60) * 1000;
+    this.deployMode = opts.deployMode || 'home_hybrid';
+    this.e2eeRequired = opts.e2eeRequired ?? this.deployMode === 'cloud';
+    this.homeUploadLimitMbps = opts.homeUploadLimitMbps ?? 30;
+  }
+
+  hasOnlineHost(): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.role === 'host' && s.activeSocketId !== null) return true;
+    }
+    return false;
+  }
+
+  enqueueKnock(params: {
+    lobbySocketId: string;
+    nickname: string;
+    note: string;
+    avatar?: Partial<FanAvatar>;
+    ipMasked: string;
+    isLan: boolean;
+  }): KnockRequestItem {
+    for (const [kid, item] of this.knockQueue.entries()) {
+      if (item.lobbySocketId === params.lobbySocketId) this.knockQueue.delete(kid);
+    }
+    const knockId = `knk_${crypto.randomBytes(6).toString('hex')}`;
+    const baseAvatar = createDefaultAvatar(params.nickname);
+    const item: KnockRequestItem = {
+      knockId,
+      lobbySocketId: params.lobbySocketId,
+      nickname: params.nickname,
+      note: params.note,
+      avatar: { ...baseAvatar, ...params.avatar },
+      ipMasked: params.ipMasked,
+      isLan: params.isLan,
+      requestedAt: Date.now(),
+    };
+    this.knockQueue.set(knockId, item);
+    return item;
+  }
+
+  removeKnockBySocket(lobbySocketId: string): boolean {
+    let removed = false;
+    for (const [kid, item] of this.knockQueue.entries()) {
+      if (item.lobbySocketId === lobbySocketId) {
+        this.knockQueue.delete(kid);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  popKnock(knockId: string): KnockRequestItem | null {
+    const item = this.knockQueue.get(knockId) || null;
+    if (item) this.knockQueue.delete(knockId);
+    return item;
+  }
+
+  listKnocks(): KnockRequestItem[] {
+    return Array.from(this.knockQueue.values()).sort((a, b) => a.requestedAt - b.requestedAt);
+  }
+
+  createApprovedSession(params: {
+    nickname: string;
+    role: 'host' | 'viewer';
+    canScreenShare: boolean;
+    isLan: boolean;
+    avatar?: Partial<FanAvatar>;
+  }): ApprovedSession {
+    const sessionId = `ses_${crypto.randomBytes(10).toString('hex')}`;
+    const userId = `u_${crypto.randomBytes(6).toString('hex')}`;
+    const baseAvatar = createDefaultAvatar(params.nickname);
+    const session: ApprovedSession = {
+      sessionId,
+      userId,
+      nickname: params.nickname,
+      role: params.role,
+      canScreenShare: params.role === 'host' ? true : params.canScreenShare,
+      isLan: params.isLan,
+      avatar: { ...baseAvatar, ...params.avatar },
+      activeSocketId: null,
+      disconnectedAt: null,
+    };
+    this.sessions.set(sessionId, session);
+    return session;
+  }
+
+  validateSession(sessionId: string): ApprovedSession | null {
+    this.pruneExpiredSessions();
+    return this.sessions.get(sessionId) || null;
+  }
+
+  revokeSessionByUserId(userId: string): ApprovedSession | null {
+    for (const [sid, session] of this.sessions.entries()) {
+      if (session.userId === userId) {
+        this.sessions.delete(sid);
+        this.memberRuntime.delete(userId);
+        if (this.state.screenSharerIdentity === userId) {
+          this.state.sourceMode = 'direct_stream';
+          this.state.screenSharerIdentity = null;
+          this.state.screenSharerName = null;
+        }
+        return session;
+      }
+    }
+    return null;
+  }
+
+  revokeSession(sessionId: string) {
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      this.memberRuntime.delete(s.userId);
+      if (this.state.screenSharerIdentity === s.userId) {
+        this.state.sourceMode = 'direct_stream';
+        this.state.screenSharerIdentity = null;
+        this.state.screenSharerName = null;
+      }
+      this.sessions.delete(sessionId);
+    }
+  }
+
+  pruneExpiredSessions() {
+    const now = Date.now();
+    for (const [sid, s] of this.sessions.entries()) {
+      if (s.role === 'viewer' && s.activeSocketId === null && s.disconnectedAt !== null) {
+        if (now - s.disconnectedAt > this.graceMs) {
+          this.memberRuntime.delete(s.userId);
+          this.sessions.delete(sid);
+        }
+      }
+    }
+  }
+
+  bindSocket(sessionId: string, socketId: string, isLan: boolean): ApprovedSession | null {
+    const s = this.validateSession(sessionId);
+    if (!s) return null;
+    s.activeSocketId = socketId;
+    s.isLan = isLan;
+    s.disconnectedAt = null;
+    if (!this.memberRuntime.has(s.userId)) {
+      this.memberRuntime.set(s.userId, {
+        seatId: this.findOptimalFreeSeat(),
+        driftMs: 0,
+      });
+    }
+    return s;
+  }
+
+  unbindSocket(sessionId: string, socketId: string) {
+    const s = this.sessions.get(sessionId);
+    if (s && s.activeSocketId === socketId) {
+      s.activeSocketId = null;
+      s.disconnectedAt = Date.now();
+      if (this.state.screenSharerIdentity === s.userId) {
+        this.state.sourceMode = 'direct_stream';
+        this.state.screenSharerIdentity = null;
+        this.state.screenSharerName = null;
+      }
+    }
+  }
+
+  private findOptimalFreeSeat(): number | null {
+    const taken = new Set<number>();
+    for (const s of this.sessions.values()) {
+      if (s.activeSocketId !== null) {
+        const rt = this.memberRuntime.get(s.userId);
+        if (rt?.seatId) taken.add(rt.seatId);
+      }
+    }
+    const preferredOrder = [
+      11, 10, 12, 9, 13, 8, 14,
+      4, 3, 5, 2, 6, 1, 7,
+      18, 17, 19, 16, 20, 15, 21,
+    ];
+    for (const seat of preferredOrder) {
+      if (!taken.has(seat)) return seat;
+    }
+    return null;
+  }
+
+  pickSeat(userId: string, seatId: number): boolean {
+    if (seatId < 1 || seatId > TOTAL_THEATER_SEATS) return false;
+    for (const s of this.sessions.values()) {
+      if (s.activeSocketId !== null && s.userId !== userId) {
+        const rt = this.memberRuntime.get(s.userId);
+        if (rt?.seatId === seatId) return false;
+      }
+    }
+    const rt = this.memberRuntime.get(userId);
+    if (!rt) return false;
+    rt.seatId = seatId;
+    return true;
+  }
+
+  updateAvatar(userId: string, patch: Partial<FanAvatar>): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.userId === userId) {
+        s.avatar = { ...s.avatar, ...patch };
+        return true;
+      }
+    }
+    return false;
+  }
+
+  setMemberScreenSharePerm(userId: string, canScreenShare: boolean): ApprovedSession | null {
+    for (const s of this.sessions.values()) {
+      if (s.userId === userId) {
+        s.canScreenShare = s.role === 'host' ? true : canScreenShare;
+        if (!s.canScreenShare && this.state.screenSharerIdentity === userId) {
+          this.state.sourceMode = 'direct_stream';
+          this.state.screenSharerIdentity = null;
+          this.state.screenSharerName = null;
+        }
+        return s;
+      }
+    }
+    return null;
+  }
+
+  reportDrift(userId: string, driftMs: number) {
+    const rt = this.memberRuntime.get(userId);
+    if (rt) rt.driftMs = Math.round(driftMs);
+  }
+
+  /**
+   * 支持明文直链与 E2EE 零知识加密信封：
+   * 当携带 encryptedMediaEnvelope 时，服务端内存中 streamUrl / referer 均为空字符串，云服务商无法获知播放源
+   */
+  setDirectStream(payload: {
+    streamUrl?: string;
+    streamTitle?: string;
+    mode: StreamMode;
+    referer?: string;
+    targetLiveLatencySec?: number;
+    encryptedMediaEnvelope?: string | null;
+  }) {
+    const isEncrypted = Boolean(payload.encryptedMediaEnvelope);
+    this.state = {
+      ...this.state,
+      sourceMode: 'direct_stream',
+      screenSharerIdentity: null,
+      screenSharerName: null,
+      nasMovie: null,
+      streamUrl: isEncrypted ? '' : (payload.streamUrl || '').trim(),
+      streamTitle: isEncrypted
+        ? '🔒 E2EE 端到端加密信号'
+        : payload.streamTitle?.trim() || '同步直链播放',
+      mode: payload.mode,
+      referer: isEncrypted ? '' : payload.referer?.trim() || '',
+      encryptedMediaEnvelope: payload.encryptedMediaEnvelope || null,
+      isPlaying: true,
+      baseMediaTime: 0,
+      baseServerTime: Date.now(),
+      playbackRate: 1.0,
+      curtainOpen: true,
+      targetLiveLatencySec: payload.targetLiveLatencySec ?? this.state.targetLiveLatencySec,
+    };
+  }
+
+  setNasMovie(movie: ActiveNasMovieState) {
+    this.state = {
+      ...this.state,
+      sourceMode: 'nas_movie',
+      screenSharerIdentity: null,
+      screenSharerName: null,
+      nasMovie: movie,
+      encryptedMediaEnvelope: null,
+      streamUrl: `/api/nas/stream/${movie.ticket}`,
+      streamTitle: `🗄️ NAS: ${movie.filename}`,
+      mode: 'vod',
+      referer: '',
+      secondaryStream: null,
+      isPlaying: true,
+      baseMediaTime: 0,
+      baseServerTime: Date.now(),
+      playbackRate: 1.0,
+      curtainOpen: true,
+    };
+  }
+
+  setNasWanProfile(wanProfile: NasWanProfile) {
+    if (this.state.nasMovie) {
+      this.state.nasMovie = { ...this.state.nasMovie, wanProfile };
+    }
+  }
+
+  setSecondaryStream(payload: SecondaryAudioStream | null) {
+    this.state.secondaryStream = payload
+      ? {
+          streamUrl: payload.streamUrl.trim(),
+          streamTitle: payload.streamTitle?.trim() || '副路解说音轨',
+          referer: payload.referer?.trim() || '',
+          offsetSec: Math.max(-60, Math.min(60, Number((payload.offsetSec || 0).toFixed(2)))),
+          pip: payload.pip
+            ? {
+                enabled: Boolean(payload.pip.enabled),
+                corner: payload.pip.corner || 'br',
+                scale: Math.max(0.15, Math.min(0.5, Number(payload.pip.scale || 0.26))),
+                cropTop: Math.max(0, Math.min(0.85, Number(payload.pip.cropTop || 0))),
+                cropBottom: Math.max(0, Math.min(0.85, Number(payload.pip.cropBottom || 0))),
+                cropLeft: Math.max(0, Math.min(0.85, Number(payload.pip.cropLeft || 0))),
+                cropRight: Math.max(0, Math.min(0.85, Number(payload.pip.cropRight || 0))),
+              }
+            : undefined,
+        }
+      : null;
+  }
+
+  setScreenTransform(patch: Partial<ScreenTransformConfig>) {
+    const allowedModes: ScreenAspectMode[] = ['contain', 'cover', 'stretch', '16:9', '21:9', '4:3'];
+    const cur = this.state.screenTransform;
+    const nextMode =
+      patch.aspectMode && allowedModes.includes(patch.aspectMode) ? patch.aspectMode : cur.aspectMode;
+    const clampCrop = (v: unknown, fallback: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(0.45, Number(v.toFixed(3)))) : fallback;
+    this.state.screenTransform = {
+      aspectMode: nextMode,
+      cropTop: clampCrop(patch.cropTop, cur.cropTop),
+      cropBottom: clampCrop(patch.cropBottom, cur.cropBottom),
+      cropLeft: clampCrop(patch.cropLeft, cur.cropLeft),
+      cropRight: clampCrop(patch.cropRight, cur.cropRight),
+    };
+  }
+
+  adjustSecondaryOffset(offsetSec: number) {
+    if (this.state.secondaryStream) {
+      this.state.secondaryStream.offsetSec = Math.max(
+        -60,
+        Math.min(60, Number(offsetSec.toFixed(2)))
+      );
+    }
+  }
+
+  setScreenShareState(params: { active: boolean; sharerIdentity: string; sharerName: string }) {
+    if (params.active) {
+      this.state.sourceMode = 'webrtc_screenshare';
+      this.state.screenSharerIdentity = params.sharerIdentity;
+      this.state.screenSharerName = params.sharerName;
+      this.state.curtainOpen = true;
+    } else if (this.state.screenSharerIdentity === params.sharerIdentity) {
+      this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
+      this.state.screenSharerIdentity = null;
+      this.state.screenSharerName = null;
+    }
+  }
+
+  applyPlaybackControl(payload: {
+    isPlaying?: boolean;
+    mediaTime?: number;
+    playbackRate?: number;
+    targetLiveLatencySec?: number;
+    curtainOpen?: boolean;
+    sourceMode?: ScreenSourceMode;
+  }) {
+    const now = Date.now();
+    const currentEstimated = this.state.isPlaying
+      ? this.state.baseMediaTime + ((now - this.state.baseServerTime) / 1000) * this.state.playbackRate
+      : this.state.baseMediaTime;
+
+    this.state = {
+      ...this.state,
+      sourceMode: payload.sourceMode ?? this.state.sourceMode,
+      isPlaying: payload.isPlaying ?? this.state.isPlaying,
+      baseMediaTime: payload.mediaTime ?? currentEstimated,
+      baseServerTime: now,
+      playbackRate: payload.playbackRate ?? this.state.playbackRate,
+      targetLiveLatencySec: payload.targetLiveLatencySec ?? this.state.targetLiveLatencySec,
+      curtainOpen: payload.curtainOpen ?? this.state.curtainOpen,
+    };
+  }
+
+  setPropsMuted(muted: boolean) {
+    this.state.propsMuted = muted;
+  }
+
+  setBgm(bgm: RoomStateSnapshot['bgmTrack']) {
+    this.state.bgmTrack = bgm;
+  }
+
+  getSnapshot(egressStats = { wanEgressMbps: 0, activeWanStreams: 0 }): RoomStateSnapshot {
+    this.pruneExpiredSessions();
+    const members: TheaterMember[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.activeSocketId !== null) {
+        const rt = this.memberRuntime.get(s.userId);
+        members.push({
+          userId: s.userId,
+          nickname: s.nickname,
+          role: s.role,
+          canScreenShare: s.canScreenShare,
+          isLan: s.isLan,
+          seatId: rt?.seatId ?? null,
+          driftMs: rt?.driftMs ?? 0,
+          avatar: s.avatar,
+        });
+      }
+    }
+    return {
+      ...this.state,
+      deployMode: this.deployMode,
+      e2eeRequired: this.e2eeRequired,
+      homeUploadLimitMbps: this.homeUploadLimitMbps,
+      wanEgressMbps: egressStats.wanEgressMbps,
+      activeWanStreams: egressStats.activeWanStreams,
+      serverNow: Date.now(),
+      members,
+    };
+  }
+}

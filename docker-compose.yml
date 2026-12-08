@@ -1,0 +1,79 @@
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: syncstage-caddy
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:80"
+      - "${HTTPS_PORT:-8443}:443"
+      - "${HTTPS_PORT:-8443}:443/udp"
+    volumes:
+      - ./config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - syncstage-web
+      - syncstage-server
+    networks:
+      - syncstage-net
+
+  livekit:
+    image: livekit/livekit-server:v1.8.2
+    container_name: syncstage-livekit
+    restart: unless-stopped
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    volumes:
+      - ./config/livekit.yaml:/etc/livekit.yaml:ro
+
+  syncstage-server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: syncstage-server
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - PORT=3001
+      - DEPLOY_MODE=${DEPLOY_MODE:-home_hybrid}
+      - CLOUD_FORCE_E2EE=${CLOUD_FORCE_E2EE}
+      - HTTPS_PORT=${HTTPS_PORT:-8443}
+      - DOMAIN=${DOMAIN}
+      - LAN_IP=${LAN_IP}
+      - PUBLIC_IP=${PUBLIC_IP}
+      - HOST_PASSWORD=${HOST_PASSWORD}
+      - RECONNECT_GRACE_SEC=${RECONNECT_GRACE_SEC:-60}
+      - HOME_UPLOAD_LIMIT_MBPS=${HOME_UPLOAD_LIMIT_MBPS:-30}
+      - JWT_SECRET=${JWT_SECRET}
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+      - LIVEKIT_INTERNAL_HOST=http://host.docker.internal:7880
+      - MAX_SOUND_SIZE_MB=${MAX_SOUND_SIZE_MB:-15}
+      - SOUND_COOLDOWN_MS=${SOUND_COOLDOWN_MS:-3000}
+      - DATA_DIR=/app/data
+      - NAS_CONTAINER_DIR=/nas
+    volumes:
+      - ./data:/app/data
+      - ${NAS_MEDIA_DIR:-./data/nas_movies}:/nas:ro
+    networks:
+      - syncstage-net
+
+  syncstage-web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: syncstage-web
+    restart: unless-stopped
+    networks:
+      - syncstage-net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  syncstage-net:
+    driver: bridge

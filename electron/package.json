@@ -1,0 +1,50 @@
+{
+  "name": "syncstage-3d-desktop",
+  "productName": "SyncStage3D",
+  "version": "3.0.0",
+  "description": "Open-source 3D Private Theater, Stream Sync & 1080p60 Screen Share Client",
+  "main": "main.cjs",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win portable nsis",
+    "dist:mac": "electron-builder --mac dmg zip",
+    "dist:linux": "electron-builder --linux AppImage",
+    "dist": "electron-builder"
+  },
+  "build": {
+    "appId": "org.syncstage.theater3d",
+    "productName": "SyncStage3D",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "localServer.cjs",
+      "web-dist/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "server-bundle",
+        "to": "server-bundle"
+      },
+      {
+        "from": "web-dist",
+        "to": "web-dist"
+      },
+      {
+        "from": "bin",
+        "to": "bin"
+      },
+      {
+        "from": "assets",
+        "to": "assets"
+      }
+    ],
+    "extraMetadata": {
+      "main": "main.cjs"
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  }
+}

@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+server/dist/
+web/dist/
+electron/dist/
+electron/web-dist/
+electron/server-bundle/
+electron/.eb-cache/
+web/.vite-tmp/
+
+# Secrets & rendered local configs
+.env
+.env.local
+config/livekit.yaml
+config/livekit-local.yaml
+config/Caddyfile
+
+# Runtime data & large downloaded binaries (livekit-server.exe / yt-dlp.exe)
+data/
+bin/
+electron/bin/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

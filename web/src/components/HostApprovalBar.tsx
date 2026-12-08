@@ -1,0 +1,1380 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bell,
+  Check,
+  X,
+  MonitorUp,
+  Radio,
+  RefreshCw,
+  Eye,
+  Maximize2,
+  Armchair,
+  LogOut,
+  SlidersHorizontal,
+  Play,
+  Pause,
+  HardDrive,
+  Folder,
+  Film,
+  ArrowUpLeft,
+  Activity,
+  Lock,
+  Share2,
+  Search,
+  Loader2,
+  Wand2,
+  PictureInPicture2,
+  Expand,
+  Shrink,
+} from 'lucide-react';
+import type { Socket } from 'socket.io-client';
+import type {
+  AuthUser,
+  EncryptedMediaClearPayload,
+  KnockRequestItem,
+  NasEntryItem,
+  NasWanProfile,
+  ProbedMediaInfo,
+  ResolvedStreamResult,
+  RoomStateSnapshot,
+  SecondaryPipConfig,
+  StreamMode,
+  TheaterCameraMode,
+} from '../types';
+import { computeE2eeFingerprint, encryptJsonPayload } from '../utils/e2eeCrypto';
+
+interface HostApprovalBarProps {
+  serverUrl: string;
+  token: string;
+  e2eePassphrase: string;
+  e2eeMediaActive: boolean;
+  user: AuthUser;
+  socket: Socket | null;
+  roomState: RoomStateSnapshot | null;
+  knocks: KnockRequestItem[];
+  driftMs: number;
+  currentMediaTime: number;
+  wanEgressMbps: number;
+  onSyncNow: () => void;
+  cameraMode: TheaterCameraMode;
+  onChangeCameraMode: (mode: TheaterCameraMode) => void;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
+  isScreenSharing: boolean;
+  screenCaptureInfo: {
+    sourceName: string;
+    width: number;
+    height: number;
+    fps: number;
+    hasAudio: boolean;
+  } | null;
+  onOpenScreenShareModal: () => void;
+  onAdjustSecondaryOffset: (nextOffset: number) => Promise<void>;
+  onAutoAlign: () => Promise<void>;
+  autoAlignProgress: number | null;
+  onLeaveRoom: () => void;
+  onNotify: (msg: string) => void;
+}
+
+const DEFAULT_PIP: SecondaryPipConfig = {
+  enabled: false,
+  corner: 'br',
+  scale: 0.26,
+  cropTop: 0,
+  cropBottom: 0,
+  cropLeft: 0,
+  cropRight: 0,
+};
+
+function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '00:00';
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
+  serverUrl,
+  token,
+  e2eePassphrase,
+  e2eeMediaActive,
+  user,
+  socket,
+  roomState,
+  knocks,
+  driftMs,
+  currentMediaTime,
+  wanEgressMbps,
+  onSyncNow,
+  cameraMode,
+  onChangeCameraMode,
+  isFullscreen,
+  onToggleFullscreen,
+  isScreenSharing,
+  screenCaptureInfo,
+  onOpenScreenShareModal,
+  onAdjustSecondaryOffset,
+  onAutoAlign,
+  autoAlignProgress,
+  onLeaveRoom,
+  onNotify,
+}) => {
+  const [showKnocks, setShowKnocks] = useState(false);
+  const [showMediaModal, setShowMediaModal] = useState(false);
+  const [modalTab, setModalTab] = useState<'external' | 'nas'>('external');
+  const [fingerprint, setFingerprint] = useState('');
+
+  // 主画面源（Fy1Sync 风格：支持直接贴斗鱼/虎牙/B站/抖音/Twitch/YouTube 房间链接一键解析）
+  const [primaryInputUrl, setPrimaryInputUrl] = useState('');
+  const [primaryCookie, setPrimaryCookie] = useState('');
+  const [resolvingPrimary, setResolvingPrimary] = useState(false);
+  const [primaryResolved, setPrimaryResolved] = useState<ResolvedStreamResult | null>(null);
+  const [streamUrl, setStreamUrl] = useState('');
+  const [streamTitle, setStreamTitle] = useState('');
+  const [streamMode, setStreamMode] = useState<StreamMode>('live');
+  const [referer, setReferer] = useState('');
+  const [targetLatency, setTargetLatency] = useState(8);
+  const [useLocalProxy, setUseLocalProxy] = useState(false);
+
+  // 副路解说源（同样支持直播间解析、画质选择、偏移微调与主播摄像头小窗裁剪）
+  const [secInputUrl, setSecInputUrl] = useState('');
+  const [resolvingSec, setResolvingSec] = useState(false);
+  const [secResolved, setSecResolved] = useState<ResolvedStreamResult | null>(null);
+  const [secUrl, setSecUrl] = useState('');
+  const [secTitle, setSecTitle] = useState('副路解说');
+  const [secReferer, setSecReferer] = useState('');
+  const [secOffset, setSecOffset] = useState(0);
+  const [secPip, setSecPip] = useState<SecondaryPipConfig>(DEFAULT_PIP);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+
+  const [nasPath, setNasPath] = useState('');
+  const [nasItems, setNasItems] = useState<NasEntryItem[]>([]);
+  const [nasLoading, setNasLoading] = useState(false);
+  const [probedInfo, setProbedInfo] = useState<ProbedMediaInfo | null>(null);
+  const [selectedWanProfile, setSelectedWanProfile] = useState<NasWanProfile>('wan_4m');
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
+
+  const prevKnockCount = useRef(0);
+
+  useEffect(() => {
+    if (!e2eePassphrase) {
+      setFingerprint('');
+      return;
+    }
+    computeE2eeFingerprint(e2eePassphrase).then(setFingerprint);
+  }, [e2eePassphrase]);
+
+  useEffect(() => {
+    if (user.role === 'host' && knocks.length > prevKnockCount.current) {
+      setShowKnocks(true);
+      try {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(659.25, ctx.currentTime);
+        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
+        gain.gain.setValueAtTime(0.18, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.45);
+      } catch {}
+    }
+    prevKnockCount.current = knocks.length;
+  }, [knocks.length, user.role]);
+
+  const copyE2eeInviteLink = async () => {
+    let base = serverUrl;
+    if (
+      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(base) &&
+      window.syncstageDesktop?.getLocalServerStatus
+    ) {
+      try {
+        const st = await window.syncstageDesktop.getLocalServerStatus();
+        if (st?.lanUrl && !st.lanUrl.includes('127.0.0.1')) {
+          base = st.lanUrl;
+        }
+      } catch {}
+    }
+    const link = e2eePassphrase
+      ? `${base}/#e2ee=${encodeURIComponent(e2eePassphrase)}`
+      : base;
+    navigator.clipboard.writeText(link).then(() => {
+      onNotify(
+        e2eePassphrase
+          ? `🔒 已复制零知识邀请链接 (${base})，#e2ee 密钥仅在好友本地解析`
+          : `📋 已复制放映厅地址: ${base}`
+      );
+    });
+  };
+
+  const resolvePlatformUrl = async (rawUrl: string): Promise<ResolvedStreamResult> => {
+    const clean = rawUrl.trim();
+    if (!clean) throw new Error('请输入直播间或视频链接');
+
+    // 优先使用桌面端本地解析（零知识云端模式下完全不向云服务器暴露链接）
+    if (window.syncstageDesktop?.resolveStreamLocal) {
+      return await window.syncstageDesktop.resolveStreamLocal({
+        url: clean,
+        cookie: primaryCookie.trim() || undefined,
+      });
+    }
+
+    const resp = await fetch(`${serverUrl}/api/stream/resolve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ url: clean, cookie: primaryCookie.trim() || undefined }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data?.error || '解析流地址失败');
+    }
+    return data as ResolvedStreamResult;
+  };
+
+  const handleResolvePrimary = async () => {
+    setResolveError(null);
+    setResolvingPrimary(true);
+    try {
+      const res = await resolvePlatformUrl(primaryInputUrl || streamUrl);
+      setPrimaryResolved(res);
+      if (res.title) setStreamTitle(res.title);
+      setStreamMode(res.isLive ? 'live' : 'vod');
+      if (res.referer) setReferer(res.referer);
+      if (res.options.length > 0) {
+        setStreamUrl(res.options[0].url);
+        if (res.options[0].referer) setReferer(res.options[0].referer);
+      } else if (res.warning) {
+        setResolveError(res.warning);
+      }
+    } catch (err) {
+      setResolveError(err instanceof Error ? err.message : '解析主源失败');
+    } finally {
+      setResolvingPrimary(false);
+    }
+  };
+
+  const handleResolveSecondary = async () => {
+    setResolveError(null);
+    setResolvingSec(true);
+    try {
+      const res = await resolvePlatformUrl(secInputUrl || secUrl);
+      setSecResolved(res);
+      if (res.title) setSecTitle(res.title);
+      if (res.referer) setSecReferer(res.referer);
+      if (res.options.length > 0) {
+        setSecUrl(res.options[0].url);
+        if (res.options[0].referer) setSecReferer(res.options[0].referer);
+      } else if (res.warning) {
+        setResolveError(res.warning);
+      }
+    } catch (err) {
+      setResolveError(err instanceof Error ? err.message : '解析副路解说源失败');
+    } finally {
+      setResolvingSec(false);
+    }
+  };
+
+  const loadNasDir = async (subpath: string) => {
+    setNasLoading(true);
+    setProbedInfo(null);
+    try {
+      const resp = await fetch(
+        `${serverUrl}/api/nas/browse?subpath=${encodeURIComponent(subpath)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await resp.json();
+      if (resp.ok) {
+        setNasPath(data.currentPath || '');
+        setNasItems(data.items || []);
+      }
+    } finally {
+      setNasLoading(false);
+    }
+  };
+
+  const handleClickNasItem = async (item: NasEntryItem) => {
+    if (item.isDir) {
+      await loadNasDir(item.relPath);
+      return;
+    }
+    const resp = await fetch(
+      `${serverUrl}/api/nas/probe?relPath=${encodeURIComponent(item.relPath)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (resp.ok) {
+      const info = (await resp.json()) as ProbedMediaInfo;
+      setProbedInfo(info);
+      setSelectedAudioTrack(0);
+    }
+  };
+
+  const handleStartNasMovie = async () => {
+    if (!probedInfo) return;
+    const resp = await fetch(`${serverUrl}/api/nas/select`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        relPath: probedInfo.relPath,
+        wanProfile: selectedWanProfile,
+        audioTrackIndex: selectedAudioTrack,
+      }),
+    });
+    if (resp.ok) {
+      setShowMediaModal(false);
+    }
+  };
+
+  const openMediaDialog = () => {
+    setResolveError(null);
+    const curUrl = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
+    setStreamUrl(curUrl);
+    setPrimaryInputUrl(curUrl);
+    setStreamTitle(roomState?.streamTitle || '');
+    setStreamMode(roomState?.mode || 'live');
+    setReferer(roomState?.referer || '');
+    setTargetLatency(roomState?.targetLiveLatencySec || 8);
+
+    const curSec = roomState?.secondaryStream;
+    setSecUrl(curSec?.streamUrl || '');
+    setSecInputUrl(curSec?.streamUrl || '');
+    setSecTitle(curSec?.streamTitle || '副路解说');
+    setSecReferer(curSec?.referer || '');
+    setSecOffset(curSec?.offsetSec || 0);
+    setSecPip(curSec?.pip || DEFAULT_PIP);
+
+    if (roomState?.sourceMode === 'nas_movie' && roomState?.deployMode !== 'cloud') {
+      setModalTab('nas');
+      loadNasDir(nasPath);
+    } else {
+      setModalTab('external');
+    }
+    setShowMediaModal(true);
+  };
+
+  const wrapProxyIfNeeded = (raw: string, refStr: string) => {
+    const clean = raw.trim();
+    if (!clean || !useLocalProxy || isCloudNode || e2eePassphrase) return clean;
+    if (clean.includes('/api/stream/proxy')) return clean;
+    // 广播相对路径（不带房主的 127.0.0.1 与房主 token），由各观众端用自己的 serverUrl 与 token 自动补全
+    const qs = new URLSearchParams({ url: clean });
+    if (refStr.trim()) qs.set('referer', refStr.trim());
+    return `/api/stream/proxy?${qs.toString()}`;
+  };
+
+  const applyExternalStream = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!socket) return;
+
+    const finalPrimaryUrl = wrapProxyIfNeeded(streamUrl, referer);
+    const finalSecUrl = wrapProxyIfNeeded(secUrl, secReferer || referer);
+
+    const secondaryObj = finalSecUrl
+      ? {
+          streamUrl: finalSecUrl,
+          streamTitle: secTitle.trim() || '副路解说音轨',
+          referer: secReferer.trim() || referer.trim(),
+          offsetSec: secOffset,
+          pip: secPip,
+        }
+      : null;
+
+    if (e2eePassphrase) {
+      const clearPayload: EncryptedMediaClearPayload = {
+        streamUrl: finalPrimaryUrl,
+        streamTitle: streamTitle.trim() || '端到端加密节目',
+        referer: referer.trim(),
+        secondaryStream: secondaryObj,
+      };
+      const encryptedMediaEnvelope = await encryptJsonPayload(e2eePassphrase, clearPayload);
+      socket.emit('room:set_stream', {
+        streamUrl: '',
+        streamTitle: '',
+        mode: streamMode,
+        referer: '',
+        targetLiveLatencySec: targetLatency,
+        encryptedMediaEnvelope,
+      });
+      socket.emit('room:set_secondary_stream', null);
+    } else {
+      socket.emit('room:set_stream', {
+        streamUrl: finalPrimaryUrl,
+        streamTitle: streamTitle.trim() || '房主指定流媒体',
+        mode: streamMode,
+        referer: referer.trim(),
+        targetLiveLatencySec: targetLatency,
+        encryptedMediaEnvelope: null,
+      });
+      socket.emit('room:set_secondary_stream', secondaryObj);
+    }
+
+    setShowMediaModal(false);
+  };
+
+  const nudgeSecondaryOffset = (delta: number) => {
+    if (!roomState?.secondaryStream) return;
+    const next = Math.max(
+      -60,
+      Math.min(60, Number(((roomState.secondaryStream.offsetSec || 0) + delta).toFixed(2)))
+    );
+    onAdjustSecondaryOffset(next);
+    onNotify(`副路解说偏移已调整至 ${next >= 0 ? '+' : ''}${next}s`);
+  };
+
+  const isHost = user.role === 'host';
+  const canShare = isHost || user.canScreenShare;
+  const members = roomState?.members || [];
+  const lanCount = members.filter((m) => m.isLan).length;
+  const wanCount = members.length - lanCount;
+  const limitMbps = roomState?.homeUploadLimitMbps || 30;
+  const overUploadWarn = wanEgressMbps > limitMbps * 0.85;
+  const isCloudNode = roomState?.deployMode === 'cloud';
+
+  const isVodOrNas =
+    roomState?.sourceMode === 'nas_movie' ||
+    (roomState?.sourceMode === 'direct_stream' && roomState.mode === 'vod');
+  const totalDuration = roomState?.nasMovie?.durationSec || 0;
+
+  return (
+    <>
+      <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
+        {/* 左侧：信号源、E2EE 盲中继护盾与带宽状态 */}
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          {e2eePassphrase ? (
+            <button
+              type="button"
+              onClick={copyE2eeInviteLink}
+              title="点击复制含 #e2ee 本地密钥锚点的邀请链接"
+              className="inline-flex items-center gap-1 rounded-full bg-emerald-950/80 hover:bg-emerald-900/80 border border-emerald-600/70 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition"
+            >
+              <Lock className="w-3 h-3" />
+              <span>E2EE 零知识{e2eeMediaActive ? '已锁' : '待命'}</span>
+              {fingerprint && <span className="font-mono opacity-80">#{fingerprint}</span>}
+              <Share2 className="w-3 h-3 ml-0.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={copyE2eeInviteLink}
+              title="点击复制局域网放映厅加入地址"
+              className="inline-flex items-center gap-1 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 transition"
+            >
+              <span>内网直通</span>
+              <Share2 className="w-3 h-3 ml-0.5 text-zinc-400" />
+            </button>
+          )}
+
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs font-semibold text-zinc-200">
+            {roomState?.sourceMode === 'webrtc_screenshare' ? (
+              <>
+                <MonitorUp className="w-3.5 h-3.5 text-purple-400" />
+                <span>{roomState.screenSharerName || '成员'} 投屏中</span>
+              </>
+            ) : roomState?.sourceMode === 'nas_movie' ? (
+              <>
+                <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+                <span className="truncate max-w-[160px]">{roomState.streamTitle}</span>
+              </>
+            ) : (
+              <>
+                <Radio className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="truncate max-w-[160px]">
+                  {roomState?.streamTitle || '等待选流 / 投屏'}
+                </span>
+              </>
+            )}
+          </span>
+
+          {!isCloudNode && (
+            <span
+              className={`hidden lg:inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+                overUploadWarn
+                  ? 'bg-rose-950/70 border-rose-600 text-rose-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 text-emerald-400" />
+              <span>🏠{lanCount}</span>
+              <span>·</span>
+              <span>🌐{wanCount}</span>
+              <span className="text-zinc-300 font-medium">
+                ({wanEgressMbps.toFixed(1)}/{limitMbps}M)
+              </span>
+            </span>
+          )}
+
+          {roomState?.sourceMode !== 'webrtc_screenshare' &&
+            (roomState?.streamUrl || roomState?.nasMovie) && (
+              <button
+                type="button"
+                onClick={onSyncNow}
+                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-2 py-1 text-xs text-zinc-300 transition"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    Math.abs(driftMs) < 350 ? 'bg-emerald-400' : 'bg-amber-400'
+                  }`}
+                />
+                <span>{(driftMs / 1000).toFixed(2)}s</span>
+                <RefreshCw className="w-3 h-3 text-zinc-400" />
+              </button>
+            )}
+
+          {/* Fy1Sync 风格：副路解说快捷对时微调条 */}
+          {isHost && roomState?.secondaryStream && roomState.sourceMode === 'direct_stream' && (
+            <div className="flex items-center gap-1 rounded-xl bg-amber-950/40 border border-amber-700/60 px-2 py-0.5 text-[11px]">
+              <span className="text-amber-200 font-medium mr-0.5">解说对时:</span>
+              <button
+                type="button"
+                onClick={() => nudgeSecondaryOffset(-5)}
+                className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-zinc-200"
+              >
+                -5s
+              </button>
+              <button
+                type="button"
+                onClick={() => nudgeSecondaryOffset(-0.5)}
+                className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-zinc-200"
+              >
+                -0.5s
+              </button>
+              <span className="font-mono text-amber-300 px-1">
+                {roomState.secondaryStream.offsetSec >= 0 ? '+' : ''}
+                {roomState.secondaryStream.offsetSec}s
+              </span>
+              <button
+                type="button"
+                onClick={() => nudgeSecondaryOffset(0.5)}
+                className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-zinc-200"
+              >
+                +0.5s
+              </button>
+              <button
+                type="button"
+                onClick={() => nudgeSecondaryOffset(5)}
+                className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-zinc-200"
+              >
+                +5s
+              </button>
+              <button
+                type="button"
+                disabled={autoAlignProgress !== null}
+                onClick={onAutoAlign}
+                className="inline-flex items-center gap-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-60 px-2 py-0.5 font-medium text-white ml-0.5"
+              >
+                <Wand2 className="w-3 h-3" />
+                {autoAlignProgress !== null ? `${autoAlignProgress}%` : '自动对齐'}
+              </button>
+            </div>
+          )}
+
+          {isHost && isVodOrNas && (
+            <div className="hidden xl:flex items-center gap-2 rounded-xl bg-zinc-900 border border-zinc-800 px-2.5 py-1 text-xs">
+              <button
+                type="button"
+                onClick={() =>
+                  socket?.emit('player:control', { isPlaying: !roomState?.isPlaying })
+                }
+                className="text-zinc-200 hover:text-white"
+              >
+                {roomState?.isPlaying ? (
+                  <Pause className="w-3.5 h-3.5" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+              </button>
+              {totalDuration > 0 && (
+                <>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.floor(totalDuration)}
+                    value={Math.min(Math.floor(totalDuration), Math.floor(currentMediaTime))}
+                    onChange={(e) =>
+                      socket?.emit('player:control', {
+                        mediaTime: Number(e.target.value),
+                        isPlaying: true,
+                      })
+                    }
+                    className="w-24"
+                  />
+                  <span className="text-[11px] text-zinc-400 tabular-nums">
+                    {formatDuration(currentMediaTime)} / {formatDuration(totalDuration)}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 中部：三视角切换 */}
+        <div className="flex items-center gap-1 rounded-xl bg-zinc-900/90 border border-zinc-800 p-1">
+          <button
+            type="button"
+            onClick={() => onChangeCameraMode('seat')}
+            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              cameraMode === 'seat' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" /> 座位视角
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeCameraMode('focus')}
+            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              cameraMode === 'focus' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Maximize2 className="w-3.5 h-3.5" /> 贴屏 (F)
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeCameraMode('overview')}
+            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              cameraMode === 'overview' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            <Armchair className="w-3.5 h-3.5" /> 选座
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            title="影院全屏模式 (Shift+F)"
+            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+              isFullscreen ? 'bg-emerald-600 text-white' : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
+            }`}
+          >
+            {isFullscreen ? <Shrink className="w-3.5 h-3.5" /> : <Expand className="w-3.5 h-3.5" />}
+            {isFullscreen ? '退出全屏' : '全屏'}
+          </button>
+        </div>
+
+        {/* 右侧：敲门审批 + OBS 投屏导播台 + Fy1Sync 选流/NAS + 退出 */}
+        <div className="flex items-center gap-2">
+          {isHost && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowKnocks((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border transition ${
+                  knocks.length > 0
+                    ? 'bg-amber-600 border-amber-400 text-white animate-pulse'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5" />
+                敲门审核 ({knocks.length})
+              </button>
+
+              {showKnocks && (
+                <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl z-50">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-bold text-white">等候室入场即时审核</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowKnocks(false)}
+                      className="text-xs text-zinc-400 hover:text-white"
+                    >
+                      收起
+                    </button>
+                  </div>
+                  {knocks.length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-4 text-center">当前无人敲门等候</p>
+                  ) : (
+                    <div className="space-y-2 max-h-72 overflow-y-auto">
+                      {knocks.map((k) => (
+                        <div
+                          key={k.knockId}
+                          className="rounded-xl bg-zinc-950 border border-zinc-800 p-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-white">{k.nickname}</span>
+                            <span className="text-[10px] text-zinc-400">
+                              {k.isLan ? '🏠 局域网' : `🌐 外网 (${k.ipMasked})`}
+                            </span>
+                          </div>
+                          {k.note && <p className="text-zinc-400 mt-1">备注：{k.note}</p>}
+                          <div className="flex gap-1.5 mt-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socket?.emit('host:decide_knock', {
+                                  knockId: k.knockId,
+                                  approved: true,
+                                  canScreenShare: false,
+                                })
+                              }
+                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 py-1 font-medium text-white"
+                            >
+                              <Check className="w-3.5 h-3.5" /> 批准
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socket?.emit('host:decide_knock', {
+                                  knockId: k.knockId,
+                                  approved: true,
+                                  canScreenShare: true,
+                                })
+                              }
+                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 py-1 font-medium text-white"
+                            >
+                              批准+可投屏
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                socket?.emit('host:decide_knock', {
+                                  knockId: k.knockId,
+                                  approved: false,
+                                })
+                              }
+                              className="inline-flex items-center justify-center rounded-lg bg-rose-700 hover:bg-rose-600 px-2 py-1 text-white"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {canShare && (
+            <button
+              type="button"
+              onClick={onOpenScreenShareModal}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                isScreenSharing
+                  ? 'bg-purple-600 hover:bg-purple-500 text-white'
+                  : 'bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200'
+              }`}
+            >
+              <MonitorUp className="w-3.5 h-3.5" />
+              {isScreenSharing
+                ? `投屏导播 (${screenCaptureInfo?.height || 1080}p${screenCaptureInfo?.fps || 60})`
+                : 'OBS 投屏'}
+            </button>
+          )}
+
+          {isHost && (
+            <button
+              type="button"
+              onClick={openMediaDialog}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              {isCloudNode ? '多源加密选流' : '选流 / 本地影库'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onLeaveRoom}
+            title="退出放映厅（下次进入需重新审核）"
+            className="inline-flex items-center gap-1 rounded-xl bg-zinc-900 hover:bg-rose-950 border border-zinc-800 hover:border-rose-700 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-rose-200 transition"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}
+      {showMediaModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl space-y-4 my-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex gap-2 rounded-xl bg-zinc-950 p-1">
+                <button
+                  type="button"
+                  onClick={() => setModalTab('external')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    modalTab === 'external' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  {e2eePassphrase ? '🔒 Fy1Sync 多平台加密选流' : 'Fy1Sync 多平台选流与双源对齐'}
+                </button>
+                {!isCloudNode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalTab('nas');
+                      loadNasDir(nasPath);
+                    }}
+                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      modalTab === 'nas' ? 'bg-amber-600 text-white' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <HardDrive className="w-3.5 h-3.5" /> 本地 / NAS 影库
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMediaModal(false)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {modalTab === 'external' ? (
+              <form onSubmit={applyExternalStream} className="space-y-3 max-h-[75vh] overflow-y-auto pr-1">
+                {e2eePassphrase && (
+                  <div className="rounded-lg bg-emerald-950/40 border border-emerald-800/60 px-3 py-2 text-[11px] text-emerald-200">
+                    🔒 零知识保护已生效：直播间解析在本地桌面端完成，最终流地址与解说源在本地 AES-256-GCM 加密后同步，云服务器 100% 不可见。
+                  </div>
+                )}
+
+                {/* 主画面：多平台直播间智能解析 */}
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-sky-300">
+                      1. 主画面源（支持直接粘贴 B站/斗鱼/虎牙/抖音/Twitch/YouTube 直播间或直链）
+                    </span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="url"
+                      value={primaryInputUrl}
+                      onChange={(e) => {
+                        setPrimaryInputUrl(e.target.value);
+                        if (/\.(m3u8|flv|ts|mp4|webm)(\?|$)/i.test(e.target.value)) {
+                          setStreamUrl(e.target.value);
+                        }
+                      }}
+                      placeholder="例如：https://live.bilibili.com/6 或 https://www.douyu.com/xxx 或 .m3u8 直链"
+                      className="flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={resolvingPrimary || !primaryInputUrl.trim()}
+                      onClick={handleResolvePrimary}
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white shrink-0"
+                    >
+                      {resolvingPrimary ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      智能解析
+                    </button>
+                  </div>
+
+                  {primaryResolved && primaryResolved.options.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>
+                          已识别：<strong className="text-emerald-300">{primaryResolved.platform}</strong> ·{' '}
+                          {primaryResolved.title}
+                        </span>
+                        <span>选择清晰度 / CDN 线路：</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                        {primaryResolved.options.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setStreamUrl(opt.url);
+                              if (opt.referer) setReferer(opt.referer);
+                            }}
+                            className={`rounded-md px-2 py-1 text-[10px] border transition ${
+                              streamUrl === opt.url
+                                ? 'border-sky-400 bg-sky-600/30 text-white font-medium'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-600'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-2 pt-1">
+                    <div className="col-span-2">
+                      <label className="block text-[11px] text-zinc-400 mb-0.5">当前选用流直链</label>
+                      <input
+                        type="url"
+                        required
+                        value={streamUrl}
+                        onChange={(e) => setStreamUrl(e.target.value)}
+                        placeholder="解析后自动填入，或手动粘贴 .m3u8 / .flv / .mp4"
+                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-0.5">同步类型</label>
+                      <select
+                        value={streamMode}
+                        onChange={(e) => setStreamMode(e.target.value as StreamMode)}
+                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-[11px] text-white"
+                      >
+                        <option value="live">实时直播 (Live)</option>
+                        <option value="vod">网络点播 (VOD)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-[11px]">
+                    <div>
+                      <label className="block text-zinc-400 mb-0.5">节目标题</label>
+                      <input
+                        type="text"
+                        value={streamTitle}
+                        onChange={(e) => setStreamTitle(e.target.value)}
+                        placeholder="例如：Major 决赛"
+                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-400 mb-0.5">防盗链 Referer (自动)</label>
+                      <input
+                        type="text"
+                        value={referer}
+                        onChange={(e) => setReferer(e.target.value)}
+                        placeholder="留空则不注入"
+                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-400 mb-0.5">
+                        可选平台 Cookie (仅本地)
+                      </label>
+                      <input
+                        type="password"
+                        value={primaryCookie}
+                        onChange={(e) => setPrimaryCookie(e.target.value)}
+                        placeholder="高画质鉴权 Cookie"
+                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                    <div className="flex items-center gap-2 text-zinc-400">
+                      <span>防剧透缓冲延迟 ({targetLatency}s):</span>
+                      <input
+                        type="range"
+                        min={3}
+                        max={25}
+                        value={targetLatency}
+                        onChange={(e) => setTargetLatency(Number(e.target.value))}
+                        className="w-28"
+                      />
+                    </div>
+                    {!isCloudNode && !e2eePassphrase && (
+                      <label className="inline-flex items-center gap-1.5 text-emerald-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={useLocalProxy}
+                          onChange={(e) => setUseLocalProxy(e.target.checked)}
+                        />
+                        🛡️ 经本机防盗链代理转发（解决浏览器跨域/403）
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                {/* 副路解说源 + 偏移对时 + 主播摄像头小窗 (Fy1Sync 核心能力) */}
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+                  <span className="text-xs font-semibold text-amber-300 block">
+                    2. 可选副路解说 / 主播视角（支持独立解析 + 自动/手动对时 + 主播摄像头裁剪小窗）
+                  </span>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={secInputUrl}
+                      onChange={(e) => {
+                        setSecInputUrl(e.target.value);
+                        if (!e.target.value.trim() || /\.(m3u8|flv|ts|mp4|mp3)(\?|$)/i.test(e.target.value)) {
+                          setSecUrl(e.target.value);
+                        }
+                      }}
+                      placeholder="粘贴主播解说直播间链接（B站/斗鱼/虎牙/Twitch）或直链，留空则关闭"
+                      className="flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={resolvingSec || !secInputUrl.trim()}
+                      onClick={handleResolveSecondary}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white shrink-0"
+                    >
+                      {resolvingSec ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      解析解说源
+                    </button>
+                  </div>
+
+                  {secResolved && secResolved.options.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                      {secResolved.options.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setSecUrl(opt.url);
+                            if (opt.referer) setSecReferer(opt.referer);
+                          }}
+                          className={`rounded-md px-2 py-0.5 text-[10px] border transition ${
+                            secUrl === opt.url
+                              ? 'border-amber-400 bg-amber-600/30 text-white font-medium'
+                              : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {secUrl.trim() && (
+                    <div className="space-y-2 pt-1 border-t border-zinc-800/80">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1">
+                          <span className="text-zinc-400">解说延迟偏移:</span>
+                          {[-5, -0.5, 0.5, 5].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => setSecOffset((v) => Number((v + d).toFixed(2)))}
+                              className="rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-zinc-200"
+                            >
+                              {d > 0 ? `+${d}s` : `${d}s`}
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            step="0.5"
+                            min={-60}
+                            max={60}
+                            value={secOffset}
+                            onChange={(e) => setSecOffset(Number(e.target.value))}
+                            className="w-16 rounded bg-zinc-900 border border-zinc-700 px-1.5 py-0.5 text-white font-mono"
+                          />
+                        </div>
+
+                        <label className="inline-flex items-center gap-1.5 text-amber-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={secPip.enabled}
+                            onChange={(e) => setSecPip((p) => ({ ...p, enabled: e.target.checked }))}
+                          />
+                          <PictureInPicture2 className="w-3.5 h-3.5" />
+                          显示副画面 / 主播摄像头小窗
+                        </label>
+                      </div>
+
+                      {secPip.enabled && (
+                        <div className="rounded-lg bg-zinc-900/80 border border-zinc-800 p-2.5 space-y-2 text-[10px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              <span className="text-zinc-400">快速框选:</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    cropTop: 0,
+                                    cropBottom: 0,
+                                    cropLeft: 0,
+                                    cropRight: 0,
+                                  }))
+                                }
+                                className="rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-zinc-200"
+                              >
+                                完整副画面
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    cropTop: 0.65,
+                                    cropBottom: 0,
+                                    cropLeft: 0.72,
+                                    cropRight: 0,
+                                  }))
+                                }
+                                className="rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-zinc-200"
+                              >
+                                右下角摄像头
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    cropTop: 0.65,
+                                    cropBottom: 0,
+                                    cropLeft: 0,
+                                    cropRight: 0.72,
+                                  }))
+                                }
+                                className="rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-zinc-200"
+                              >
+                                左下角摄像头
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-zinc-400">角落:</span>
+                              <select
+                                value={secPip.corner}
+                                onChange={(e) =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    corner: e.target.value as SecondaryPipConfig['corner'],
+                                  }))
+                                }
+                                className="rounded bg-zinc-950 border border-zinc-700 px-1.5 py-0.5 text-white"
+                              >
+                                <option value="br">右下角</option>
+                                <option value="bl">左下角</option>
+                                <option value="tr">右上角</option>
+                                <option value="tl">左上角</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-4 gap-2 text-zinc-400">
+                            <label>
+                              裁上 ({Math.round(secPip.cropTop * 100)}%)
+                              <input
+                                type="range"
+                                min={0}
+                                max={80}
+                                value={Math.round(secPip.cropTop * 100)}
+                                onChange={(e) =>
+                                  setSecPip((p) => ({ ...p, cropTop: Number(e.target.value) / 100 }))
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                            <label>
+                              裁下 ({Math.round(secPip.cropBottom * 100)}%)
+                              <input
+                                type="range"
+                                min={0}
+                                max={80}
+                                value={Math.round(secPip.cropBottom * 100)}
+                                onChange={(e) =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    cropBottom: Number(e.target.value) / 100,
+                                  }))
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                            <label>
+                              裁左 ({Math.round(secPip.cropLeft * 100)}%)
+                              <input
+                                type="range"
+                                min={0}
+                                max={80}
+                                value={Math.round(secPip.cropLeft * 100)}
+                                onChange={(e) =>
+                                  setSecPip((p) => ({ ...p, cropLeft: Number(e.target.value) / 100 }))
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                            <label>
+                              裁右 ({Math.round(secPip.cropRight * 100)}%)
+                              <input
+                                type="range"
+                                min={0}
+                                max={80}
+                                value={Math.round(secPip.cropRight * 100)}
+                                onChange={(e) =>
+                                  setSecPip((p) => ({
+                                    ...p,
+                                    cropRight: Number(e.target.value) / 100,
+                                  }))
+                                }
+                                className="w-full"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {resolveError && (
+                  <div className="rounded-lg bg-rose-950/70 border border-rose-800 px-3 py-2 text-xs text-rose-200">
+                    {resolveError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      socket?.emit('player:control', { curtainOpen: !roomState?.curtainOpen })
+                    }
+                    className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs text-zinc-200"
+                  >
+                    {roomState?.curtainOpen ? '拉上影院红幕布' : '拉开影院红幕布'}
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-sky-600 hover:bg-sky-500 px-5 py-2 text-xs font-semibold text-white"
+                  >
+                    {e2eePassphrase ? '全员加密切换并同步' : '全员切换并开始同步放映'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center justify-between rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5">
+                  <span className="text-zinc-400 truncate">目录: /nas/{nasPath || ''}</span>
+                  {nasPath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parent = nasPath.includes('/')
+                          ? nasPath.slice(0, nasPath.lastIndexOf('/'))
+                          : '';
+                        loadNasDir(parent);
+                      }}
+                      className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300"
+                    >
+                      <ArrowUpLeft className="w-3.5 h-3.5" /> 返回上级
+                    </button>
+                  )}
+                </div>
+
+                <div className="max-h-52 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/70 divide-y divide-zinc-800/70">
+                  {nasLoading ? (
+                    <p className="py-8 text-center text-zinc-500">正在读取本地 / NAS 影库目录...</p>
+                  ) : nasItems.length === 0 ? (
+                    <p className="py-8 text-center text-zinc-500">
+                      当前电影库目录为空（可在登录页本机开服面板点「更换目录」选择电脑电影文件夹）
+                    </p>
+                  ) : (
+                    nasItems.map((item) => (
+                      <button
+                        key={item.relPath}
+                        type="button"
+                        onClick={() => handleClickNasItem(item)}
+                        className={`w-full flex items-center justify-between px-3 py-2 text-left hover:bg-zinc-800/70 transition ${
+                          probedInfo?.relPath === item.relPath ? 'bg-amber-600/20' : ''
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate text-zinc-200">
+                          {item.isDir ? (
+                            <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                          ) : (
+                            <Film className="w-4 h-4 text-sky-400 shrink-0" />
+                          )}
+                          <span className="truncate">{item.name}</span>
+                          {item.hasExternalSub && (
+                            <span className="rounded bg-emerald-900/60 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                              外挂字幕
+                            </span>
+                          )}
+                        </span>
+                        {!item.isDir && (
+                          <span className="text-[11px] text-zinc-500 shrink-0 ml-2">
+                            {formatSize(item.sizeBytes)}
+                          </span>
+                        )}
+                      </button>
+                    ))
+                  )}
+                </div>
+
+                {probedInfo && (
+                  <div className="rounded-xl border border-amber-700/60 bg-amber-950/20 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-amber-200 truncate">
+                        已选：{probedInfo.filename}
+                      </span>
+                      <span className="text-[11px] text-zinc-400">
+                        {formatDuration(probedInfo.durationSec)} · {probedInfo.videoCodec.toUpperCase()}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          外网省流防 PCDN 档位（内网始终原画）
+                        </label>
+                        <select
+                          value={selectedWanProfile}
+                          onChange={(e) => setSelectedWanProfile(e.target.value as NasWanProfile)}
+                          className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-white"
+                        >
+                          <option value="wan_4m">🛡️ 4 Mbps 1080p (推荐 2~4 外网好友)</option>
+                          <option value="wan_8m">✨ 8 Mbps 1080p (1~2 外网好友)</option>
+                          <option value="wan_2m">🍃 2.5 Mbps 720p (多人极省上行)</option>
+                          <option value="original">🔥 原盘直出 (纯局域网观影)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">音轨选择</label>
+                        <select
+                          value={selectedAudioTrack}
+                          onChange={(e) => setSelectedAudioTrack(Number(e.target.value))}
+                          className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-white"
+                        >
+                          {probedInfo.audioTracks.length === 0 ? (
+                            <option value={0}>默认音轨</option>
+                          ) : (
+                            probedInfo.audioTracks.map((a) => (
+                              <option key={a.index} value={a.index}>
+                                音轨 #{a.index + 1} ({a.codec.toUpperCase()})
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={handleStartNasMovie}
+                        className="rounded-xl bg-amber-600 hover:bg-amber-500 px-5 py-2 text-xs font-semibold text-white"
+                      >
+                        全员同步放映此影片
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+};

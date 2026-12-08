@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "SyncStage 3D Stream Companion",
+  "version": "3.0.0",
+  "description": "Local client-side Referer & CORS helper for SyncStage 3D direct stream sync (zero server proxy bandwidth).",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

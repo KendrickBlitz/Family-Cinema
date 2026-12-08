@@ -1,0 +1,698 @@
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { io, type Socket } from 'socket.io-client';
+import { JoinLobbyModal } from './components/JoinLobbyModal';
+import { HostApprovalBar } from './components/HostApprovalBar';
+import { Theater3DStage } from './components/Theater3DStage';
+import { SideInteractionDock } from './components/SideInteractionDock';
+import { ObsScreenShareModal } from './components/ObsScreenShareModal';
+import { SecondaryPipOverlay } from './components/SecondaryPipOverlay';
+import { useSyncPlayer } from './hooks/useSyncPlayer';
+import { useVoiceAndScreen } from './hooks/useVoiceAndScreen';
+import { runVisualAutoAlign } from './utils/autoAlign';
+import {
+  base64ToArrayBuffer,
+  decryptBinaryBuffer,
+  decryptJsonPayload,
+  encryptJsonPayload,
+} from './utils/e2eeCrypto';
+import {
+  DEFAULT_SCREEN_TRANSFORM,
+  type AuthSessionBundle,
+  type ChatMessageItem,
+  type EncryptedMediaClearPayload,
+  type KnockRequestItem,
+  type RoomStateSnapshot,
+  type ScreenTransformConfig,
+  type SoundItem,
+  type SoundPlayEvent,
+  type TheaterCameraMode,
+  type TheaterReactionEvent,
+  type TheaterReactionType,
+  type VoiceClipEvent,
+} from './types';
+
+export default function App() {
+  const [auth, setAuth] = useState<AuthSessionBundle | null>(null);
+  const [socket, setSocket] = useState<Socket | null>(null);
+  const [rawRoomState, setRawRoomState] = useState<RoomStateSnapshot | null>(null);
+  const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
+  const [knocks, setKnocks] = useState<KnockRequestItem[]>([]);
+  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const [latestMessage, setLatestMessage] = useState<ChatMessageItem | null>(null);
+  const [sounds, setSounds] = useState<SoundItem[]>([]);
+  const [latestReaction, setLatestReaction] = useState<TheaterReactionEvent | null>(null);
+  const [wanEgressMbps, setWanEgressMbps] = useState<number>(0);
+  const [toastBanner, setToastBanner] = useState<string | null>(null);
+
+  const [cameraMode, setCameraMode] = useState<TheaterCameraMode>('seat');
+  const [danmakuEnabled, setDanmakuEnabled] = useState(true);
+  const [danmakuOpacity, setDanmakuOpacity] = useState(0.9);
+  const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(true);
+  const [autoDucking, setAutoDucking] = useState(true);
+  const [showObsModal, setShowObsModal] = useState(false);
+  const [autoAlignProgress, setAutoAlignProgress] = useState<number | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const [primaryVolume, setPrimaryVolume] = useState(0.85);
+  const [secondaryVolume, setSecondaryVolume] = useState(0.9);
+  const [masterVoiceVolume, setMasterVoiceVolume] = useState(1.0);
+  const [sfxVolume, setSfxVolume] = useState(0.8);
+
+  const stageMainRef = useRef<HTMLElement | null>(null);
+  const directVideoRef = useRef<HTMLVideoElement | null>(null);
+  const screenShareVideoRef = useRef<HTMLVideoElement | null>(null);
+  const secondaryAudioRef = useRef<HTMLVideoElement | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const bgmBlobUrlRef = useRef<string | null>(null);
+
+  const sfxVolRef = useRef(sfxVolume);
+  sfxVolRef.current = sfxVolume;
+
+  const e2eePassphrase = auth?.e2eePassphrase || '';
+
+  const showToast = useCallback((msg: string) => {
+    setToastBanner(msg);
+    window.setTimeout(() => {
+      setToastBanner((prev) => (prev === msg ? null : prev));
+    }, 3400);
+  }, []);
+
+  // 客户端本地解密房间流地址与节目名信封（云服务器全程不可见）
+  useEffect(() => {
+    let cancelled = false;
+    if (!rawRoomState) {
+      setRoomState(null);
+      return;
+    }
+    if (!rawRoomState.encryptedMediaEnvelope) {
+      setRoomState(rawRoomState);
+      return;
+    }
+    if (!e2eePassphrase) {
+      setRoomState({
+        ...rawRoomState,
+        streamTitle: '🔒 需输入匹配的 E2EE 暗语方可解密片源',
+      });
+      return;
+    }
+    decryptJsonPayload<EncryptedMediaClearPayload>(
+      e2eePassphrase,
+      rawRoomState.encryptedMediaEnvelope
+    ).then((clear) => {
+      if (cancelled) return;
+      if (!clear) {
+        setRoomState({
+          ...rawRoomState,
+          streamTitle: '🔒 E2EE 密钥不匹配，无法解密流地址',
+        });
+      } else {
+        setRoomState({
+          ...rawRoomState,
+          streamUrl: clear.streamUrl,
+          streamTitle: clear.streamTitle,
+          referer: clear.referer,
+          secondaryStream: clear.secondaryStream,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawRoomState, e2eePassphrase]);
+
+  // 解密音效目录中加密上传的道具名称与 Emoji
+  const hydrateEncryptedSoundList = useCallback(
+    async (rawList: SoundItem[]) => {
+      if (!e2eePassphrase) {
+        setSounds(rawList);
+        return;
+      }
+      const hydrated = await Promise.all(
+        rawList.map(async (item) => {
+          if (!item.encrypted || !item.encryptedMeta) return item;
+          const meta = await decryptJsonPayload<{ name: string; emoji: string; mimeType?: string }>(
+            e2eePassphrase,
+            item.encryptedMeta
+          );
+          if (!meta) return item;
+          return {
+            ...item,
+            name: meta.name,
+            emoji: meta.emoji || '🔊',
+            mimeType: meta.mimeType || item.mimeType,
+          };
+        })
+      );
+      setSounds(hydrated);
+    },
+    [e2eePassphrase]
+  );
+
+  const voice = useVoiceAndScreen({
+    livekitUrl: auth?.livekitUrl || null,
+    livekitToken: auth?.livekitToken || null,
+    e2eePassphrase,
+    e2eeRequired: Boolean(rawRoomState?.e2eeRequired),
+    socket,
+    screenVideoRef: screenShareVideoRef,
+    members: roomState?.members || [],
+    myUserId: auth?.user.userId || null,
+    masterVoiceVolume,
+    screenAudioVolume: primaryVolume,
+    spatialAudioEnabled,
+    autoDucking,
+  });
+
+  const meInRoom = roomState?.members.find((m) => m.userId === auth?.user.userId);
+  const clientIsLan = Boolean(meInRoom?.isLan ?? auth?.user.isLan);
+
+  const syncPlayer = useSyncPlayer({
+    serverUrl: auth?.serverUrl || '',
+    authToken: auth?.token || '',
+    clientIsLan,
+    videoRef: directVideoRef,
+    secondaryAudioRef,
+    socket,
+    roomState,
+    primaryVolume,
+    secondaryVolume,
+    autoDucking,
+    isSomeoneSpeaking: voice.isSomeoneSpeaking,
+  });
+
+  useEffect(() => {
+    if (!auth) return;
+
+    const sock = io(auth.serverUrl, {
+      auth: { token: auth.token },
+      transports: ['websocket', 'polling'],
+    });
+    setSocket(sock);
+
+    fetch(`${auth.serverUrl}/api/sounds`, {
+      headers: { Authorization: `Bearer ${auth.token}` },
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d?.sounds)) hydrateEncryptedSoundList(d.sounds);
+      })
+      .catch(() => {});
+
+    sock.on('room:state', (snap: RoomStateSnapshot) => {
+      setRawRoomState(snap);
+      setWanEgressMbps(snap.wanEgressMbps || 0);
+    });
+
+    sock.on('room:members', (members: RoomStateSnapshot['members']) => {
+      setRawRoomState((prev) => (prev ? { ...prev, members } : prev));
+    });
+
+    sock.on('network:egress_stats', (d: { wanEgressMbps: number }) => {
+      setWanEgressMbps(Number(d?.wanEgressMbps || 0));
+    });
+
+    sock.on('host:knock_list', (d: { knocks: KnockRequestItem[] }) => {
+      setKnocks(d?.knocks || []);
+    });
+
+    sock.on(
+      'auth:livekit_token_refreshed',
+      (d: { canScreenShare: boolean; livekitToken: string }) => {
+        setAuth((prev) =>
+          prev
+            ? {
+                ...prev,
+                livekitToken: d.livekitToken,
+                user: { ...prev.user, canScreenShare: d.canScreenShare },
+              }
+            : null
+        );
+        showToast(
+          d.canScreenShare ? '房主已授权你使用 E2EE 桌面投屏！' : '你的桌面投屏权限已被收回'
+        );
+      }
+    );
+
+    sock.on('chat:message', async (msg: ChatMessageItem) => {
+      let resolvedMsg = msg;
+      if (msg.encryptedChatEnvelope) {
+        const clear = await decryptJsonPayload<{ text: string; color?: string }>(
+          e2eePassphrase,
+          msg.encryptedChatEnvelope
+        );
+        resolvedMsg = {
+          ...msg,
+          text: clear ? clear.text : '🔒 [E2EE 密钥不匹配，无法解密此消息]',
+          color: clear?.color || '#ffffff',
+        };
+      }
+      setMessages((prev) => [...prev.slice(-150), resolvedMsg]);
+      if (!msg.encryptedChatEnvelope || !resolvedMsg.text.startsWith('🔒 [')) {
+        setLatestMessage(resolvedMsg);
+      }
+    });
+
+    sock.on('sound:catalog_updated', (d: { sounds: SoundItem[] }) => {
+      if (Array.isArray(d?.sounds)) hydrateEncryptedSoundList(d.sounds);
+    });
+
+    // 播放音效（若是客户端 E2EE 加密上传的 .enc 密文文件，拉取到内存解密后通过临时 Blob 播放）
+    sock.on('sound:play', async (ev: SoundPlayEvent) => {
+      const fullUrl = ev.url.startsWith('http') ? ev.url : `${auth.serverUrl}${ev.url}`;
+      let displayName = ev.name;
+      let displayEmoji = ev.emoji;
+      let mime = ev.mimeType || 'audio/mpeg';
+
+      if (ev.encrypted && e2eePassphrase) {
+        if (ev.encryptedMeta) {
+          const meta = await decryptJsonPayload<{ name: string; emoji: string; mimeType?: string }>(
+            e2eePassphrase,
+            ev.encryptedMeta
+          );
+          if (meta) {
+            displayName = meta.name;
+            displayEmoji = meta.emoji;
+            mime = meta.mimeType || mime;
+          }
+        }
+        try {
+          const resp = await fetch(fullUrl);
+          const cipherBuf = await resp.arrayBuffer();
+          const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
+          if (!plainBuf) return;
+          const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mime }));
+          const audio = new Audio(blobUrl);
+          audio.volume = sfxVolRef.current;
+          audio.onended = () => URL.revokeObjectURL(blobUrl);
+          audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+        } catch {}
+      } else if (!ev.encrypted) {
+        const audio = new Audio(fullUrl);
+        audio.volume = sfxVolRef.current;
+        audio.play().catch(() => {});
+      }
+      showToast(`${displayEmoji} ${ev.triggeredBy} 播放了「${displayName}」`);
+    });
+
+    sock.on('theater:reaction', (ev: TheaterReactionEvent) => {
+      setLatestReaction(ev);
+      // 1~5 快捷键专属有梗真实音效（播放对应内置录音，即时响应）
+      const sfxMap: Record<TheaterReactionType, { file: string; label: string }> = {
+        cheer: { file: '/uploads/sounds/builtin_cheer.mp3', label: '🎉 欢呼燃起来!' },
+        oooh: { file: '/uploads/sounds/builtin_gong.mp3', label: '😱 卧槽?!' },
+        clap: { file: '/uploads/sounds/builtin_clap.mp3', label: '👏 666 鼓掌!' },
+        nooo: { file: '/uploads/sounds/builtin_boo.mp3', label: '🍅 飞番茄嘘声!' },
+        fireworks: { file: '/uploads/sounds/builtin_fireworks.mp3', label: '🎆 绝杀烟花!' },
+      };
+      const meta = sfxMap[ev.type];
+      if (meta && sfxVolRef.current > 0) {
+        const audio = new Audio(`${auth.serverUrl}${meta.file}`);
+        audio.volume = Math.min(1, sfxVolRef.current);
+        audio.play().catch(() => {});
+      }
+      if (meta) {
+        const seatStr = ev.seatId ? `${ev.seatId}号座 ` : '';
+        showToast(`[${seatStr}${ev.nickname}] ${meta.label}`);
+      }
+    });
+
+    // 播放零落盘 5 秒座位语音喊话（内存中解密即播、播完即焚）
+    sock.on('theater:voice_clip', async (ev: VoiceClipEvent) => {
+      try {
+        let plainBuf: ArrayBuffer | null = null;
+        if (ev.encryptedAudioB64 && e2eePassphrase) {
+          const cipherBuf = base64ToArrayBuffer(ev.encryptedAudioB64);
+          plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
+        } else if (ev.plainAudioB64) {
+          plainBuf = base64ToArrayBuffer(ev.plainAudioB64);
+        }
+        if (!plainBuf) return;
+        const blobUrl = URL.createObjectURL(
+          new Blob([plainBuf], { type: ev.mimeType || 'audio/webm' })
+        );
+        const audio = new Audio(blobUrl);
+        audio.volume = Math.min(1, sfxVolRef.current * 1.1);
+        audio.onended = () => URL.revokeObjectURL(blobUrl);
+        audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+        showToast(`🎙️ [${ev.seatId ? `${ev.seatId}号座 ` : ''}${ev.badgeText}] 座位语音喊话`);
+      } catch {}
+    });
+
+    sock.on('room:kicked', (d: { reason?: string }) => {
+      alert(d?.reason || '你已被房主移出放映厅');
+      setAuth(null);
+      setRawRoomState(null);
+    });
+
+    sock.on('connect_error', (err) => {
+      if (err.message.includes('SESSION_EXPIRED') || err.message.includes('UNAUTHORIZED')) {
+        setAuth(null);
+        setRawRoomState(null);
+      }
+    });
+
+    return () => {
+      sock.disconnect();
+      setSocket(null);
+    };
+  }, [auth?.serverUrl, auth?.token, e2eePassphrase, hydrateEncryptedSoundList, showToast]);
+
+  // 中场 BGM 同步（同样支持 .enc 密文音频在本地内存解密循环播放）
+  useEffect(() => {
+    const bgmEl = bgmAudioRef.current;
+    if (!bgmEl || !auth) return;
+    const track = roomState?.bgmTrack;
+
+    if (!track || !track.isPlaying) {
+      bgmEl.pause();
+      bgmEl.removeAttribute('src');
+      if (bgmBlobUrlRef.current) {
+        URL.revokeObjectURL(bgmBlobUrlRef.current);
+        bgmBlobUrlRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const fullUrl = track.url.startsWith('http') ? track.url : `${auth.serverUrl}${track.url}`;
+
+    (async () => {
+      if (track.encrypted && e2eePassphrase) {
+        const resp = await fetch(fullUrl);
+        const cipherBuf = await resp.arrayBuffer();
+        const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
+        if (!plainBuf || cancelled) return;
+        if (bgmBlobUrlRef.current) URL.revokeObjectURL(bgmBlobUrlRef.current);
+        const blobUrl = URL.createObjectURL(
+          new Blob([plainBuf], { type: track.mimeType || 'audio/mpeg' })
+        );
+        bgmBlobUrlRef.current = blobUrl;
+        bgmEl.src = blobUrl;
+      } else if (!track.encrypted) {
+        bgmEl.src = fullUrl;
+      }
+      bgmEl.loop = true;
+      bgmEl.volume = sfxVolume * 0.6;
+      bgmEl.play().catch(() => {});
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [auth, e2eePassphrase, roomState?.bgmTrack?.soundId, roomState?.bgmTrack?.isPlaying]);
+
+  useEffect(() => {
+    if (bgmAudioRef.current) {
+      bgmAudioRef.current.volume = sfxVolume * 0.6;
+    }
+  }, [sfxVolume]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (stageMainRef.current) {
+        await stageMainRef.current.requestFullscreen();
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!auth || !socket) return;
+
+    const isInputFocused = () => {
+      const tag = document.activeElement?.tagName.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select';
+    };
+
+    const reactionKeys: Record<string, TheaterReactionType> = {
+      '1': 'cheer',
+      '2': 'oooh',
+      '3': 'clap',
+      '4': 'nooo',
+      '5': 'fireworks',
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isInputFocused() || e.repeat) return;
+      if (reactionKeys[e.key]) {
+        socket.emit('theater:react', { type: reactionKeys[e.key] });
+      } else if (e.key.toLowerCase() === 'f' && e.shiftKey) {
+        toggleFullscreen();
+      } else if (e.key.toLowerCase() === 'f') {
+        setCameraMode((prev) => (prev === 'focus' ? 'seat' : 'focus'));
+      } else if (e.key.toLowerCase() === 'v' && !voice.micEnabled) {
+        voice.setMicActive(true);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isInputFocused()) return;
+      if (e.key.toLowerCase() === 'v' && voice.micEnabled) {
+        voice.setMicActive(false);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [auth, socket, voice, toggleFullscreen]);
+
+  const handleLeaveRoom = () => {
+    socket?.emit('room:leave_explicit');
+    socket?.disconnect();
+    setAuth(null);
+    setRawRoomState(null);
+    setMessages([]);
+  };
+
+  const handlePickSeat = useCallback(
+    (seatId: number) => {
+      socket?.emit('theater:pick_seat', { seatId });
+    },
+    [socket]
+  );
+
+  const handleUpdateScreenTransform = useCallback(
+    (next: ScreenTransformConfig) => {
+      socket?.emit('room:set_screen_transform', next);
+    },
+    [socket]
+  );
+
+  const handleAdjustSecondaryOffset = useCallback(
+    async (nextOffset: number) => {
+      if (!socket || !roomState?.secondaryStream) return;
+      const clamped = Math.max(-60, Math.min(60, Number(nextOffset.toFixed(2))));
+      if (e2eePassphrase && rawRoomState?.encryptedMediaEnvelope) {
+        const clearPayload: EncryptedMediaClearPayload = {
+          streamUrl: roomState.streamUrl,
+          streamTitle: roomState.streamTitle,
+          referer: roomState.referer,
+          secondaryStream: { ...roomState.secondaryStream, offsetSec: clamped },
+        };
+        const encryptedMediaEnvelope = await encryptJsonPayload(e2eePassphrase, clearPayload);
+        socket.emit('room:set_stream', {
+          streamUrl: '',
+          streamTitle: '',
+          mode: roomState.mode,
+          referer: '',
+          targetLiveLatencySec: roomState.targetLiveLatencySec,
+          encryptedMediaEnvelope,
+        });
+      } else {
+        socket.emit('sync:set_secondary_offset', { offsetSec: clamped });
+      }
+    },
+    [socket, roomState, rawRoomState?.encryptedMediaEnvelope, e2eePassphrase]
+  );
+
+  const handleAutoAlign = useCallback(async () => {
+    if (!socket || !roomState?.secondaryStream || autoAlignProgress !== null) return;
+    setAutoAlignProgress(0);
+    showToast('🎯 正在后台比对主画面与副路解说帧（约 5 秒）...');
+    try {
+      const result = await runVisualAutoAlign(
+        directVideoRef.current,
+        secondaryAudioRef.current,
+        (pct) => setAutoAlignProgress(pct)
+      );
+      if (result.ok) {
+        const nextOffset = (roomState.secondaryStream.offsetSec || 0) + result.deltaSec;
+        await handleAdjustSecondaryOffset(nextOffset);
+      }
+      showToast(result.message);
+    } finally {
+      setAutoAlignProgress(null);
+    }
+  }, [socket, roomState?.secondaryStream, autoAlignProgress, handleAdjustSecondaryOffset, showToast]);
+
+  if (!auth) {
+    return <JoinLobbyModal onAuthenticated={(bundle) => setAuth(bundle)} />;
+  }
+
+  const activeVideoEl =
+    roomState?.sourceMode === 'webrtc_screenshare'
+      ? screenShareVideoRef.current
+      : directVideoRef.current;
+
+  return (
+    <div
+      onClick={() => voice.unlockAudio()}
+      className="flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
+    >
+      {/* 严禁使用 display:none (hidden)，否则 Chromium 会节流视频解码与 requestVideoFrameCallback 导致 3D 银幕 8~10 秒才刷新一帧 */}
+      <video
+        ref={directVideoRef}
+        playsInline
+        aria-hidden="true"
+        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+      />
+      <video
+        ref={screenShareVideoRef}
+        playsInline
+        aria-hidden="true"
+        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+      />
+      <video
+        ref={secondaryAudioRef}
+        playsInline
+        aria-hidden="true"
+        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+      />
+      <audio ref={bgmAudioRef} className="hidden" />
+
+      <HostApprovalBar
+        serverUrl={auth.serverUrl}
+        token={auth.token}
+        e2eePassphrase={e2eePassphrase}
+        e2eeMediaActive={voice.e2eeMediaActive}
+        user={auth.user}
+        socket={socket}
+        roomState={roomState}
+        knocks={knocks}
+        driftMs={syncPlayer.driftMs}
+        currentMediaTime={syncPlayer.currentMediaTime}
+        wanEgressMbps={wanEgressMbps}
+        onSyncNow={() => syncPlayer.syncNow(true)}
+        cameraMode={cameraMode}
+        onChangeCameraMode={setCameraMode}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={toggleFullscreen}
+        isScreenSharing={voice.isScreenSharing}
+        screenCaptureInfo={voice.screenCaptureInfo}
+        onOpenScreenShareModal={() => setShowObsModal(true)}
+        onAdjustSecondaryOffset={handleAdjustSecondaryOffset}
+        onAutoAlign={handleAutoAlign}
+        autoAlignProgress={autoAlignProgress}
+        onLeaveRoom={handleLeaveRoom}
+        onNotify={showToast}
+      />
+
+      <ObsScreenShareModal
+        open={showObsModal}
+        onClose={() => setShowObsModal(false)}
+        isScreenSharing={voice.isScreenSharing}
+        livekitConnected={voice.connected}
+        currentTransform={roomState?.screenTransform || DEFAULT_SCREEN_TRANSFORM}
+        onUpdateTransform={handleUpdateScreenTransform}
+        onStartShare={voice.startScreenShare}
+        onStopShare={voice.stopScreenShare}
+        screenAudioGain={voice.screenAudioGain}
+        onChangeScreenAudioGain={voice.setScreenAudioGain}
+        screenAudioMuted={voice.screenAudioMuted}
+        onChangeScreenAudioMuted={voice.setScreenAudioMuted}
+        screenAudioLevel={voice.screenAudioLevel}
+        screenCaptureInfo={voice.screenCaptureInfo}
+      />
+
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        <main ref={stageMainRef} className="relative flex-1 h-full bg-black overflow-hidden">
+          <Theater3DStage
+            activeVideoEl={activeVideoEl}
+            roomState={roomState}
+            members={roomState?.members || []}
+            myUserId={auth.user.userId}
+            activeSpeakers={voice.activeSpeakers}
+            cameraMode={cameraMode}
+            latestReaction={latestReaction}
+            latestMessage={latestMessage}
+            danmakuEnabled={danmakuEnabled}
+            danmakuOpacity={danmakuOpacity}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={toggleFullscreen}
+            onChangeCameraMode={setCameraMode}
+            onPickSeat={handlePickSeat}
+          />
+
+          <SecondaryPipOverlay
+            secondaryStream={roomState?.secondaryStream || null}
+            secondaryVideoEl={secondaryAudioRef.current}
+          />
+
+          {(toastBanner || syncPlayer.streamError || voice.e2eeError) && (
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5">
+              {toastBanner && (
+                <div className="rounded-full bg-zinc-900/90 border border-zinc-700 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur">
+                  {toastBanner}
+                </div>
+              )}
+              {(syncPlayer.streamError || voice.e2eeError) && (
+                <div className="rounded-xl bg-rose-950/90 border border-rose-700 px-4 py-2 text-xs text-rose-200 shadow-lg">
+                  {voice.e2eeError || syncPlayer.streamError}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+
+        <SideInteractionDock
+          serverUrl={auth.serverUrl}
+          token={auth.token}
+          e2eePassphrase={e2eePassphrase}
+          user={auth.user}
+          socket={socket}
+          roomState={roomState}
+          messages={messages}
+          sounds={sounds}
+          danmakuEnabled={danmakuEnabled}
+          onToggleDanmaku={setDanmakuEnabled}
+          danmakuOpacity={danmakuOpacity}
+          onChangeDanmakuOpacity={setDanmakuOpacity}
+          voiceConnected={voice.connected}
+          micEnabled={voice.micEnabled}
+          onToggleMic={voice.toggleMic}
+          denoiseMode={voice.denoiseMode}
+          denoiseStatus={voice.denoiseStatus}
+          onSwitchDenoise={voice.switchDenoiseMode}
+          activeSpeakers={voice.activeSpeakers}
+          spatialAudioEnabled={spatialAudioEnabled}
+          onToggleSpatialAudio={setSpatialAudioEnabled}
+          autoDucking={autoDucking}
+          onToggleAutoDucking={setAutoDucking}
+          memberVolumes={voice.memberVolumes}
+          onChangeMemberVolume={voice.setIndividualVolume}
+          primaryVolume={primaryVolume}
+          onChangePrimaryVolume={setPrimaryVolume}
+          secondaryVolume={secondaryVolume}
+          onChangeSecondaryVolume={setSecondaryVolume}
+          masterVoiceVolume={masterVoiceVolume}
+          onChangeMasterVoiceVolume={setMasterVoiceVolume}
+          sfxVolume={sfxVolume}
+          onChangeSfxVolume={setSfxVolume}
+        />
+      </div>
+    </div>
+  );
+}

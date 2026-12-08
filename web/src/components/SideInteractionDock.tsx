@@ -1,0 +1,865 @@
+import React, { useRef, useState } from 'react';
+import {
+  MessageSquare,
+  Mic,
+  MicOff,
+  Music2,
+  Armchair,
+  Send,
+  Upload,
+  Volume2,
+  Sparkles,
+  UserMinus,
+  MonitorUp,
+  Radio,
+  Lock,
+} from 'lucide-react';
+import type { Socket } from 'socket.io-client';
+import type {
+  AuthUser,
+  ChatMessageItem,
+  DenoiseMode,
+  FanAvatar,
+  RoomStateSnapshot,
+  SoundCategory,
+  SoundItem,
+  TheaterReactionType,
+} from '../types';
+import {
+  arrayBufferToBase64,
+  encryptBinaryBuffer,
+  encryptJsonPayload,
+} from '../utils/e2eeCrypto';
+
+interface SideInteractionDockProps {
+  serverUrl: string;
+  token: string;
+  e2eePassphrase: string;
+  user: AuthUser;
+  socket: Socket | null;
+  roomState: RoomStateSnapshot | null;
+  messages: ChatMessageItem[];
+  sounds: SoundItem[];
+  danmakuEnabled: boolean;
+  onToggleDanmaku: (v: boolean) => void;
+  danmakuOpacity: number;
+  onChangeDanmakuOpacity: (v: number) => void;
+  voiceConnected: boolean;
+  micEnabled: boolean;
+  onToggleMic: () => void;
+  denoiseMode: DenoiseMode;
+  denoiseStatus: string;
+  onSwitchDenoise: (m: DenoiseMode) => void;
+  activeSpeakers: string[];
+  spatialAudioEnabled: boolean;
+  onToggleSpatialAudio: (v: boolean) => void;
+  autoDucking: boolean;
+  onToggleAutoDucking: (v: boolean) => void;
+  memberVolumes: Record<string, number>;
+  onChangeMemberVolume: (userId: string, vol: number) => void;
+  primaryVolume: number;
+  onChangePrimaryVolume: (v: number) => void;
+  secondaryVolume: number;
+  onChangeSecondaryVolume: (v: number) => void;
+  masterVoiceVolume: number;
+  onChangeMasterVoiceVolume: (v: number) => void;
+  sfxVolume: number;
+  onChangeSfxVolume: (v: number) => void;
+}
+
+export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
+  serverUrl,
+  token,
+  e2eePassphrase,
+  user,
+  socket,
+  roomState,
+  messages,
+  sounds,
+  danmakuEnabled,
+  onToggleDanmaku,
+  danmakuOpacity,
+  onChangeDanmakuOpacity,
+  voiceConnected,
+  micEnabled,
+  onToggleMic,
+  denoiseMode,
+  denoiseStatus,
+  onSwitchDenoise,
+  activeSpeakers,
+  spatialAudioEnabled,
+  onToggleSpatialAudio,
+  autoDucking,
+  onToggleAutoDucking,
+  memberVolumes,
+  onChangeMemberVolume,
+  primaryVolume,
+  onChangePrimaryVolume,
+  secondaryVolume,
+  onChangeSecondaryVolume,
+  masterVoiceVolume,
+  onChangeMasterVoiceVolume,
+  sfxVolume,
+  onChangeSfxVolume,
+}) => {
+  const [activeTab, setActiveTab] = useState<'chat' | 'voice' | 'sfx' | 'seats'>('chat');
+  const [chatText, setChatText] = useState('');
+  const [sendAsDanmaku, setSendAsDanmaku] = useState(true);
+  const [danmakuColor, setDanmakuColor] = useState('#ffffff');
+
+  const [sfxFilter, setSfxFilter] = useState<'all' | SoundCategory>('all');
+  const [uploadName, setUploadName] = useState('');
+  const [uploadCategory, setUploadCategory] = useState<SoundCategory>('meme');
+  const [uploadEmoji, setUploadEmoji] = useState('🔊');
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [recordingClip, setRecordingClip] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const clipChunksRef = useRef<BlobPart[]>([]);
+
+  // 聊天与弹幕发送（开启 E2EE 时在本地加密为 AES-256-GCM 密文信封，服务器内存零明文）
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = chatText.trim();
+    if (!trimmed || !socket) return;
+    setChatText('');
+
+    if (e2eePassphrase) {
+      const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
+        text: trimmed,
+        color: danmakuColor,
+      });
+      socket.emit('chat:send', {
+        text: '',
+        danmaku: sendAsDanmaku,
+        encryptedChatEnvelope,
+      });
+    } else {
+      socket.emit('chat:send', {
+        text: trimmed,
+        danmaku: sendAsDanmaku,
+        color: danmakuColor,
+      });
+    }
+  };
+
+  // 自定义音效与 BGM 上传（开启 E2EE 时在本地加密音频二进制与名称元数据后再上传 .enc 密文块，云盘零明文）
+  const handleUploadSound = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const file = fileInputRef.current?.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    try {
+      const cleanName = uploadName.trim() || file.name.replace(/\.[^.]+$/, '');
+      const form = new FormData();
+
+      if (e2eePassphrase) {
+        const rawBuf = await file.arrayBuffer();
+        const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
+        const encryptedMeta = await encryptJsonPayload(e2eePassphrase, {
+          name: cleanName,
+          emoji: uploadEmoji,
+          mimeType: file.type || 'audio/mpeg',
+        });
+        form.append('encrypted', 'true');
+        form.append('encryptedMeta', encryptedMeta);
+        form.append('mimeType', file.type || 'audio/mpeg');
+        form.append('category', uploadCategory);
+        form.append('file', new Blob([cipherBuf], { type: 'application/octet-stream' }), 'cipher.enc');
+      } else {
+        form.append('encrypted', 'false');
+        form.append('name', cleanName);
+        form.append('category', uploadCategory);
+        form.append('emoji', uploadEmoji);
+        form.append('file', file);
+      }
+
+      await fetch(`${serverUrl}/api/sounds/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      setUploadName('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // 5 秒座位语音喊话（零磁盘落盘！本地直接 AES-256-GCM 加密后通过内存广播）
+  const startVoiceClipRecord = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
+      clipChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) clipChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
+        if (blob.size < 200 || !socket) return;
+        const rawBuf = await blob.arrayBuffer();
+
+        if (e2eePassphrase) {
+          const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
+          socket.emit('theater:voice_clip_relay', {
+            encryptedAudioB64: arrayBufferToBase64(cipherBuf),
+            mimeType: 'audio/webm',
+          });
+        } else {
+          socket.emit('theater:voice_clip_relay', {
+            plainAudioB64: arrayBufferToBase64(rawBuf),
+            mimeType: 'audio/webm',
+          });
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setRecordingClip(true);
+      window.setTimeout(() => {
+        if (mediaRecorderRef.current?.state === 'recording') {
+          mediaRecorderRef.current.stop();
+          setRecordingClip(false);
+        }
+      }, 5000);
+    } catch {
+      setRecordingClip(false);
+    }
+  };
+
+  const stopVoiceClipRecord = () => {
+    if (mediaRecorderRef.current?.state === 'recording') {
+      mediaRecorderRef.current.stop();
+    }
+    setRecordingClip(false);
+  };
+
+  const members = roomState?.members || [];
+  const filteredSounds =
+    sfxFilter === 'all' ? sounds : sounds.filter((s) => s.category === sfxFilter);
+
+  const triggerReaction = (type: TheaterReactionType) => {
+    socket?.emit('theater:react', { type });
+  };
+
+  return (
+    <aside className="flex flex-col w-full md:w-88 lg:w-96 h-full border-l border-zinc-800/90 bg-zinc-950/95 z-30">
+      <div className="grid grid-cols-4 border-b border-zinc-800 text-xs font-medium">
+        <button
+          type="button"
+          onClick={() => setActiveTab('chat')}
+          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
+            activeTab === 'chat'
+              ? 'border-sky-500 text-white'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <MessageSquare className="w-3.5 h-3.5" /> 弹幕
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('voice')}
+          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
+            activeTab === 'voice'
+              ? 'border-emerald-500 text-white'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Mic className="w-3.5 h-3.5" /> 语音 ({members.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('sfx')}
+          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
+            activeTab === 'sfx'
+              ? 'border-amber-500 text-white'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Music2 className="w-3.5 h-3.5" /> 道具音效
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('seats')}
+          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
+            activeTab === 'seats'
+              ? 'border-purple-500 text-white'
+              : 'border-transparent text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Armchair className="w-3.5 h-3.5" /> 选座
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3">
+        {activeTab === 'chat' && (
+          <div className="flex flex-col h-full">
+            <div className="flex items-center justify-between rounded-xl bg-zinc-900/90 border border-zinc-800 px-3 py-2 mb-2 text-xs">
+              <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={danmakuEnabled}
+                  onChange={(e) => onToggleDanmaku(e.target.checked)}
+                />
+                显示悬浮弹幕
+              </label>
+              <div className="flex items-center gap-1.5 text-zinc-400">
+                <span>透明度</span>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={1}
+                  step={0.05}
+                  value={danmakuOpacity}
+                  onChange={(e) => onChangeDanmakuOpacity(Number(e.target.value))}
+                  className="w-20"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-5 gap-1 mb-2">
+              {(
+                [
+                  ['cheer', '🎉 欢呼'],
+                  ['oooh', '😱 惊呼'],
+                  ['clap', '👏 鼓掌'],
+                  ['nooo', '🍅 嘘声'],
+                  ['fireworks', '🎆 烟花'],
+                ] as Array<[TheaterReactionType, string]>
+              ).map(([t, label]) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => triggerReaction(t)}
+                  className="rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 py-1.5 text-[11px] text-zinc-200 transition"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {messages.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-8">
+                  {e2eePassphrase
+                    ? '🔒 端到端加密聊天已就绪，云端服务器无法窥探任何发言与弹幕'
+                    : '放映厅已就绪，发条弹幕打个招呼吧！'}
+                </p>
+              ) : (
+                messages.map((m) => (
+                  <div key={m.id} className="rounded-xl bg-zinc-900/75 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between mb-0.5">
+                      <span
+                        className={`font-semibold ${
+                          m.role === 'host' ? 'text-amber-400' : 'text-sky-400'
+                        }`}
+                      >
+                        {m.role === 'host' ? '👑 ' : ''}
+                        {m.nickname}
+                      </span>
+                      <span className="text-[10px] text-zinc-500">
+                        {new Date(m.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <p className="text-zinc-100 break-words">{m.text}</p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <form onSubmit={handleSendChat} className="mt-2 pt-2 border-t border-zinc-800 space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <label className="flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendAsDanmaku}
+                    onChange={(e) => setSendAsDanmaku(e.target.checked)}
+                  />
+                  同步飘过巨幕弹幕
+                </label>
+                <div className="flex items-center gap-1">
+                  {['#ffffff', '#38bdf8', '#facc15', '#4ade80', '#fb7185'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setDanmakuColor(c)}
+                      style={{ backgroundColor: c }}
+                      className={`w-4 h-4 rounded-full border ${
+                        danmakuColor === c ? 'border-white scale-125' : 'border-transparent'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={chatText}
+                  onChange={(e) => setChatText(e.target.value)}
+                  placeholder={e2eePassphrase ? '发送端到端加密聊天/弹幕...' : '发送聊天或弹幕...'}
+                  className="flex-1 rounded-xl bg-zinc-900 border border-zinc-700 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-sky-600 hover:bg-sky-500 px-3 py-2 text-white"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {activeTab === 'voice' && (
+          <div className="space-y-3 text-xs">
+            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">
+                  {voiceConnected
+                    ? e2eePassphrase
+                      ? '🔒 LiveKit 帧级 E2EE 已连接'
+                      : '🟢 LiveKit 已连接'
+                    : '🟡 连接中...'}
+                </span>
+                <span className="text-[11px] text-emerald-400">{denoiseStatus}</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={onToggleMic}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 font-semibold transition ${
+                    micEnabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                  }`}
+                >
+                  {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                  {micEnabled ? '麦克风已开' : '点击开麦 (或按 V)'}
+                </button>
+
+                <button
+                  type="button"
+                  onMouseDown={startVoiceClipRecord}
+                  onMouseUp={stopVoiceClipRecord}
+                  onTouchStart={startVoiceClipRecord}
+                  onTouchEnd={stopVoiceClipRecord}
+                  className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition ${
+                    recordingClip
+                      ? 'bg-rose-600 text-white animate-pulse'
+                      : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                  }`}
+                >
+                  <Radio className="w-4 h-4" />
+                  {recordingClip ? '松开加密发送...' : '按住录 5s 喊话 (零落盘)'}
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-zinc-400 mb-1">实时语音降噪引擎</label>
+                <select
+                  value={denoiseMode}
+                  onChange={(e) => onSwitchDenoise(e.target.value as DenoiseMode)}
+                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-zinc-100"
+                >
+                  <option value="rnnoise">✨ AI 深度降噪 (RNNoise WASM · 过滤键盘/风扇)</option>
+                  <option value="browser">🎙️ 浏览器标准降噪</option>
+                  <option value="off">🎵 原声直通</option>
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-1.5 pt-1">
+                <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
+                  <span>🎧 3D 影院座位空间立体声 (HRTF)</span>
+                  <input
+                    type="checkbox"
+                    checked={spatialAudioEnabled}
+                    onChange={(e) => onToggleSpatialAudio(e.target.checked)}
+                  />
+                </label>
+                <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
+                  <span>🔉 有人说话自动压低巨幕音量 (Auto-Ducking)</span>
+                  <input
+                    type="checkbox"
+                    checked={autoDucking}
+                    onChange={(e) => onToggleAutoDucking(e.target.checked)}
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2">
+              <span className="font-semibold text-zinc-200 flex items-center gap-1">
+                <Volume2 className="w-3.5 h-3.5 text-sky-400" /> 本地四路独立混音台
+              </span>
+              <div className="space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">主巨幕 / 投屏音量</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={primaryVolume}
+                    onChange={(e) => onChangePrimaryVolume(Number(e.target.value))}
+                    className="w-36"
+                  />
+                </div>
+                {roomState?.secondaryStream && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400">副路解说音轨音量</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={secondaryVolume}
+                      onChange={(e) => onChangeSecondaryVolume(Number(e.target.value))}
+                      className="w-36"
+                    />
+                  </div>
+                )}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">好友语音总音量</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={masterVoiceVolume}
+                    onChange={(e) => onChangeMasterVoiceVolume(Number(e.target.value))}
+                    className="w-36"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">幽默道具 & BGM 音量</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={sfxVolume}
+                    onChange={(e) => onChangeSfxVolume(Number(e.target.value))}
+                    className="w-36"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <span className="font-semibold text-zinc-300 block">在场好友 ({members.length})</span>
+              {members.map((m) => {
+                const speaking = activeSpeakers.includes(m.userId);
+                return (
+                  <div
+                    key={m.userId}
+                    className={`rounded-xl border p-2.5 transition ${
+                      speaking
+                        ? 'bg-emerald-950/40 border-emerald-500/80'
+                        : 'bg-zinc-900/80 border-zinc-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          style={{ backgroundColor: m.avatar.jacketColor }}
+                          className={`w-3 h-3 rounded-full ${
+                            speaking ? 'ring-2 ring-emerald-400' : ''
+                          }`}
+                        />
+                        <span className="font-semibold text-white">
+                          {m.nickname} {m.userId === user.userId ? '(我)' : ''}
+                        </span>
+                        <span className="text-[10px] text-zinc-400">
+                          {m.isLan ? '🏠内网' : '🌐外网'} · {m.seatId ? `${m.seatId}座` : '未入座'}
+                        </span>
+                      </div>
+
+                      {user.role === 'host' && m.userId !== user.userId && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              socket?.emit('host:set_screenshare_perm', {
+                                userId: m.userId,
+                                canScreenShare: !m.canScreenShare,
+                              })
+                            }
+                            title={m.canScreenShare ? '撤回投屏权限' : '授权投屏'}
+                            className={`p-1 rounded ${
+                              m.canScreenShare
+                                ? 'bg-purple-600 text-white'
+                                : 'bg-zinc-800 text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            <MonitorUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              socket?.emit('host:kick_member', { userId: m.userId })
+                            }
+                            title="移出放映厅"
+                            className="p-1 rounded bg-zinc-800 text-rose-400 hover:bg-rose-700 hover:text-white"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {m.userId !== user.userId && (
+                      <div className="flex items-center gap-2 mt-1.5 text-[10px] text-zinc-400">
+                        <span>个人音量</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={2}
+                          step={0.05}
+                          value={memberVolumes[m.userId] ?? 1}
+                          onChange={(e) => onChangeMemberVolume(m.userId, Number(e.target.value))}
+                          className="flex-1"
+                        />
+                        <span>{Math.round((memberVolumes[m.userId] ?? 1) * 100)}%</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'sfx' && (
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ['all', '全部'],
+                  ['cheer', '欢呼'],
+                  ['boo', '嘘声'],
+                  ['meme', '热梗'],
+                  ['custom', '自定义'],
+                  ['bgm', '中场歌单'],
+                ] as Array<['all' | SoundCategory, string]>
+              ).map(([cat, label]) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSfxFilter(cat)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                    sfxFilter === cat
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {user.role === 'host' && (
+              <div className="flex items-center justify-between rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2">
+                <span className="text-zinc-300">全场观众道具禁言</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(roomState?.propsMuted)}
+                  onChange={(e) =>
+                    socket?.emit('room:mute_props', { muted: e.target.checked })
+                  }
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              {filteredSounds.map((s) => (
+                <div
+                  key={s.id}
+                  className="group relative flex flex-col justify-between rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 p-2.5 transition"
+                >
+                  <button
+                    type="button"
+                    onClick={() => socket?.emit('sound:trigger', { soundId: s.id })}
+                    className="text-left"
+                  >
+                    <div className="text-lg mb-0.5">{s.emoji}</div>
+                    <div className="font-semibold text-zinc-100 truncate">{s.name}</div>
+                    <div className="text-[10px] text-zinc-500">
+                      {s.builtin
+                        ? '内置道具'
+                        : `${s.encrypted ? '🔒 E2EE 密文 · ' : ''}${s.uploadedBy || '好友'}`}
+                    </div>
+                  </button>
+
+                  {user.role === 'host' && s.category === 'bgm' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        socket?.emit('bgm:set', {
+                          soundId: roomState?.bgmTrack?.soundId === s.id ? null : s.id,
+                          isPlaying: true,
+                        })
+                      }
+                      className="mt-1.5 rounded bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 py-0.5 text-[10px]"
+                    >
+                      {roomState?.bgmTrack?.soundId === s.id ? '停止中场 BGM' : '设为全场 BGM'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <form
+              onSubmit={handleUploadSound}
+              className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 space-y-2"
+            >
+              <span className="font-semibold text-zinc-200 flex items-center gap-1">
+                {e2eePassphrase ? (
+                  <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                {e2eePassphrase ? '客户端加密后上传音效/歌曲 (云盘零明文)' : '上传自定义梗语音 / 歌曲'}
+              </span>
+              <input
+                ref={fileInputRef}
+                type="file"
+                required
+                accept="audio/*,.mp3,.wav,.ogg,.m4a,.webm"
+                className="w-full text-[11px] text-zinc-400"
+              />
+              <div className="grid grid-cols-3 gap-1.5">
+                <input
+                  type="text"
+                  maxLength={24}
+                  value={uploadName}
+                  onChange={(e) => setUploadName(e.target.value)}
+                  placeholder="道具名称"
+                  className="col-span-2 rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1 text-white"
+                />
+                <input
+                  type="text"
+                  maxLength={4}
+                  value={uploadEmoji}
+                  onChange={(e) => setUploadEmoji(e.target.value)}
+                  placeholder="Emoji"
+                  className="rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1 text-center text-white"
+                />
+              </div>
+              <div className="flex gap-2">
+                <select
+                  value={uploadCategory}
+                  onChange={(e) => setUploadCategory(e.target.value as SoundCategory)}
+                  className="flex-1 rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-zinc-200"
+                >
+                  <option value="meme">幽默热梗</option>
+                  <option value="cheer">欢呼音效</option>
+                  <option value="boo">喝倒彩/嘘声</option>
+                  <option value="custom">自定义音效</option>
+                  <option value="bgm">中场歌曲 (BGM)</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={uploading}
+                  className="rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 px-3 py-1.5 font-semibold text-white"
+                >
+                  {uploading ? '加密上传中...' : '上传'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {activeTab === 'seats' && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 text-center">
+              <div className="mx-auto mb-3 w-4/5 rounded-full bg-gradient-to-r from-sky-500/30 via-white/70 to-purple-500/30 py-1 text-[11px] font-bold text-zinc-950">
+                16:9 放映厅主巨幕方向
+              </div>
+
+              <div className="space-y-2">
+                {[0, 1, 2].map((row) => (
+                  <div key={row} className="flex items-center justify-center gap-1.5">
+                    <span className="text-[10px] text-zinc-500 w-7">{row + 1}排</span>
+                    {Array.from({ length: 7 }, (_, col) => {
+                      const seatId = row * 7 + col + 1;
+                      const occupant = members.find((m) => m.seatId === seatId);
+                      const isMine = occupant?.userId === user.userId;
+                      return (
+                        <button
+                          key={seatId}
+                          type="button"
+                          disabled={Boolean(occupant && !isMine)}
+                          onClick={() => socket?.emit('theater:pick_seat', { seatId })}
+                          style={
+                            occupant ? { backgroundColor: occupant.avatar.jacketColor } : undefined
+                          }
+                          className={`w-8 h-8 rounded-t-xl rounded-b-md text-[10px] font-bold border transition ${
+                            isMine
+                              ? 'border-white text-white ring-2 ring-sky-400'
+                              : occupant
+                              ? 'border-zinc-700 text-white opacity-90 cursor-not-allowed'
+                              : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-400'
+                          }`}
+                        >
+                          {occupant ? occupant.nickname.slice(0, 2) : seatId}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-3">
+                点击空位即可换座（开启 3D 空间立体声后，左右邻座听感会随你的座位实时变化）
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2">
+              <span className="font-semibold text-zinc-200 flex items-center gap-1">
+                <Sparkles className="w-3.5 h-3.5 text-purple-400" /> 局内实时更换队服/头饰
+              </span>
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">外套颜色</span>
+                <div className="flex gap-1.5">
+                  {['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() =>
+                        socket?.emit('theater:update_avatar', { jacketColor: c } as Partial<FanAvatar>)
+                      }
+                      style={{ backgroundColor: c }}
+                      className="w-5 h-5 rounded-full border border-white/40"
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">头饰切换</span>
+                <select
+                  onChange={(e) =>
+                    socket?.emit('theater:update_avatar', {
+                      accessory: e.target.value as FanAvatar['accessory'],
+                    })
+                  }
+                  className="rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-zinc-200"
+                >
+                  <option value="none">无头饰</option>
+                  <option value="cap">棒球帽</option>
+                  <option value="glasses">墨镜</option>
+                  <option value="headband">发带</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};
