@@ -1,15 +1,51 @@
 const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, session, shell } = require('electron');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const path = require('node:path');
 const fs = require('node:fs');
 const { LocalServerManager } = require('./localServer.cjs');
 
+// 高帧率 60fps 投屏防后台降频开关：切到游戏/播放器窗口时绝不将 SyncStage 渲染与编码降为 5~10fps
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+
 const execFileAsync = promisify(execFile);
 
 const refererRulesByHost = new Map();
-let pendingCaptureConfig = { sourceId: null, audioMode: 'system' };
+let pendingCaptureConfig = { sourceId: null, audioMode: 'system_no_self' };
+let wasapiCaptureProc = null;
 const localServer = new LocalServerManager();
+
+function resolveWasapiCapturePath() {
+  if (process.platform !== 'win32') return '';
+  const candidates = [
+    path.join(process.resourcesPath || '', 'bin', 'wasapi-capture.exe'),
+    path.join(__dirname, 'bin', 'wasapi-capture.exe'),
+    path.join(__dirname, '..', 'electron', 'bin', 'wasapi-capture.exe'),
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return '';
+}
+
+function stopWasapiCapture() {
+  if (wasapiCaptureProc) {
+    const proc = wasapiCaptureProc;
+    wasapiCaptureProc = null;
+    try {
+      proc.stdin?.end();
+    } catch {}
+    setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {}
+    }, 150);
+  }
+}
 
 function resolveYtDlpPath() {
   const exe = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
@@ -426,7 +462,12 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false,
     },
+  });
+
+  win.webContents.on('did-start-navigation', () => {
+    stopWasapiCapture();
   });
 
   // 1. OBS 风格屏幕 / 窗口采集处理器：根据前端弹窗选定的 sourceId 与音频模式精准采集
@@ -442,9 +483,10 @@ function createWindow() {
           sources.find((s) => s.id === pendingCaptureConfig.sourceId)) ||
         sources[0];
       const audioMode = pendingCaptureConfig.audioMode || 'system';
-      pendingCaptureConfig = { sourceId: null, audioMode: 'system' };
+      pendingCaptureConfig = { sourceId: null, audioMode: 'system_no_self' };
 
-      if (audioMode === 'none') {
+      // window / system_no_self 模式由原生 wasapi-capture.exe 独立采音（彻底消除好友自声回环），此处只采纯视频轨
+      if (audioMode === 'none' || audioMode === 'window' || audioMode === 'system_no_self') {
         callback({ video: chosen });
       } else {
         callback({ video: chosen, audio: 'loopback' });
@@ -554,11 +596,142 @@ ipcMain.handle('syncstage:list-capture-sources', async () => {
 });
 
 ipcMain.handle('syncstage:prepare-capture', async (_event, opts) => {
+  const mode = opts?.audioMode;
   pendingCaptureConfig = {
     sourceId: opts?.sourceId || null,
-    audioMode: opts?.audioMode === 'none' ? 'none' : 'system',
+    audioMode:
+      mode === 'none' || mode === 'window' || mode === 'system_no_self' || mode === 'system'
+        ? mode
+        : 'system',
   };
+  return { ok: true, wasapiAvailable: Boolean(resolveWasapiCapturePath()) };
+});
+
+ipcMain.handle('syncstage:start-wasapi-capture', async (event, opts) => {
+  stopWasapiCapture();
+  const binPath = resolveWasapiCapturePath();
+  if (!binPath) {
+    return { ok: false, error: '未检测到 wasapi-capture.exe，已回退至系统音频采集' };
+  }
+
+  const mode = opts?.mode === 'window' ? 'include' : 'exclude';
+  const args = ['--mode', mode];
+
+  if (mode === 'include') {
+    const srcId = String(opts?.sourceId || '');
+    const m = /^window:(\d+):/i.exec(srcId);
+    if (!m) {
+      return { ok: false, error: '所选采集源不是应用窗口，无法按窗口独占采音' };
+    }
+    args.push('--hwnd', m[1]);
+  } else {
+    args.push('--pid', String(process.pid));
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    let stderrBuf = '';
+    const proc = spawn(binPath, args, {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    wasapiCaptureProc = proc;
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    const readyTimer = setTimeout(() => {
+      if (!settled) {
+        stopWasapiCapture();
+        finish({ ok: false, error: `WASAPI 采音初始化超时 (${stderrBuf.trim() || 'timeout'})` });
+      }
+    }, 2500);
+
+    // 聚合成 20ms (960 帧 × 2 声道 × 4 字节 = 7680 字节) 规整包发给渲染进程 AudioWorklet
+    const CHUNK_BYTES = 7680;
+    let carry = Buffer.alloc(0);
+
+    proc.stdout.on('data', (data) => {
+      if (wasapiCaptureProc !== proc) return;
+      const merged = carry.length > 0 ? Buffer.concat([carry, data]) : data;
+      let offset = 0;
+      while (offset + CHUNK_BYTES <= merged.length) {
+        const slice = Buffer.from(merged.subarray(offset, offset + CHUNK_BYTES));
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('syncstage:wasapi-pcm', slice);
+        }
+        offset += CHUNK_BYTES;
+      }
+      carry = offset < merged.length ? Buffer.from(merged.subarray(offset)) : Buffer.alloc(0);
+    });
+
+    proc.stderr.on('data', (d) => {
+      stderrBuf += d.toString();
+      if (!settled && stderrBuf.includes('READY:')) {
+        clearTimeout(readyTimer);
+        finish({ ok: true, mode });
+      }
+    });
+
+    proc.on('error', (err) => {
+      clearTimeout(readyTimer);
+      if (wasapiCaptureProc === proc) wasapiCaptureProc = null;
+      finish({ ok: false, error: err.message });
+    });
+
+    proc.on('exit', (code) => {
+      clearTimeout(readyTimer);
+      if (wasapiCaptureProc === proc) wasapiCaptureProc = null;
+      if (!settled) {
+        finish({ ok: false, error: `WASAPI 采音退出 (code=${code}): ${stderrBuf.trim()}` });
+      }
+    });
+  });
+});
+
+ipcMain.handle('syncstage:stop-wasapi-capture', async () => {
+  stopWasapiCapture();
   return { ok: true };
+});
+
+ipcMain.handle('syncstage:detect-public-ip', async () => {
+  const ip = await localServer.detectPublicIpNow();
+  return { ip };
+});
+
+ipcMain.handle('syncstage:open-firewall-ports', async () => {
+  if (process.platform !== 'win32') {
+    return { ok: false, error: '仅 Windows 需要防火墙放行助手' };
+  }
+  const cfg = localServer.ensureConfig();
+  const webPort = Number(cfg.port) || 3001;
+  const cmds = [
+    `netsh advfirewall firewall delete rule name="SyncStage3D-TCP" >nul 2>&1`,
+    `netsh advfirewall firewall delete rule name="SyncStage3D-UDP" >nul 2>&1`,
+    `netsh advfirewall firewall add rule name="SyncStage3D-TCP" dir=in action=allow protocol=TCP localport=${webPort},7880,7881`,
+    `netsh advfirewall firewall add rule name="SyncStage3D-UDP" dir=in action=allow protocol=UDP localport=7882,3478`,
+  ].join(' & ');
+
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Start-Process cmd.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '/c ${cmds.replace(/'/g, "''")}'`,
+      ],
+      { timeout: 30000, windowsHide: true }
+    );
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '用户取消了防火墙管理员授权或执行失败',
+    };
+  }
 });
 
 ipcMain.handle('syncstage:resolve-stream-local', async (_event, payload) => {
@@ -609,10 +782,12 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  stopWasapiCapture();
   localServer.stopSync();
 });
 
 app.on('window-all-closed', () => {
+  stopWasapiCapture();
   localServer.stopSync();
   if (process.platform !== 'darwin') app.quit();
 });

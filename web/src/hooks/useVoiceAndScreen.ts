@@ -24,6 +24,72 @@ import {
   type ScreenSharePublishConfig,
   type TheaterMember,
 } from '../types';
+import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
+
+// 零延迟立体声 48kHz Float32 PCM 环形缓冲 AudioWorklet（用于接收 Electron wasapi-capture.exe 进程级无回环音频）
+const WASAPI_PCM_WORKLET_CODE = `
+class WasapiPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 24000; // 0.5s stereo frames @ 48kHz
+    this.left = new Float32Array(this.cap);
+    this.right = new Float32Array(this.cap);
+    this.rIdx = 0;
+    this.wIdx = 0;
+    this.count = 0;
+    this.port.onmessage = (e) => {
+      const data = e.data;
+      if (!(data instanceof Float32Array)) return;
+      const frames = data.length >> 1;
+      for (let i = 0; i < frames; i++) {
+        this.left[this.wIdx] = data[i * 2];
+        this.right[this.wIdx] = data[i * 2 + 1];
+        this.wIdx = (this.wIdx + 1) % this.cap;
+        if (this.count < this.cap) {
+          this.count++;
+        } else {
+          this.rIdx = (this.rIdx + 1) % this.cap;
+        }
+      }
+      // 控制最大累积延迟不超过 ~90ms，防止音画缓慢漂移
+      const maxLag = 4320;
+      if (this.count > maxLag) {
+        const drop = this.count - 1920;
+        this.rIdx = (this.rIdx + drop) % this.cap;
+        this.count -= drop;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const outL = outputs[0][0];
+    const outR = outputs[0][1] || outL;
+    if (!outL) return true;
+    const n = outL.length;
+    if (this.count >= n) {
+      for (let i = 0; i < n; i++) {
+        outL[i] = this.left[this.rIdx];
+        if (outR !== outL) outR[i] = this.right[this.rIdx];
+        this.rIdx = (this.rIdx + 1) % this.cap;
+      }
+      this.count -= n;
+    } else {
+      for (let i = 0; i < n; i++) {
+        if (this.count > 0) {
+          outL[i] = this.left[this.rIdx];
+          if (outR !== outL) outR[i] = this.right[this.rIdx];
+          this.rIdx = (this.rIdx + 1) % this.cap;
+          this.count--;
+        } else {
+          outL[i] = 0;
+          if (outR !== outL) outR[i] = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('wasapi-pcm-processor', WasapiPcmProcessor);
+`;
 
 class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
   name = 'rnnoise-wasm-processor';
@@ -90,12 +156,14 @@ interface RemoteAudioPipeline {
 
 interface ScreenShareAudioMixer {
   ctx: AudioContext;
-  source: MediaStreamAudioSourceNode;
+  source: AudioNode;
   gainNode: GainNode;
   limiter: DynamicsCompressorNode;
   analyser: AnalyserNode;
   dest: MediaStreamAudioDestinationNode;
-  rafId: number;
+  meterTimerId: number;
+  unsubWasapi?: () => void;
+  workletBlobUrl?: string;
 }
 
 interface UseVoiceAndScreenParams {
@@ -105,12 +173,16 @@ interface UseVoiceAndScreenParams {
   e2eeRequired: boolean;
   socket: Socket | null;
   screenVideoRef: React.RefObject<HTMLVideoElement | null>;
+  directVideoRef?: React.RefObject<HTMLVideoElement | null>;
+  primaryAudioRef?: React.RefObject<HTMLAudioElement | null>;
   members: TheaterMember[];
   myUserId: string | null;
   masterVoiceVolume: number;
   screenAudioVolume: number;
   spatialAudioEnabled: boolean;
+  cinemaAudioEnabled: boolean;
   autoDucking: boolean;
+  levelMeterActive?: boolean;
 }
 
 export function useVoiceAndScreen({
@@ -120,12 +192,16 @@ export function useVoiceAndScreen({
   e2eeRequired,
   socket,
   screenVideoRef,
+  directVideoRef,
+  primaryAudioRef,
   members,
   myUserId,
   masterVoiceVolume,
   screenAudioVolume,
   spatialAudioEnabled,
+  cinemaAudioEnabled,
   autoDucking,
+  levelMeterActive = false,
 }: UseVoiceAndScreenParams) {
   const roomRef = useRef<Room | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -134,7 +210,8 @@ export function useVoiceAndScreen({
   const spatialOutDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const spatialOutElRef = useRef<HTMLAudioElement | null>(null);
   const remoteAudioMap = useRef<Map<string, RemoteAudioPipeline>>(new Map());
-  const screenAudioEls = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const cinemaEngineRef = useRef<CinemaAudioEngine | null>(null);
+  const statsTimerRef = useRef<number | null>(null);
 
   // OBS-style screen share local media & pre-publish audio mixer refs
   const rawScreenStreamRef = useRef<MediaStream | null>(null);
@@ -175,6 +252,10 @@ export function useVoiceAndScreen({
   screenAudioVolRef.current = screenAudioVolume;
   const spatialAudioEnabledRef = useRef(spatialAudioEnabled);
   spatialAudioEnabledRef.current = spatialAudioEnabled;
+  const cinemaAudioEnabledRef = useRef(cinemaAudioEnabled);
+  cinemaAudioEnabledRef.current = cinemaAudioEnabled;
+  const levelMeterActiveRef = useRef(levelMeterActive);
+  levelMeterActiveRef.current = levelMeterActive;
   const autoDuckingRef = useRef(autoDucking);
   autoDuckingRef.current = autoDucking;
   const isSomeoneSpeakingRef = useRef(isSomeoneSpeaking);
@@ -186,9 +267,43 @@ export function useVoiceAndScreen({
   const myUserIdRef = useRef<string | null>(myUserId);
   myUserIdRef.current = myUserId;
 
+  const ensureCinemaEngine = useCallback(() => {
+    if (!cinemaEngineRef.current) {
+      const engine = new CinemaAudioEngine();
+      engine.setEnabled(cinemaAudioEnabledRef.current);
+      const myMember = membersRef.current.find((m) => m.userId === myUserIdRef.current);
+      engine.setSeatId(myMember?.seatId ?? 11);
+      const factor = autoDuckingRef.current && isSomeoneSpeakingRef.current ? 0.35 : 1.0;
+      engine.setVolume(Math.max(0, Math.min(1, screenAudioVolRef.current * factor)));
+      cinemaEngineRef.current = engine;
+    } else {
+      cinemaEngineRef.current.unlock();
+    }
+    return cinemaEngineRef.current;
+  }, []);
+
   const ensureAudioContext = useCallback(() => {
     if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioContext();
+      const ctx = new AudioContext();
+      // 显式锁定听者朝向（面向 -Z 银幕，+X 严格为右，-X 严格为左），避免不同 Chromium 版本听觉左右偏移
+      try {
+        const l = ctx.listener;
+        if (l.positionX) {
+          l.positionX.value = 0;
+          l.positionY.value = 0;
+          l.positionZ.value = 0;
+          l.forwardX.value = 0;
+          l.forwardY.value = 0;
+          l.forwardZ.value = -1;
+          l.upX.value = 0;
+          l.upY.value = 1;
+          l.upZ.value = 0;
+        } else {
+          l.setPosition(0, 0, 0);
+          l.setOrientation(0, 0, -1, 0, 1, 0);
+        }
+      } catch {}
+      audioCtxRef.current = ctx;
     }
     if (audioCtxRef.current.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
@@ -206,13 +321,23 @@ export function useVoiceAndScreen({
     } else if (spatialOutElRef.current?.paused) {
       spatialOutElRef.current.play().catch(() => {});
     }
+    cinemaEngineRef.current?.unlock();
     return audioCtxRef.current;
   }, []);
 
   const cleanupScreenMixer = useCallback(() => {
+    if (statsTimerRef.current) {
+      window.clearInterval(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
+    window.syncstageDesktop?.stopWasapiCapture?.().catch(() => {});
     const mixer = screenMixerRef.current;
     if (mixer) {
-      cancelAnimationFrame(mixer.rafId);
+      window.clearInterval(mixer.meterTimerId);
+      mixer.unsubWasapi?.();
+      if (mixer.workletBlobUrl) {
+        URL.revokeObjectURL(mixer.workletBlobUrl);
+      }
       try {
         mixer.source.disconnect();
         mixer.gainNode.disconnect();
@@ -260,28 +385,27 @@ export function useVoiceAndScreen({
   }, [releaseCurrentLocalScreenTracks, screenVideoRef]);
 
   const detachScreenAudioTrack = useCallback((participantId: string) => {
-    const prevEl = screenAudioEls.current.get(participantId);
-    if (prevEl) {
-      prevEl.pause();
-      prevEl.srcObject = null;
-      prevEl.remove();
-      screenAudioEls.current.delete(participantId);
-    }
+    cinemaEngineRef.current?.detachMediaStream(`screen_${participantId}`);
   }, []);
 
   const attachScreenAudioTrack = useCallback(
     (participantId: string, track: RemoteTrack) => {
-      detachScreenAudioTrack(participantId);
-      const el = track.attach() as HTMLAudioElement;
-      el.autoplay = true;
-      el.style.display = 'none';
-      const factor = autoDuckingRef.current && isSomeoneSpeakingRef.current ? 0.35 : 1.0;
-      el.volume = Math.max(0, Math.min(1, screenAudioVolRef.current * factor));
-      document.body.appendChild(el);
-      el.play().catch(() => {});
-      screenAudioEls.current.set(participantId, el);
+      const mediaStreamTrack = track.mediaStreamTrack;
+      if (!mediaStreamTrack) return;
+      // 投屏音频严格经由 CinemaAudioEngine 播放：
+      // - 关闭拟真音效时为严格平衡双声道直通（彻底修复偏左耳/被误挂到座位声像的问题）
+      // - 开启拟真音效时从影院四周固定 5 声道音箱发出，并随观影座位自然微变
+      const keepAliveEl = track.attach() as HTMLAudioElement;
+      keepAliveEl.autoplay = true;
+      keepAliveEl.muted = true;
+      keepAliveEl.style.display = 'none';
+      document.body.appendChild(keepAliveEl);
+      keepAliveEl.play().catch(() => {});
+
+      const engine = ensureCinemaEngine();
+      engine.attachMediaStream(`screen_${participantId}`, new MediaStream([mediaStreamTrack]), keepAliveEl);
     },
-    [detachScreenAudioTrack]
+    [ensureCinemaEngine]
   );
 
   const attachRemoteMicTrack = useCallback(
@@ -376,10 +500,27 @@ export function useVoiceAndScreen({
   }, [members, myUserId, masterVoiceVolume, memberVolumes, spatialAudioEnabled]);
 
   useEffect(() => {
-    const factor = autoDucking && isSomeoneSpeaking ? 0.35 : 1.0;
-    for (const el of screenAudioEls.current.values()) {
-      el.volume = Math.max(0, Math.min(1, screenAudioVolume * factor));
+    const myMember = members.find((m) => m.userId === myUserId);
+    const mySeatId = myMember?.seatId ?? 11;
+    cinemaEngineRef.current?.setSeatId(mySeatId);
+  }, [members, myUserId]);
+
+  useEffect(() => {
+    if (cinemaAudioEnabled) {
+      const engine = ensureCinemaEngine();
+      engine.setEnabled(true);
+      // 惰性接管点播/直播/NAS 主画面与伴随音轨，使其同样获得影院四周固定音箱环绕效果
+      if (directVideoRef?.current) engine.attachMediaElement(directVideoRef.current);
+      if (primaryAudioRef?.current) engine.attachMediaElement(primaryAudioRef.current);
+    } else {
+      cinemaEngineRef.current?.setEnabled(false);
     }
+  }, [cinemaAudioEnabled, ensureCinemaEngine, directVideoRef, primaryAudioRef]);
+
+  useEffect(() => {
+    const factor = autoDucking && isSomeoneSpeaking ? 0.35 : 1.0;
+    const effVol = Math.max(0, Math.min(1, screenAudioVolume * factor));
+    cinemaEngineRef.current?.setVolume(effVol);
   }, [screenAudioVolume, autoDucking, isSomeoneSpeaking]);
 
   useEffect(() => {
@@ -572,12 +713,8 @@ export function useVoiceAndScreen({
         window.clearTimeout(speakCooldownTimer.current);
         speakCooldownTimer.current = null;
       }
-      for (const el of screenAudioEls.current.values()) {
-        el.pause();
-        el.srcObject = null;
-        el.remove();
-      }
-      screenAudioEls.current.clear();
+      cinemaEngineRef.current?.dispose();
+      cinemaEngineRef.current = null;
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
@@ -683,11 +820,23 @@ export function useVoiceAndScreen({
       let newStream: MediaStream | null = null;
       let replacedOldTracks = false;
       try {
+        let effectiveAudioMode = config.audioMode;
+        const wantsWasapi =
+          Boolean(window.syncstageDesktop?.startWasapiCapture) &&
+          (effectiveAudioMode === 'window' || effectiveAudioMode === 'system_no_self');
+
         if (window.syncstageDesktop?.prepareCapture) {
-          await window.syncstageDesktop.prepareCapture({
+          const prep = await window.syncstageDesktop.prepareCapture({
             sourceId: config.sourceId,
-            audioMode: config.audioMode,
+            audioMode: effectiveAudioMode,
           });
+          if (wantsWasapi && prep && prep.wasapiAvailable === false) {
+            effectiveAudioMode = 'system';
+            await window.syncstageDesktop.prepareCapture({
+              sourceId: config.sourceId,
+              audioMode: 'system',
+            });
+          }
         }
 
         const resMap = {
@@ -697,15 +846,19 @@ export function useVoiceAndScreen({
         };
         const targetRes = resMap[config.resolution] || resMap['1080p'];
 
+        const useDesktopNativeWasapi =
+          Boolean(window.syncstageDesktop?.startWasapiCapture) &&
+          (effectiveAudioMode === 'window' || effectiveAudioMode === 'system_no_self');
+
         // 先拉起新采集流，再替换旧轨道：若用户在浏览器弹窗中点取消，当前投屏完全不中断、不闪断
         newStream = await navigator.mediaDevices.getDisplayMedia({
           video: {
-            width: { ideal: targetRes.width },
-            height: { ideal: targetRes.height },
+            width: { ideal: targetRes.width, max: targetRes.width },
+            height: { ideal: targetRes.height, max: targetRes.height },
             frameRate: { ideal: config.fps, max: config.fps },
           },
           audio:
-            config.audioMode === 'system'
+            !useDesktopNativeWasapi && effectiveAudioMode === 'system'
               ? {
                   echoCancellation: false,
                   noiseSuppression: false,
@@ -737,11 +890,20 @@ export function useVoiceAndScreen({
         };
 
         publishedScreenVideoTrackRef.current = videoTrack;
-        await room.localParticipant.publishTrack(videoTrack, {
+        // 优先启用 GPU 硬件 H.264 编码（相对默认软件 VP8 可大幅降低 CPU 占用并稳住 60fps），并保留 VP8 兼容备份
+        const videoPub = await room.localParticipant.publishTrack(videoTrack, {
           source: Track.Source.ScreenShare,
           simulcast: false,
+          videoCodec: 'h264',
+          backupCodec: {
+            codec: 'vp8',
+            encoding: {
+              maxBitrate: Math.max(1500, config.maxBitrateKbps) * 1000,
+              maxFramerate: config.fps,
+            },
+          },
           videoEncoding: {
-            maxBitrate: Math.max(800, config.maxBitrateKbps) * 1000,
+            maxBitrate: Math.max(1500, config.maxBitrateKbps) * 1000,
             maxFramerate: config.fps,
           },
           degradationPreference:
@@ -756,20 +918,63 @@ export function useVoiceAndScreen({
           screenVideoRef.current.play().catch(() => {});
         }
 
-        // OBS 风格推流前音频混音管线：GainNode（独立音量/静音）→ DynamicsCompressorNode（防爆音限幅）→ AnalyserNode（实时电平表）
-        const rawAudioTrack = rawScreenStreamRef.current.getAudioTracks()[0];
+        // OBS 风格推流前音频混音管线：支持 Windows 原生 WASAPI 窗口独占/排除本软件零回环采音，以及标准桌面采音
         let hasAudio = false;
         setScreenAudioGainState(config.audioGain);
         setScreenAudioMutedState(config.audioMuted);
 
-        if (rawAudioTrack && config.audioMode === 'system') {
-          hasAudio = true;
-          const mixCtx = new AudioContext({ sampleRate: 48000 });
-          if (mixCtx.state === 'suspended') {
-            await mixCtx.resume().catch(() => {});
+        let mixerSource: AudioNode | null = null;
+        let mixCtx: AudioContext | null = null;
+        let unsubWasapi: (() => void) | undefined;
+        let workletBlobUrl: string | undefined;
+
+        if (useDesktopNativeWasapi && window.syncstageDesktop?.startWasapiCapture && window.syncstageDesktop?.onWasapiPcm) {
+          const capRes = await window.syncstageDesktop.startWasapiCapture({
+            mode: effectiveAudioMode === 'window' ? 'window' : 'system_no_self',
+            sourceId: config.sourceId,
+          });
+          if (capRes.ok) {
+            mixCtx = new AudioContext({ sampleRate: 48000 });
+            if (mixCtx.state === 'suspended') {
+              await mixCtx.resume().catch(() => {});
+            }
+            const blob = new Blob([WASAPI_PCM_WORKLET_CODE], { type: 'application/javascript' });
+            workletBlobUrl = URL.createObjectURL(blob);
+            await mixCtx.audioWorklet.addModule(workletBlobUrl);
+            const workletNode = new AudioWorkletNode(mixCtx, 'wasapi-pcm-processor', {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [2],
+            });
+            unsubWasapi = window.syncstageDesktop.onWasapiPcm((rawBytes) => {
+              const aligned = new Uint8Array(rawBytes.byteLength);
+              aligned.set(rawBytes);
+              const f32 = new Float32Array(aligned.buffer);
+              workletNode.port.postMessage(f32, [f32.buffer]);
+            });
+            mixerSource = workletNode;
+            hasAudio = true;
+          } else {
+            console.warn('WASAPI 进程级采音未就绪:', capRes.error);
           }
-          const source = mixCtx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
+        }
+
+        if (!mixerSource && effectiveAudioMode !== 'none') {
+          const rawAudioTrack = rawScreenStreamRef.current.getAudioTracks()[0];
+          if (rawAudioTrack) {
+            mixCtx = new AudioContext({ sampleRate: 48000 });
+            if (mixCtx.state === 'suspended') {
+              await mixCtx.resume().catch(() => {});
+            }
+            mixerSource = mixCtx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
+            hasAudio = true;
+          }
+        }
+
+        if (mixerSource && mixCtx) {
           const gainNode = mixCtx.createGain();
+          gainNode.channelCount = 2;
+          gainNode.channelCountMode = 'explicit';
           gainNode.gain.value = config.audioMuted ? 0 : Math.max(0, Math.min(2, config.audioGain));
 
           const limiter = mixCtx.createDynamicsCompressor();
@@ -783,15 +988,16 @@ export function useVoiceAndScreen({
           analyser.fftSize = 256;
 
           const dest = mixCtx.createMediaStreamDestination();
-          source.connect(gainNode);
+          dest.channelCount = 2;
+          mixerSource.connect(gainNode);
           gainNode.connect(limiter);
           limiter.connect(analyser);
           limiter.connect(dest);
 
+          // 关键帧率优化：仅在 OBS 导播台弹窗打开时以 10Hz 更新电平表，绝不在 60/144Hz rAF 中触发整棵 App 重渲染！
           const dataArr = new Uint8Array(analyser.fftSize);
-          let rafId = 0;
-          const tickMeter = () => {
-            rafId = requestAnimationFrame(tickMeter);
+          const meterTimerId = window.setInterval(() => {
+            if (!levelMeterActiveRef.current) return;
             analyser.getByteTimeDomainData(dataArr);
             let sumSq = 0;
             for (let i = 0; i < dataArr.length; i++) {
@@ -800,16 +1006,18 @@ export function useVoiceAndScreen({
             }
             const rms = Math.sqrt(sumSq / dataArr.length);
             setScreenAudioLevel(Math.min(1, rms * 2.6));
-          };
-          rafId = requestAnimationFrame(tickMeter);
+          }, 100);
+
           screenMixerRef.current = {
             ctx: mixCtx,
-            source,
+            source: mixerSource,
             gainNode,
             limiter,
             analyser,
             dest,
-            rafId,
+            meterTimerId,
+            unsubWasapi,
+            workletBlobUrl,
           };
 
           const processedAudioTrack = dest.stream.getAudioTracks()[0];
@@ -819,7 +1027,8 @@ export function useVoiceAndScreen({
               source: Track.Source.ScreenShareAudio,
               dtx: false,
               red: true,
-              audioPreset: { maxBitrate: 128_000 },
+              forceStereo: true,
+              audioPreset: { maxBitrate: 160_000 },
             });
           }
         }
@@ -832,6 +1041,34 @@ export function useVoiceAndScreen({
           fps: Math.round(settings.frameRate || config.fps),
           hasAudio,
         });
+
+        // 每 2 秒读取真实 WebRTC 出站编码帧率，实时反映实际推流 FPS
+        statsTimerRef.current = window.setInterval(async () => {
+          try {
+            const sender = videoPub?.track?.sender;
+            if (!sender) return;
+            const stats = await sender.getStats();
+            stats.forEach((report) => {
+              if (report.type === 'outbound-rtp' && report.kind === 'video') {
+                const liveFps = Math.round(Number(report.framesPerSecond || 0));
+                const liveW = Number(report.frameWidth || 0);
+                const liveH = Number(report.frameHeight || 0);
+                if (liveFps > 0) {
+                  setScreenCaptureInfo((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          fps: liveFps,
+                          width: liveW > 0 ? liveW : prev.width,
+                          height: liveH > 0 ? liveH : prev.height,
+                        }
+                      : prev
+                  );
+                }
+              }
+            });
+          } catch {}
+        }, 2000);
 
         setIsScreenSharing(true);
         socketRef.current?.emit('room:set_screen_transform', config.transform);

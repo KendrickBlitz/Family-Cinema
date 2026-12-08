@@ -218,7 +218,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     ) {
       try {
         const st = await window.syncstageDesktop.getLocalServerStatus();
-        if (st?.lanUrl && !st.lanUrl.includes('127.0.0.1')) {
+        if (st?.publicMode && st?.publicUrl) {
+          base = st.publicUrl;
+        } else if (st?.lanUrl && !st.lanUrl.includes('127.0.0.1')) {
           base = st.lanUrl;
         }
       } catch {}
@@ -767,12 +769,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                                 socket?.emit('host:decide_knock', {
                                   knockId: k.knockId,
                                   approved: true,
-                                  canScreenShare: false,
+                                  canScreenShare: true,
                                 })
                               }
                               className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 py-1 font-medium text-white"
                             >
-                              <Check className="w-3.5 h-3.5" /> 批准
+                              <Check className="w-3.5 h-3.5" /> 批准+可投屏
                             </button>
                             <button
                               type="button"
@@ -780,12 +782,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                                 socket?.emit('host:decide_knock', {
                                   knockId: k.knockId,
                                   approved: true,
-                                  canScreenShare: true,
+                                  canScreenShare: false,
                                 })
                               }
-                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 py-1 font-medium text-white"
+                              className="rounded-lg bg-zinc-700 hover:bg-zinc-600 px-2.5 py-1 font-medium text-zinc-100"
                             >
-                              批准+可投屏
+                              仅观看
                             </button>
                             <button
                               type="button"

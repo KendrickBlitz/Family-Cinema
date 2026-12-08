@@ -5,6 +5,13 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const {
+  detectPublicIp,
+  resolveHostToIpv4,
+  isValidPublicIpv4,
+  mapHomePortsViaUpnp,
+  unmapHomePortsViaUpnp,
+} = require('./upnpHelper.cjs');
 
 function detectLanIps() {
   const nets = os.networkInterfaces();
@@ -91,6 +98,7 @@ class LocalServerManager {
   constructor() {
     this.serverProc = null;
     this.livekitProc = null;
+    this.activeLivekitModeKey = '';
     this.starting = false;
     this.external = false;
     this.livekitRunning = false;
@@ -98,6 +106,9 @@ class LocalServerManager {
     this.lastError = '';
     this.recentLogs = [];
     this.config = null;
+    this.detectedPublicIp = '';
+    this.upnpReport = null;
+    this.mappedPortEntries = [];
   }
 
   getUserDataDir() {
@@ -169,6 +180,8 @@ class LocalServerManager {
       moviesDir:
         loaded.moviesDir && fs.existsSync(loaded.moviesDir) ? loaded.moviesDir : defaultMoviesDir,
       deployMode: loaded.deployMode || 'home_hybrid',
+      publicMode: Boolean(loaded.publicMode),
+      customPublicHost: typeof loaded.customPublicHost === 'string' ? loaded.customPublicHost : '',
       dataDir,
     };
 
@@ -215,6 +228,10 @@ class LocalServerManager {
     const lkOpen = this.livekitProc ? true : await probePortOpen(7880, 500);
     this.livekitRunning = lkOpen;
 
+    const effectiveHost = (cfg.customPublicHost || '').trim() || this.detectedPublicIp || '';
+    const cleanHost = effectiveHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+    const publicUrl = cleanHost ? `http://${cleanHost}:${cfg.port}` : '';
+
     return {
       running,
       starting: this.starting,
@@ -224,6 +241,11 @@ class LocalServerManager {
       lanUrl: `http://${primaryLanIp}:${cfg.port}`,
       lanIp: primaryLanIp,
       lanIps,
+      publicMode: Boolean(cfg.publicMode),
+      publicIp: this.detectedPublicIp,
+      customPublicHost: cfg.customPublicHost || '',
+      publicUrl,
+      upnpReport: this.upnpReport,
       hostPassword: cfg.hostPassword,
       moviesDir: cfg.moviesDir,
       deployMode: cfg.deployMode,
@@ -236,7 +258,7 @@ class LocalServerManager {
     };
   }
 
-  async startLivekit(cfg) {
+  async startLivekit(cfg, publicNodeIp) {
     const lkBin = this.getLivekitBinaryPath();
     if (!lkBin) {
       this.livekitRunning = false;
@@ -244,24 +266,57 @@ class LocalServerManager {
       return;
     }
 
+    const desiredModeKey = cfg.publicMode && publicNodeIp ? `public:${publicNodeIp}` : 'lan';
+
+    // 切换局域网 / 公网模式或公网 IP 变化时，自动重启 LiveKit 使 node_ip 生效
+    if (this.livekitProc && this.activeLivekitModeKey !== desiredModeKey) {
+      try {
+        this.livekitProc.kill('SIGKILL');
+      } catch {
+        try {
+          this.livekitProc.kill();
+        } catch {}
+      }
+      this.livekitProc = null;
+      this.livekitRunning = false;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
     if (this.livekitProc || (await probePortOpen(7880, 500))) {
       this.livekitRunning = true;
-      this.livekitNote = 'LiveKit 语音与 1080p60 投屏引擎运行中';
+      this.livekitNote =
+        cfg.publicMode && publicNodeIp
+          ? `LiveKit 公网双向投屏引擎运行中 (公网节点 ${publicNodeIp})`
+          : 'LiveKit 语音与 1080p60 投屏引擎运行中';
       return;
     }
 
     const yamlPath = path.join(this.getUserDataDir(), 'livekit-local.yaml');
-    const yaml = [
+    const isPub = Boolean(cfg.publicMode && publicNodeIp);
+    const turnDomain =
+      (cfg.customPublicHost || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '') ||
+      publicNodeIp;
+
+    const yamlLines = [
       'port: 7880',
       'bind_addresses:',
       '  - ""',
       'rtc:',
       '  udp_port: 7882',
       '  tcp_port: 7881',
+      ...(isPub ? [`  node_ip: "${publicNodeIp}"`] : []),
       '  use_external_ip: false',
       '  enable_loopback_candidate: true',
       '  congestion_control:',
       '    enabled: true',
+      ...(isPub
+        ? [
+            'turn:',
+            '  enabled: true',
+            `  domain: "${turnDomain}"`,
+            '  udp_port: 3478',
+          ]
+        : []),
       'keys:',
       `  ${cfg.livekitApiKey}: "${cfg.livekitApiSecret}"`,
       'room:',
@@ -272,8 +327,8 @@ class LocalServerManager {
       '  level: warn',
       '  json: false',
       '',
-    ].join('\n');
-    fs.writeFileSync(yamlPath, yaml, 'utf-8');
+    ];
+    fs.writeFileSync(yamlPath, yamlLines.join('\n'), 'utf-8');
 
     try {
       const child = spawn(lkBin, ['--config', yamlPath], {
@@ -282,6 +337,7 @@ class LocalServerManager {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.livekitProc = child;
+      this.activeLivekitModeKey = desiredModeKey;
 
       child.stdout?.on('data', (d) => this.appendLog(`[livekit] ${d.toString()}`));
       child.stderr?.on('data', (d) => this.appendLog(`[livekit] ${d.toString()}`));
@@ -289,6 +345,7 @@ class LocalServerManager {
         if (this.livekitProc === child) {
           this.livekitProc = null;
           this.livekitRunning = false;
+          this.activeLivekitModeKey = '';
           if (code && code !== 0) {
             this.livekitNote = `LiveKit 引擎已退出 (code=${code})`;
           }
@@ -298,7 +355,9 @@ class LocalServerManager {
       for (let i = 0; i < 15; i++) {
         if (await probePortOpen(7880, 350)) {
           this.livekitRunning = true;
-          this.livekitNote = 'LiveKit 语音与 1080p60 投屏引擎运行中';
+          this.livekitNote = isPub
+            ? `LiveKit 公网双向投屏引擎运行中 (公网节点 ${publicNodeIp})`
+            : 'LiveKit 语音与 1080p60 投屏引擎运行中';
           return;
         }
         await new Promise((r) => setTimeout(r, 200));
@@ -308,6 +367,12 @@ class LocalServerManager {
       this.livekitRunning = false;
       this.livekitNote = `LiveKit 启动失败: ${err instanceof Error ? err.message : String(err)}`;
     }
+  }
+
+  async detectPublicIpNow() {
+    const ip = await detectPublicIp();
+    if (ip) this.detectedPublicIp = ip;
+    return this.detectedPublicIp;
   }
 
   async start(opts = {}) {
@@ -326,12 +391,22 @@ class LocalServerManager {
     if (typeof opts.deployMode === 'string' && opts.deployMode) {
       patch.deployMode = opts.deployMode;
     }
+    if (typeof opts.publicMode === 'boolean') {
+      patch.publicMode = opts.publicMode;
+    }
+    if (typeof opts.customPublicHost === 'string') {
+      patch.customPublicHost = opts.customPublicHost.trim();
+    }
 
-    const cfg = Object.keys(patch).length > 0 ? this.saveConfigPatch(patch) : this.ensureConfig();
+    const prevCfg = this.ensureConfig();
+    const modeChanged =
+      (typeof patch.publicMode === 'boolean' && patch.publicMode !== prevCfg.publicMode) ||
+      (typeof patch.customPublicHost === 'string' && patch.customPublicHost !== prevCfg.customPublicHost);
+
+    const cfg = Object.keys(patch).length > 0 ? this.saveConfigPatch(patch) : prevCfg;
 
     if (this.serverProc) {
-      if (Object.keys(patch).length > 0) {
-        // 仅重启房间服务进程（例如更换本地电影目录），保留 LiveKit 运行不中断语音/投屏
+      if (Object.keys(patch).length > 0 || modeChanged) {
         try {
           this.serverProc.kill();
         } catch {}
@@ -361,7 +436,34 @@ class LocalServerManager {
     this.external = false;
 
     try {
-      await this.startLivekit(cfg);
+      let publicNodeIp = '';
+      if (cfg.publicMode) {
+        const detected = await detectPublicIp();
+        if (detected) this.detectedPublicIp = detected;
+        const resolvedCustom = cfg.customPublicHost
+          ? await resolveHostToIpv4(cfg.customPublicHost)
+          : '';
+        publicNodeIp = isValidPublicIpv4(resolvedCustom)
+          ? resolvedCustom
+          : isValidPublicIpv4(this.detectedPublicIp)
+          ? this.detectedPublicIp
+          : resolvedCustom || this.detectedPublicIp;
+
+        const lanIp = detectLanIps()[0] || '127.0.0.1';
+        const portEntries = [
+          { port: cfg.port, protocol: 'TCP', desc: 'Web' },
+          { port: 7880, protocol: 'TCP', desc: 'LK-WS' },
+          { port: 7881, protocol: 'TCP', desc: 'LK-TCP' },
+          { port: 7882, protocol: 'UDP', desc: 'LK-UDP' },
+          { port: 3478, protocol: 'UDP', desc: 'TURN' },
+        ];
+        this.mappedPortEntries = portEntries;
+        this.upnpReport = await mapHomePortsViaUpnp(lanIp, portEntries, publicNodeIp);
+      } else {
+        this.upnpReport = null;
+      }
+
+      await this.startLivekit(cfg, publicNodeIp);
 
       const webDistDir = this.getWebDistDir();
       const ytdlpBin = this.resolveResourcePath(
@@ -451,11 +553,18 @@ class LocalServerManager {
       this.livekitProc = null;
     }
     this.livekitRunning = false;
+    this.activeLivekitModeKey = '';
     this.external = false;
   }
 
   async stop() {
     this.stopSync();
+    if (this.mappedPortEntries.length > 0) {
+      const toClear = [...this.mappedPortEntries];
+      this.mappedPortEntries = [];
+      await unmapHomePortsViaUpnp(toClear).catch(() => {});
+    }
+    this.upnpReport = null;
     await new Promise((r) => setTimeout(r, 250));
     return this.getStatus();
   }

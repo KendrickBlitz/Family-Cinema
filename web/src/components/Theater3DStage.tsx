@@ -177,7 +177,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     camera.position.set(0, 1.8, 1.2);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // 上限 1.5x 避免 4K/200% 缩放屏渲染 4 倍像素挤占 GPU 投屏硬件编码带宽
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
@@ -228,6 +229,26 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const ribR = ribL.clone();
       ribR.position.x = 7.3;
       scene.add(ribL, ribR);
+    }
+
+    // 影院四周 4 只固定环绕音箱可视化箱体（坐标与 CinemaAudioEngine FL/FR/SL/SR 声学定位一致）
+    const speakerBoxMat = new THREE.MeshStandardMaterial({ color: '#0d0d12', roughness: 0.45, metalness: 0.35 });
+    const speakerLedMat = new THREE.MeshBasicMaterial({ color: '#38bdf8' });
+    const speakerPositions: Array<[number, number, number, number]> = [
+      [-5.4, 3.2, -8.5, 0.25],
+      [5.4, 3.2, -8.5, -0.25],
+      [-7.05, 3.0, 0.2, Math.PI / 2 - 0.15],
+      [7.05, 3.0, 0.2, -Math.PI / 2 + 0.15],
+    ];
+    for (const [sx, sy, sz, rotY] of speakerPositions) {
+      const spkGroup = new THREE.Group();
+      spkGroup.position.set(sx, sy, sz);
+      spkGroup.rotation.y = rotY;
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.78, 0.32), speakerBoxMat);
+      const led = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.03, 0.02), speakerLedMat);
+      led.position.set(0, -0.3, 0.17);
+      spkGroup.add(body, led);
+      scene.add(spkGroup);
     }
 
     // ==================== 2. 无损原画 16:9 巨幕 & 电动红丝绒幕布 ====================
@@ -644,6 +665,30 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let videoTexture: THREE.VideoTexture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
     let lastVideoTime = -1;
+    let streamFrameDirty = true;
+    let lastStreamUploadAt = 0;
+    let rvfcId = 0;
+    const cancelBoundRvfc = () => {
+      if (boundVideo && rvfcId && typeof (boundVideo as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void }).cancelVideoFrameCallback === 'function') {
+        try {
+          (boundVideo as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }).cancelVideoFrameCallback(rvfcId);
+        } catch {}
+      }
+      rvfcId = 0;
+    };
+    const bindRvfc = (el: HTMLVideoElement) => {
+      cancelBoundRvfc();
+      const v = el as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
+      if (typeof v.requestVideoFrameCallback !== 'function') return;
+      const onFrame = () => {
+        if (boundVideo !== el) return;
+        streamFrameDirty = true;
+        rvfcId = v.requestVideoFrameCallback!(onFrame);
+      };
+      rvfcId = v.requestVideoFrameCallback(onFrame);
+    };
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = 8;
     sampleCanvas.height = 4;
@@ -666,16 +711,20 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
       const activeVideoEl = cur.activeVideoRef.current;
       if (activeVideoEl && activeVideoEl !== boundVideo) {
+        cancelBoundRvfc();
         videoTexture?.dispose();
         videoTexture = new THREE.VideoTexture(activeVideoEl);
         videoTexture.colorSpace = THREE.SRGBColorSpace;
         videoTexture.minFilter = THREE.LinearFilter;
         videoTexture.magFilter = THREE.LinearFilter;
-        videoTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        videoTexture.generateMipmaps = false;
+        videoTexture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         screenMat.map = videoTexture;
         screenMat.needsUpdate = true;
         boundVideo = activeVideoEl;
         lastVideoTime = -1;
+        streamFrameDirty = true;
+        bindRvfc(activeVideoEl);
       }
 
       const hasActiveSignal = Boolean(
@@ -685,8 +734,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           activeVideoEl.videoWidth > 0
       );
 
-      // 双保险：WebRTC MediaStream 每帧强制上传纹理（避免 currentTime 不变或 requestVideoFrameCallback 停滞导致静止一帧），
-      // 普通视频流则在 currentTime 推进时上传；无有效画面时置暗银幕避免残留上一场最后一帧
+      // 高帧率低开销纹理上传：借助 requestVideoFrameCallback 仅在真实新视频帧到达时上传 GPU，
+      // 同时保留 120ms 兜底防停帧，避免高刷显示器无意义重复上传 1080p/2K 纹理抢占编码 GPU
       if (videoTexture && activeVideoEl && hasActiveSignal) {
         if (screenMat.color.getHex() !== 0xffffff) {
           screenMat.color.setHex(0xffffff);
@@ -695,9 +744,14 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           if (activeVideoEl.paused) {
             activeVideoEl.play().catch(() => {});
           }
-          videoTexture.needsUpdate = true;
-        } else if (activeVideoEl.currentTime !== lastVideoTime) {
+          if (streamFrameDirty || nowPerf - lastStreamUploadAt > 120) {
+            streamFrameDirty = false;
+            lastStreamUploadAt = nowPerf;
+            videoTexture.needsUpdate = true;
+          }
+        } else if (activeVideoEl.currentTime !== lastVideoTime || streamFrameDirty) {
           lastVideoTime = activeVideoEl.currentTime;
+          streamFrameDirty = false;
           videoTexture.needsUpdate = true;
         }
       } else if (screenMat.color.getHex() !== 0x07070c) {
@@ -1057,6 +1111,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     return () => {
       cancelAnimationFrame(animId);
+      cancelBoundRvfc();
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);

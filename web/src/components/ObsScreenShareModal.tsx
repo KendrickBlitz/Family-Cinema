@@ -16,6 +16,7 @@ import {
   DEFAULT_SCREEN_TRANSFORM,
   type CaptureSourceItem,
   type ScreenAspectMode,
+  type ScreenShareAudioMode,
   type ScreenSharePublishConfig,
   type ScreenTransformConfig,
 } from '../types';
@@ -128,7 +129,9 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const [fps, setFps] = useState<15 | 30 | 60>(60);
   const [maxBitrateKbps, setMaxBitrateKbps] = useState<number>(8000);
   const [contentHint, setContentHint] = useState<'motion' | 'detail'>('motion');
-  const [audioMode, setAudioMode] = useState<'system' | 'none'>('system');
+  const [audioMode, setAudioMode] = useState<ScreenShareAudioMode>(() =>
+    isDesktop ? 'system_no_self' : 'system'
+  );
 
   const [transform, setTransform] = useState<ScreenTransformConfig>(currentTransform);
   const [busy, setBusy] = useState(false);
@@ -277,7 +280,13 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                   <button
                     key={src.id}
                     type="button"
-                    onClick={() => setSelectedSourceId(src.id)}
+                    onClick={() => {
+                      setSelectedSourceId(src.id);
+                      // 选中应用窗口时默认切到「仅采集该窗口声音（零回环）」；选中整屏时默认切到「系统声音剔除本软件」
+                      if (isDesktop && audioMode !== 'none') {
+                        setAudioMode(src.kind === 'window' ? 'window' : 'system_no_self');
+                      }
+                    }}
                     className={`group rounded-xl border p-1.5 text-left transition ${
                       active
                         ? 'border-purple-500 bg-purple-950/40 ring-1 ring-purple-500/60'
@@ -486,33 +495,80 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
               4. 投屏桌面音频混音器（内置防爆音限幅）
             </span>
-            <div className="flex items-center gap-1.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setAudioMode('system')}
-                className={`rounded-md px-2.5 py-1 border ${
-                  audioMode === 'system'
-                    ? 'border-emerald-500 bg-emerald-950/50 text-emerald-200'
-                    : 'border-zinc-800 bg-zinc-900 text-zinc-400'
-                }`}
-              >
-                🔊 采集系统桌面声音
-              </button>
-              <button
-                type="button"
-                onClick={() => setAudioMode('none')}
-                className={`rounded-md px-2.5 py-1 border ${
-                  audioMode === 'none'
-                    ? 'border-zinc-500 bg-zinc-800 text-white'
-                    : 'border-zinc-800 bg-zinc-900 text-zinc-400'
-                }`}
-              >
-                🔇 仅画面无声
-              </button>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {isDesktop ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={selectedSource?.kind !== 'window'}
+                    onClick={() => setAudioMode('window')}
+                    title={
+                      selectedSource?.kind === 'window'
+                        ? 'Windows WASAPI 进程级独占采音：仅采集该应用窗口的声音，彻底杜绝好友听到自己回声'
+                        : '请先在上方选择一个具体的「应用窗口」以启用窗口独占采音'
+                    }
+                    className={`rounded-md px-2.5 py-1 border transition disabled:opacity-40 ${
+                      audioMode === 'window'
+                        ? 'border-emerald-500 bg-emerald-950/50 text-emerald-200 font-medium'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    🪟 仅采集该窗口声音（零回环）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAudioMode('system_no_self')}
+                    title="采集系统全部桌面声音，但自动剔除 SyncStage3D 自身语音与音效（共享整屏也绝无自声回环）"
+                    className={`rounded-md px-2.5 py-1 border transition ${
+                      audioMode === 'system_no_self'
+                        ? 'border-sky-500 bg-sky-950/50 text-sky-200 font-medium'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    🖥️ 系统声音（剔除本软件防回声）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAudioMode('none')}
+                    className={`rounded-md px-2.5 py-1 border transition ${
+                      audioMode === 'none'
+                        ? 'border-zinc-500 bg-zinc-800 text-white'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                    }`}
+                  >
+                    🔇 仅画面无声
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setAudioMode('system')}
+                    className={`rounded-md px-2.5 py-1 border ${
+                      audioMode === 'system'
+                        ? 'border-emerald-500 bg-emerald-950/50 text-emerald-200'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                    }`}
+                  >
+                    🔊 采集标签页/系统声音
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAudioMode('none')}
+                    className={`rounded-md px-2.5 py-1 border ${
+                      audioMode === 'none'
+                        ? 'border-zinc-500 bg-zinc-800 text-white'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                    }`}
+                  >
+                    🔇 仅画面无声
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          {audioMode === 'system' && (
+          {audioMode !== 'none' && (
             <div className="space-y-1.5">
               <div className="flex items-center gap-3">
                 <button

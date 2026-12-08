@@ -64,6 +64,21 @@ export default function App() {
     return 0.35;
   });
 
+  const [cinemaAudioEnabled, setCinemaAudioEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('syncstage_cinema_audio') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleCinemaAudio = useCallback((next: boolean) => {
+    setCinemaAudioEnabled(next);
+    try {
+      localStorage.setItem('syncstage_cinema_audio', String(next));
+    } catch {}
+  }, []);
+
   const handleChangeSfxVolume = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(1, Number(next.toFixed(2))));
     setSfxVolume(clamped);
@@ -187,12 +202,16 @@ export default function App() {
     e2eeRequired: Boolean(rawRoomState?.e2eeRequired),
     socket,
     screenVideoRef: screenShareVideoRef,
+    directVideoRef,
+    primaryAudioRef,
     members: roomState?.members || [],
     myUserId: auth?.user.userId || null,
     masterVoiceVolume,
     screenAudioVolume: primaryVolume,
     spatialAudioEnabled,
+    cinemaAudioEnabled,
     autoDucking,
+    levelMeterActive: showObsModal,
   });
 
   const meInRoom = roomState?.members.find((m) => m.userId === auth?.user.userId);
@@ -634,13 +653,13 @@ export default function App() {
       onClick={() => voice.unlockAudio()}
       className="flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
     >
-      {/* 严禁使用 display:none 或 -z-10 遮挡，否则 Chromium 会节流解码；screenShareVideoRef 仅承载画面轨，必须 muted+autoPlay 防止被自动播放策略拦截停在第 0 帧 */}
+      {/* 严禁使用 display:none 或极小 2x2 尺寸，保持 64x36 避免 Chromium 对 WebRTC 远端解码降帧；screenShareVideoRef 必须 muted+autoPlay */}
       <video
         ref={directVideoRef}
         playsInline
         autoPlay
         aria-hidden="true"
-        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
+        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
       />
       <audio ref={primaryAudioRef} playsInline autoPlay aria-hidden="true" className="hidden" />
       <video
@@ -649,14 +668,14 @@ export default function App() {
         autoPlay
         muted
         aria-hidden="true"
-        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
+        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
       />
       <video
         ref={secondaryAudioRef}
         playsInline
         autoPlay
         aria-hidden="true"
-        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
+        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
       />
       <audio ref={bgmAudioRef} className="hidden" />
 
@@ -772,6 +791,8 @@ export default function App() {
           activeSpeakers={voice.activeSpeakers}
           spatialAudioEnabled={spatialAudioEnabled}
           onToggleSpatialAudio={setSpatialAudioEnabled}
+          cinemaAudioEnabled={cinemaAudioEnabled}
+          onToggleCinemaAudio={handleToggleCinemaAudio}
           autoDucking={autoDucking}
           onToggleAutoDucking={setAutoDucking}
           memberVolumes={voice.memberVolumes}

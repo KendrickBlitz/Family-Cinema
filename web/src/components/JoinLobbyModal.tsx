@@ -135,6 +135,8 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
   // Desktop embedded local server state
   const [localSrv, setLocalSrv] = useState<LocalServerStatus | null>(null);
   const [localBusy, setLocalBusy] = useState<boolean>(false);
+  const [customPublicHost, setCustomPublicHost] = useState<string>('');
+  const [firewallMsg, setFirewallMsg] = useState<string | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
 
   // Cloud / deployment guide panel
@@ -159,10 +161,18 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
     try {
       const st = await window.syncstageDesktop.getLocalServerStatus();
       setLocalSrv(st);
+      if (st.customPublicHost) {
+        setCustomPublicHost((prev) => prev || st.customPublicHost || '');
+      }
       if (st.running) {
         setSlotUrls((prev) => {
-          const next = { ...prev, lan: st.localUrl };
+          const next = {
+            ...prev,
+            lan: st.localUrl,
+            ...(st.publicUrl ? { home_wan: st.publicUrl } : {}),
+          };
           localStorage.setItem('syncstage_url_lan', st.localUrl);
+          if (st.publicUrl) localStorage.setItem('syncstage_url_home_wan', st.publicUrl);
           return next;
         });
         if (!st.external && st.hostPassword) {
@@ -277,13 +287,17 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
     });
   };
 
-  // 一键在本机启动内置服务器（可选自动直接以房主身份进房）
-  const handleOneClickLocalHost = async (autoEnter: boolean) => {
+  // 一键在本机启动内置服务器（支持局域网模式 & 家庭公网 IP 一键开服模式）
+  const handleOneClickLocalHost = async (autoEnter: boolean, publicMode = false) => {
     if (!window.syncstageDesktop?.startLocalServer) return;
     setErrorMsg(null);
+    setFirewallMsg(null);
     setLocalBusy(true);
     try {
-      const st = await window.syncstageDesktop.startLocalServer();
+      const st = await window.syncstageDesktop.startLocalServer({
+        publicMode,
+        customPublicHost: publicMode ? customPublicHost.trim() : '',
+      });
       setLocalSrv(st);
       if (!st.running) {
         setErrorMsg(st.lastError || '本机服务器启动失败，请检查 3001 端口是否被占用');
@@ -293,8 +307,13 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
       setSlot('lan');
       localStorage.setItem('syncstage_active_slot', 'lan');
       setSlotUrls((prev) => {
-        const next = { ...prev, lan: st.localUrl };
+        const next = {
+          ...prev,
+          lan: st.localUrl,
+          ...(st.publicUrl ? { home_wan: st.publicUrl } : {}),
+        };
         localStorage.setItem('syncstage_url_lan', st.localUrl);
+        if (st.publicUrl) localStorage.setItem('syncstage_url_home_wan', st.publicUrl);
         return next;
       });
       setTab('host');
@@ -321,6 +340,17 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
       setErrorMsg(err instanceof Error ? err.message : '本机开服失败');
     } finally {
       setLocalBusy(false);
+    }
+  };
+
+  const handleOpenFirewall = async () => {
+    if (!window.syncstageDesktop?.openFirewallPorts) return;
+    setFirewallMsg('正在请求管理员权限添加 Windows 防火墙放行规则...');
+    const res = await window.syncstageDesktop.openFirewallPorts();
+    if (res.ok) {
+      setFirewallMsg('✅ 已放行 Windows 防火墙 TCP 3001/7880/7881 与 UDP 7882/3478 端口！');
+    } else {
+      setFirewallMsg(`⚠️ 防火墙未放行：${res.error || '请手动允许应用通过防火墙'}`);
     }
   };
 
@@ -509,37 +539,130 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
             {!localSrv?.running ? (
               <div className="space-y-2">
                 <p className="text-[11px] text-zinc-300 leading-relaxed">
-                  直接把当前电脑当服务器：一键启动房间服务 + 语音/1080p60 投屏引擎，同 Wi-Fi 好友打开局域网地址即可加入；外网好友可直连或切换下方云服务器节点。
+                  把当前电脑当服务器：支持<strong>局域网一键开服</strong>与<strong>家庭公网 IP 一键开服</strong>（自动探测公网 IP、自动尝试路由器 UPnP 映射端口、自动配置 LiveKit 公网双向中继）。
                 </p>
-                <div className="flex gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     disabled={localBusy}
-                    onClick={() => handleOneClickLocalHost(true)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-600 to-emerald-600 hover:from-sky-500 hover:to-emerald-500 disabled:opacity-60 py-2.5 px-3 text-xs font-semibold text-white shadow-lg transition"
+                    onClick={() => handleOneClickLocalHost(true, false)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-600 to-emerald-600 hover:from-sky-500 hover:to-emerald-500 disabled:opacity-60 py-2.5 px-3 text-xs font-semibold text-white shadow-lg transition"
                   >
                     {localBusy ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> 正在启动本机服务器...
+                        <Loader2 className="w-4 h-4 animate-spin" /> 启动中...
                       </>
                     ) : (
                       <>
-                        <Rocket className="w-4 h-4" /> 一键本机开服并直接进房
+                        <Rocket className="w-4 h-4" /> 一键局域网开服并进房
                       </>
                     )}
                   </button>
                   <button
                     type="button"
                     disabled={localBusy}
-                    onClick={() => handleOneClickLocalHost(false)}
-                    className="rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 px-3 py-2.5 text-xs font-medium text-zinc-200 border border-zinc-700 transition"
+                    onClick={() => handleOneClickLocalHost(true, true)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 disabled:opacity-60 py-2.5 px-3 text-xs font-semibold text-white shadow-lg transition"
                   >
-                    仅启动服务
+                    {localBusy ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" /> 探测公网 & UPnP...
+                      </>
+                    ) : (
+                      <>
+                        <Home className="w-4 h-4" /> 一键家庭公网开服并进房
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={customPublicHost}
+                    onChange={(e) => setCustomPublicHost(e.target.value)}
+                    placeholder="可选：填写家宽 DDNS 域名（留空则自动探测家庭公网 IPv4）"
+                    className="flex-1 rounded-lg bg-zinc-950/90 border border-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-200 focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={localBusy}
+                    onClick={() => handleOneClickLocalHost(false, true)}
+                    className="shrink-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 border border-zinc-700 transition"
+                  >
+                    仅开公网服查看地址
                   </button>
                 </div>
               </div>
             ) : (
               <div className="space-y-2 text-[11px]">
+                {localSrv.publicMode && (
+                  <div className="rounded-lg bg-amber-950/50 border border-amber-500/60 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-amber-200">
+                        🌐 家庭公网模式已就绪 · 发给外网好友的加入地址
+                      </span>
+                      <button
+                        type="button"
+                        disabled={localBusy}
+                        onClick={() => handleOneClickLocalHost(false, false)}
+                        className="rounded bg-zinc-900 hover:bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 border border-zinc-700"
+                      >
+                        切回局域网模式
+                      </button>
+                    </div>
+                    {localSrv.publicUrl ? (
+                      <div className="flex items-center justify-between gap-1.5 rounded bg-zinc-950/90 border border-amber-700/50 px-2 py-1">
+                        <code className="text-amber-300 font-mono truncate">{localSrv.publicUrl}</code>
+                        <button
+                          type="button"
+                          onClick={() => markCopied('pub', localSrv.publicUrl!)}
+                          className="shrink-0 inline-flex items-center gap-1 rounded bg-amber-600 hover:bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                        >
+                          {copiedText === 'pub' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {copiedText === 'pub' ? '已复制公网地址' : '复制公网地址'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-rose-300">未探测到公网 IPv4，请检查网络连接或手动填写公网 IP/DDNS 后重开</div>
+                    )}
+
+                    {localSrv.upnpReport && (
+                      <div
+                        className={`rounded px-2 py-1 text-[10px] leading-relaxed ${
+                          localSrv.upnpReport.isCgnatSuspected
+                            ? 'bg-rose-950/70 text-rose-200 border border-rose-700/60'
+                            : localSrv.upnpReport.failedPorts.length === 0
+                            ? 'bg-emerald-950/70 text-emerald-200 border border-emerald-700/50'
+                            : 'bg-zinc-950/80 text-zinc-300 border border-zinc-800'
+                        }`}
+                      >
+                        <div>{localSrv.upnpReport.note}</div>
+                        {localSrv.upnpReport.failedPorts.length > 0 && (
+                          <div className="mt-1 text-zinc-400">
+                            路由器手动端口转发目标内网 IP：<code className="text-zinc-200">{localSrv.lanIp}</code> · 端口：
+                            <code className="text-amber-200">TCP {localSrv.port}, 7880, 7881</code> +{' '}
+                            <code className="text-sky-300">UDP 7882, 3478</code>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                      <span className="text-[10px] text-zinc-300">
+                        💡 <strong>外网好友也能直接投屏</strong>：好友无需公网 IP/端口映射，用 <strong>SyncStage3D 桌面端</strong> 进房、房主点「批准+可投屏」即可双向 60fps 投屏！
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleOpenFirewall}
+                        className="shrink-0 rounded bg-sky-700 hover:bg-sky-600 px-2 py-0.5 text-[10px] font-medium text-white"
+                      >
+                        🛡️ 一键放行 Windows 防火墙
+                      </button>
+                    </div>
+                    {firewallMsg && <div className="text-[10px] text-sky-200">{firewallMsg}</div>}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div className="rounded-lg bg-zinc-950/80 border border-zinc-800 p-2">
                     <div className="text-zinc-400 mb-0.5">同 Wi-Fi / 局域网好友加入地址</div>
@@ -570,6 +693,22 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
                     </div>
                   </div>
                 </div>
+
+                {!localSrv.publicMode && !localSrv.external && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-950/30 border border-amber-800/50 px-2.5 py-1.5">
+                    <span className="text-[10px] text-amber-200/90">
+                      需要外网朋友直连？一键切换为家庭公网 IP 开服（自动 UPnP 映射 + 好友双向投屏）
+                    </span>
+                    <button
+                      type="button"
+                      disabled={localBusy}
+                      onClick={() => handleOneClickLocalHost(false, true)}
+                      className="shrink-0 rounded bg-amber-600 hover:bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                    >
+                      切到家庭公网模式
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-950/60 border border-zinc-800/80 px-2.5 py-1.5">
                   <div className="flex items-center gap-1.5 min-w-0 flex-1 text-zinc-300">
@@ -603,7 +742,7 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
                 <div className="flex items-center justify-between text-[11px] text-zinc-400">
                   <span>
                     {localSrv.livekitRunning
-                      ? '✅ LiveKit 语音与 1080p60 桌面投屏引擎运行中 (端口 7880/7881/7882)'
+                      ? `✅ ${localSrv.livekitNote || 'LiveKit 语音与 1080p60 桌面投屏引擎运行中 (端口 7880/7881/7882)'}`
                       : `ℹ️ ${localSrv.livekitNote || 'LiveKit 未启动（同步放映与弹幕不受影响）'}`}
                   </span>
                 </div>
@@ -701,7 +840,7 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
               slot === 'lan'
                 ? 'http://127.0.0.1:3001 或 http://192.168.x.x:3001'
                 : slot === 'home_wan'
-                ? 'https://你的家宽域名:8443'
+                ? 'http://房主家庭公网IP:3001 或 https://家宽域名:8443'
                 : 'https://你的云服务器域名 或 https://云服务器公网IP'
             }
             className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"

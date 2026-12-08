@@ -15,6 +15,15 @@ declare module '@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url' {
   export default src;
 }
 
+interface UpnpMappingReport {
+  supported: boolean;
+  routerWanIp: string;
+  isCgnatSuspected: boolean;
+  mappedPorts: string[];
+  failedPorts: string[];
+  note: string;
+}
+
 interface LocalServerStatus {
   running: boolean;
   starting: boolean;
@@ -24,6 +33,11 @@ interface LocalServerStatus {
   lanUrl: string;
   lanIp: string;
   lanIps: string[];
+  publicMode?: boolean;
+  publicIp?: string;
+  customPublicHost?: string;
+  publicUrl?: string;
+  upnpReport?: UpnpMappingReport | null;
   hostPassword: string;
   moviesDir: string;
   deployMode: string;
@@ -51,8 +65,14 @@ interface Window {
     >;
     prepareCapture?: (opts: {
       sourceId: string | null;
-      audioMode: 'system' | 'none';
-    }) => Promise<{ ok: boolean }>;
+      audioMode: 'window' | 'system_no_self' | 'system' | 'none';
+    }) => Promise<{ ok: boolean; wasapiAvailable?: boolean }>;
+    startWasapiCapture?: (opts: {
+      mode: 'window' | 'system_no_self';
+      sourceId?: string | null;
+    }) => Promise<{ ok: boolean; mode?: string; error?: string }>;
+    stopWasapiCapture?: () => Promise<{ ok: boolean }>;
+    onWasapiPcm?: (cb: (buf: Uint8Array) => void) => () => void;
     resolveStreamLocal?: (payload: {
       url: string;
       cookie?: string;
@@ -84,8 +104,12 @@ interface Window {
       hostPassword?: string;
       moviesDir?: string;
       deployMode?: string;
+      publicMode?: boolean;
+      customPublicHost?: string;
     }) => Promise<LocalServerStatus>;
     stopLocalServer?: () => Promise<LocalServerStatus>;
+    detectPublicIp?: () => Promise<{ ip: string }>;
+    openFirewallPorts?: () => Promise<{ ok: boolean; error?: string }>;
     pickMoviesFolder?: () => Promise<{
       canceled: boolean;
       moviesDir?: string;

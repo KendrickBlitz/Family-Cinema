@@ -53,6 +53,8 @@ export interface CaptureSourceItem {
   appIconDataUrl: string;
 }
 
+export type ScreenShareAudioMode = 'window' | 'system_no_self' | 'system' | 'none';
+
 export interface ScreenSharePublishConfig {
   sourceId: string | null;
   sourceName: string;
@@ -60,7 +62,7 @@ export interface ScreenSharePublishConfig {
   fps: 15 | 30 | 60;
   maxBitrateKbps: number;
   contentHint: 'motion' | 'detail';
-  audioMode: 'system' | 'none';
+  audioMode: ScreenShareAudioMode;
   audioGain: number;
   audioMuted: boolean;
   transform: ScreenTransformConfig;

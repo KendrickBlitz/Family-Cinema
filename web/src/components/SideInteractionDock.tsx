@@ -55,6 +55,8 @@ interface SideInteractionDockProps {
   activeSpeakers: string[];
   spatialAudioEnabled: boolean;
   onToggleSpatialAudio: (v: boolean) => void;
+  cinemaAudioEnabled: boolean;
+  onToggleCinemaAudio: (v: boolean) => void;
   autoDucking: boolean;
   onToggleAutoDucking: (v: boolean) => void;
   memberVolumes: Record<string, number>;
@@ -91,6 +93,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   activeSpeakers,
   spatialAudioEnabled,
   onToggleSpatialAudio,
+  cinemaAudioEnabled,
+  onToggleCinemaAudio,
   autoDucking,
   onToggleAutoDucking,
   memberVolumes,
@@ -568,15 +572,30 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 </select>
               </div>
 
-              <div className="flex flex-col gap-1.5 pt-1">
+              <div className="flex flex-col gap-2 pt-1">
                 <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
-                  <span>🎧 3D 影院座位空间立体声 (HRTF)</span>
+                  <span>🎧 好友语音 3D 座位空间立体声 (HRTF)</span>
                   <input
                     type="checkbox"
                     checked={spatialAudioEnabled}
                     onChange={(e) => onToggleSpatialAudio(e.target.checked)}
                   />
                 </label>
+                <div className="rounded-lg bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 space-y-1">
+                  <label className="flex items-center justify-between text-zinc-200 cursor-pointer font-medium">
+                    <span>🎬 拟真影院环绕声效（四周固定音响）</span>
+                    <input
+                      type="checkbox"
+                      checked={cinemaAudioEnabled}
+                      onChange={(e) => onToggleCinemaAudio(e.target.checked)}
+                    />
+                  </label>
+                  <p className="text-[10px] text-zinc-400 leading-relaxed">
+                    {cinemaAudioEnabled
+                      ? '已开启：巨幕/投屏声音由影院四周 5 只固定音箱发出，声场随你的座位方位真实微变。'
+                      : '已关闭（正常看视频音效）：画面/投屏声音采用标准平衡立体声直通，无混响音染。'}
+                  </p>
+                </div>
                 <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
                   <span>🔉 有人说话自动压低巨幕音量 (Auto-Ducking)</span>
                   <input
