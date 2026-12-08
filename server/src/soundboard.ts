@@ -31,9 +31,9 @@ const STARTER_SOUNDS: Array<{
 }> = [
   {
     id: 'builtin_ooooh',
-    name: 'CS2 绕后哦哦哦',
+    name: '玩机器绕后哦哦哦',
     category: 'meme',
-    emoji: '👀',
+    emoji: '😮',
     lavfiArgs: [
       '-f', 'lavfi',
       '-i', 'aevalsrc=0.35*sin(2*PI*(240+110*t)*t):d=1.8',
