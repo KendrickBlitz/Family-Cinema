@@ -141,6 +141,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [resolvingPrimary, setResolvingPrimary] = useState(false);
   const [primaryResolved, setPrimaryResolved] = useState<ResolvedStreamResult | null>(null);
   const [streamUrl, setStreamUrl] = useState('');
+  const [primaryAudioUrl, setPrimaryAudioUrl] = useState('');
   const [streamTitle, setStreamTitle] = useState('');
   const [streamMode, setStreamMode] = useState<StreamMode>('live');
   const [referer, setReferer] = useState('');
@@ -260,6 +261,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       if (res.referer) setReferer(res.referer);
       if (res.options.length > 0) {
         setStreamUrl(res.options[0].url);
+        setPrimaryAudioUrl(res.options[0].audioUrl || '');
         if (res.options[0].referer) setReferer(res.options[0].referer);
       } else if (res.warning) {
         setResolveError(res.warning);
@@ -364,7 +366,11 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setResolveError(null);
     const rawPrimary = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
     const unwrappedPrimary = unwrapProxyUrl(rawPrimary);
+    const unwrappedPrimaryAudio = unwrapProxyUrl(
+      roomState?.sourceMode === 'direct_stream' ? roomState.primaryAudioUrl || '' : ''
+    );
     setStreamUrl(unwrappedPrimary.url);
+    setPrimaryAudioUrl(unwrappedPrimaryAudio.url);
     setPrimaryInputUrl(unwrappedPrimary.url);
     setStreamTitle(roomState?.streamTitle || '');
     setStreamMode(roomState?.mode || 'live');
@@ -405,6 +411,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     if (!socket) return;
 
     const finalPrimaryUrl = wrapProxyIfNeeded(streamUrl, referer);
+    const finalPrimaryAudioUrl = wrapProxyIfNeeded(primaryAudioUrl, referer);
     const finalSecUrl = wrapProxyIfNeeded(secUrl, secReferer || referer);
 
     const secondaryObj = finalSecUrl
@@ -420,6 +427,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     if (e2eePassphrase) {
       const clearPayload: EncryptedMediaClearPayload = {
         streamUrl: finalPrimaryUrl,
+        primaryAudioUrl: finalPrimaryAudioUrl || undefined,
         streamTitle: streamTitle.trim() || '端到端加密节目',
         referer: referer.trim(),
         secondaryStream: secondaryObj,
@@ -427,6 +435,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       const encryptedMediaEnvelope = await encryptJsonPayload(e2eePassphrase, clearPayload);
       socket.emit('room:set_stream', {
         streamUrl: '',
+        primaryAudioUrl: '',
         streamTitle: '',
         mode: streamMode,
         referer: '',
@@ -437,6 +446,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     } else {
       socket.emit('room:set_stream', {
         streamUrl: finalPrimaryUrl,
+        primaryAudioUrl: finalPrimaryAudioUrl,
         streamTitle: streamTitle.trim() || '房主指定流媒体',
         mode: streamMode,
         referer: referer.trim(),
@@ -891,6 +901,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         setPrimaryInputUrl(e.target.value);
                         if (/\.(m3u8|flv|ts|mp4|webm)(\?|$)/i.test(e.target.value)) {
                           setStreamUrl(e.target.value);
+                          setPrimaryAudioUrl('');
                         }
                       }}
                       placeholder="例如：https://live.bilibili.com/6 或 https://www.douyu.com/xxx 或 .m3u8 直链"
@@ -927,6 +938,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                             type="button"
                             onClick={() => {
                               setStreamUrl(opt.url);
+                              setPrimaryAudioUrl(opt.audioUrl || '');
                               if (opt.referer) setReferer(opt.referer);
                             }}
                             className={`rounded-md px-2 py-1 text-[10px] border transition ${
@@ -949,10 +961,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         type="text"
                         required
                         value={streamUrl}
-                        onChange={(e) => setStreamUrl(e.target.value)}
+                        onChange={(e) => {
+                          setStreamUrl(e.target.value);
+                          setPrimaryAudioUrl('');
+                        }}
                         placeholder="解析后自动填入，或手动粘贴 .m3u8 / .flv / .mp4"
                         className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-200"
                       />
+                      {primaryAudioUrl && (
+                        <p className="text-[10px] text-emerald-400 mt-0.5">
+                          🔊 已自动配对独立高清音轨（音画双轨同步播放）
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-[11px] text-zinc-400 mb-0.5">同步类型</label>

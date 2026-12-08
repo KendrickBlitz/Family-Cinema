@@ -30,6 +30,17 @@ const STARTER_SOUNDS: Array<{
   lavfiArgs: string[];
 }> = [
   {
+    id: 'builtin_ooooh',
+    name: 'CS2 绕后哦哦哦',
+    category: 'meme',
+    emoji: '👀',
+    lavfiArgs: [
+      '-f', 'lavfi',
+      '-i', 'aevalsrc=0.35*sin(2*PI*(240+110*t)*t):d=1.8',
+      '-af', 'afade=t=out:st=1.4:d=0.4',
+    ],
+  },
+  {
     id: 'builtin_airhorn',
     name: '赛场空气喇叭',
     category: 'cheer',

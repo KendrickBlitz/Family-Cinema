@@ -8,6 +8,7 @@ import {
   Send,
   Upload,
   Volume2,
+  VolumeX,
   Sparkles,
   UserMinus,
   MonitorUp,
@@ -113,6 +114,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   const [uploadEmoji, setUploadEmoji] = useState('🔊');
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastNonZeroSfxRef = useRef<number>(0.35);
+  if (sfxVolume > 0) lastNonZeroSfxRef.current = sfxVolume;
 
   const [recordingClip, setRecordingClip] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -656,6 +659,45 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
         {activeTab === 'sfx' && (
           <div className="space-y-3 text-xs">
+            {/* 道具 & 1~5 快捷键音效独立音量调节条（默认柔和 35%，支持一键静音） */}
+            <div className="rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeSfxVolume(sfxVolume > 0 ? 0 : lastNonZeroSfxRef.current || 0.35)
+                    }
+                    title={sfxVolume > 0 ? '点击静音道具音效' : '点击恢复道具音效'}
+                    className={`rounded-md p-1 border transition ${
+                      sfxVolume === 0
+                        ? 'border-rose-700 bg-rose-950/60 text-rose-300'
+                        : 'border-zinc-700 bg-zinc-800 text-amber-300 hover:bg-zinc-700'
+                    }`}
+                  >
+                    {sfxVolume === 0 ? (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  道具与快捷键音效音量
+                </span>
+                <span className="font-mono text-[11px] text-amber-300">
+                  {sfxVolume === 0 ? '已静音' : `${Math.round(sfxVolume * 100)}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={sfxVolume}
+                onChange={(e) => onChangeSfxVolume(Number(e.target.value))}
+                className="w-full"
+              />
+            </div>
+
             <div className="flex flex-wrap gap-1">
               {(
                 [

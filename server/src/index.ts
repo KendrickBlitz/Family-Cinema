@@ -778,6 +778,7 @@ async function main() {
       'room:set_stream',
       (payload: {
         streamUrl?: string;
+        primaryAudioUrl?: string;
         streamTitle?: string;
         mode: StreamMode;
         referer?: string;

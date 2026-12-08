@@ -9,6 +9,7 @@ export interface ResolvedStreamOption {
   id: string;
   label: string;
   url: string;
+  audioUrl?: string;
   protocol: 'hls' | 'flv' | 'mp4' | 'other';
   width?: number;
   height?: number;
@@ -286,25 +287,60 @@ export async function resolveStreamUrl(
   };
 
   const defaultReferer = parsed.http_headers?.Referer || parsed.http_headers?.referer || url;
-  const options: ResolvedStreamOption[] = [];
+  const fmts = Array.isArray(parsed.formats) ? parsed.formats : [];
+
+  // 识别 DASH 音画分离点播流（如 B 站 / YouTube 1080p+）的最高音质独立音轨，供前端双轨同步播放彻底解决视频无声问题
+  const audioOnlyCandidates = fmts
+    .filter(
+      (f) =>
+        f.url &&
+        /^https?:\/\//i.test(f.url) &&
+        f.vcodec === 'none' &&
+        Boolean(f.acodec && f.acodec !== 'none')
+    )
+    .sort((a, b) => {
+      const aAac =
+        (a.acodec || '').toLowerCase().includes('mp4a') || a.ext === 'm4a' ? 1000 : 0;
+      const bAac =
+        (b.acodec || '').toLowerCase().includes('mp4a') || b.ext === 'm4a' ? 1000 : 0;
+      return bAac + (b.tbr || 0) - (aAac + (a.tbr || 0));
+    });
+  const bestAudioUrl = audioOnlyCandidates[0]?.url;
+
+  const scoredOptions: Array<{ opt: ResolvedStreamOption; score: number }> = [];
   const seenUrls = new Set<string>();
 
-  const fmts = Array.isArray(parsed.formats) ? parsed.formats : [];
   for (const f of fmts) {
     if (!f.url || !/^https?:\/\//i.test(f.url)) continue;
-    // 跳过纯音频以外的无视频流（但保留完整音视频流和 HLS/FLV 混合流）
     if (f.vcodec === 'none' && f.acodec === 'none') continue;
     if (seenUrls.has(f.url)) continue;
     seenUrls.add(f.url);
 
     const proto = detectProtocol(f.url, f.ext);
-    const resPart = f.height ? `${f.height}p${f.fps && f.fps >= 50 ? Math.round(f.fps) : ''}` : f.format_note || f.format_id || '默认';
+    const isAudioOnly = f.vcodec === 'none';
+    const isVideoOnly = Boolean(f.vcodec && f.vcodec !== 'none' && f.acodec === 'none');
+    const pairedAudioUrl = isVideoOnly && bestAudioUrl ? bestAudioUrl : undefined;
+    const vcodecLower = (f.vcodec || '').toLowerCase();
+    const isH264 = vcodecLower.startsWith('avc') || vcodecLower.includes('h264');
+
+    const resPart = f.height
+      ? `${f.height}p${f.fps && f.fps >= 50 ? Math.round(f.fps) : ''}`
+      : f.format_note || f.format_id || '默认';
     const brPart = f.tbr ? ` · ${(f.tbr / 1000).toFixed(1)}Mbps` : '';
-    const audioOnlyTag = f.vcodec === 'none' ? ' [仅音频]' : '';
-    options.push({
-      id: f.format_id || `fmt_${options.length}`,
-      label: `${resPart}${audioOnlyTag} (${(f.ext || proto).toUpperCase()})${brPart}`,
+    const codecTag = isH264 ? ' · H264' : vcodecLower.startsWith('hev') || vcodecLower.startsWith('hvc') ? ' · HEVC' : vcodecLower.startsWith('av01') ? ' · AV1' : '';
+    const modeTag = isAudioOnly
+      ? ' [仅音频]'
+      : pairedAudioUrl
+      ? ' [音画双轨]'
+      : isVideoOnly
+      ? ' [无声纯画面]'
+      : '';
+
+    const opt: ResolvedStreamOption = {
+      id: f.format_id || `fmt_${scoredOptions.length}`,
+      label: `${resPart}${modeTag} (${(f.ext || proto).toUpperCase()}${codecTag})${brPart}`,
       url: f.url,
+      audioUrl: pairedAudioUrl,
       protocol: proto,
       width: f.width,
       height: f.height,
@@ -312,8 +348,21 @@ export async function resolveStreamUrl(
       tbrKbps: f.tbr ? Math.round(f.tbr) : undefined,
       referer: f.http_headers?.Referer || f.http_headers?.referer || defaultReferer,
       userAgent: f.http_headers?.['User-Agent'] || parsed.http_headers?.['User-Agent'],
-    });
+    };
+
+    const hasSoundVideo = !isAudioOnly && (!isVideoOnly || Boolean(pairedAudioUrl));
+    const score =
+      (hasSoundVideo ? 20000 : isAudioOnly ? -10000 : -5000) +
+      (!isAudioOnly && !isVideoOnly ? 500 : 0) +
+      (isH264 ? 350 : 0) +
+      (f.height || 0) * 10 +
+      (f.tbr || 0) / 100;
+
+    scoredOptions.push({ opt, score });
   }
+
+  scoredOptions.sort((a, b) => b.score - a.score);
+  const options: ResolvedStreamOption[] = scoredOptions.map((x) => x.opt);
 
   if (options.length === 0 && parsed.url) {
     options.push({
@@ -325,15 +374,6 @@ export async function resolveStreamUrl(
       userAgent: parsed.http_headers?.['User-Agent'],
     });
   }
-
-  // 优先有视频且分辨率高 + HLS/MP4/FLV 兼容格式
-  options.sort((a, b) => {
-    const aAudioOnly = a.label.includes('[仅音频]') ? -10000 : 0;
-    const bAudioOnly = b.label.includes('[仅音频]') ? -10000 : 0;
-    const scoreA = aAudioOnly + (a.height || 0) * 10 + (a.tbrKbps || 0) / 100;
-    const scoreB = bAudioOnly + (b.height || 0) * 10 + (b.tbrKbps || 0) / 100;
-    return scoreB - scoreA;
-  });
 
   return {
     platform: parsed.extractor_key || 'Web Stream',

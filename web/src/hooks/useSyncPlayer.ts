@@ -9,6 +9,7 @@ interface UseSyncPlayerParams {
   authToken: string;
   clientIsLan: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  primaryAudioRef: React.RefObject<HTMLAudioElement | null>;
   secondaryAudioRef: React.RefObject<HTMLVideoElement | null>;
   socket: Socket | null;
   roomState: RoomStateSnapshot | null;
@@ -23,6 +24,7 @@ export function useSyncPlayer({
   authToken,
   clientIsLan,
   videoRef,
+  primaryAudioRef,
   secondaryAudioRef,
   socket,
   roomState,
@@ -298,6 +300,120 @@ export function useSyncPlayer({
     roomState?.nasMovie?.audioTrackIndex,
   ]);
 
+  // 2.5 主画面 DASH 伴随音轨挂载与严密音画锁步同步（彻底解决 B 站/YouTube 等点播链接音画分离导致无声的问题）
+  useEffect(() => {
+    const audioEl = primaryAudioRef.current;
+    const videoEl = videoRef.current;
+    if (!audioEl) return;
+
+    const rawAudioUrl =
+      roomState?.sourceMode === 'direct_stream' ? (roomState.primaryAudioUrl || '').trim() : '';
+
+    if (!rawAudioUrl) {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+      return;
+    }
+
+    let resolvedUrl = rawAudioUrl;
+    if (resolvedUrl.startsWith('/api/stream/proxy')) {
+      const sep = resolvedUrl.includes('?') ? '&' : '?';
+      resolvedUrl = `${serverUrl}${resolvedUrl}${
+        resolvedUrl.includes('token=') ? '' : `${sep}token=${encodeURIComponent(authToken)}`
+      }`;
+    }
+
+    if (roomState?.referer) {
+      window.syncstageDesktop?.setRefererRule({ url: resolvedUrl, referer: roomState.referer });
+      window.postMessage(
+        { type: 'SYNCSTAGE_SET_REFERER', url: resolvedUrl, referer: roomState.referer },
+        '*'
+      );
+    }
+
+    audioEl.crossOrigin = 'anonymous';
+    audioEl.src = resolvedUrl;
+    audioEl.load();
+
+    if (!videoEl) return;
+
+    const alignAndPlay = () => {
+      if (Number.isFinite(videoEl.currentTime)) {
+        if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.12) {
+          audioEl.currentTime = videoEl.currentTime;
+        }
+      }
+      audioEl.playbackRate = videoEl.playbackRate || 1;
+      if (!videoEl.paused && audioEl.paused) {
+        audioEl.play().catch(() => {});
+      }
+    };
+
+    const onPauseOrWait = () => {
+      if (!audioEl.paused) audioEl.pause();
+    };
+    const onSeeked = () => {
+      if (Number.isFinite(videoEl.currentTime)) {
+        audioEl.currentTime = videoEl.currentTime;
+      }
+      if (!videoEl.paused && audioEl.paused) {
+        audioEl.play().catch(() => {});
+      }
+    };
+    const onRateChange = () => {
+      audioEl.playbackRate = videoEl.playbackRate || 1;
+    };
+    const onTimeUpdate = () => {
+      if (videoEl.paused) return;
+      if (audioEl.paused && audioEl.readyState >= 2) {
+        audioEl.currentTime = videoEl.currentTime;
+        audioEl.play().catch(() => {});
+        return;
+      }
+      if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.16) {
+        audioEl.currentTime = videoEl.currentTime;
+      }
+      if (Math.abs(audioEl.playbackRate - videoEl.playbackRate) > 0.005) {
+        audioEl.playbackRate = videoEl.playbackRate || 1;
+      }
+    };
+
+    videoEl.addEventListener('play', alignAndPlay);
+    videoEl.addEventListener('playing', alignAndPlay);
+    videoEl.addEventListener('pause', onPauseOrWait);
+    videoEl.addEventListener('waiting', onPauseOrWait);
+    videoEl.addEventListener('seeking', onPauseOrWait);
+    videoEl.addEventListener('seeked', onSeeked);
+    videoEl.addEventListener('ratechange', onRateChange);
+    videoEl.addEventListener('timeupdate', onTimeUpdate);
+    audioEl.addEventListener('canplay', alignAndPlay);
+
+    if (!videoEl.paused) {
+      alignAndPlay();
+    }
+
+    return () => {
+      videoEl.removeEventListener('play', alignAndPlay);
+      videoEl.removeEventListener('playing', alignAndPlay);
+      videoEl.removeEventListener('pause', onPauseOrWait);
+      videoEl.removeEventListener('waiting', onPauseOrWait);
+      videoEl.removeEventListener('seeking', onPauseOrWait);
+      videoEl.removeEventListener('seeked', onSeeked);
+      videoEl.removeEventListener('ratechange', onRateChange);
+      videoEl.removeEventListener('timeupdate', onTimeUpdate);
+      audioEl.removeEventListener('canplay', alignAndPlay);
+    };
+  }, [
+    primaryAudioRef,
+    videoRef,
+    serverUrl,
+    authToken,
+    roomState?.sourceMode,
+    roomState?.primaryAudioUrl,
+    roomState?.referer,
+  ]);
+
   // 3. 副流解说挂载
   useEffect(() => {
     const secEl = secondaryAudioRef.current;
@@ -325,16 +441,28 @@ export function useSyncPlayer({
     roomState?.secondaryStream?.referer,
   ]);
 
-  // 4. Auto-Ducking 语音自动闪避
+  // 4. Auto-Ducking 语音自动闪避（覆盖主画面、DASH 主音轨与副路解说）
   useEffect(() => {
     const factor = autoDucking && isSomeoneSpeaking ? 0.35 : 1.0;
+    const primaryVol = Math.max(0, Math.min(1, primaryVolume * factor));
     if (videoRef.current) {
-      videoRef.current.volume = Math.max(0, Math.min(1, primaryVolume * factor));
+      videoRef.current.volume = primaryVol;
+    }
+    if (primaryAudioRef.current) {
+      primaryAudioRef.current.volume = primaryVol;
     }
     if (secondaryAudioRef.current) {
       secondaryAudioRef.current.volume = Math.max(0, Math.min(1, secondaryVolume * factor));
     }
-  }, [videoRef, secondaryAudioRef, primaryVolume, secondaryVolume, autoDucking, isSomeoneSpeaking]);
+  }, [
+    videoRef,
+    primaryAudioRef,
+    secondaryAudioRef,
+    primaryVolume,
+    secondaryVolume,
+    autoDucking,
+    isSomeoneSpeaking,
+  ]);
 
   // 5. 定时平滑同步（兼容 VOD 直链、NAS 原盘/实时转码管道、以及 Live 直播）
   const syncNow = useCallback(
@@ -394,6 +522,19 @@ export function useSyncPlayer({
           video.playbackRate = roomState.playbackRate;
         }
 
+        const primaryAudio = primaryAudioRef.current;
+        if (primaryAudio && roomState.primaryAudioUrl) {
+          if (Math.abs(primaryAudio.currentTime - video.currentTime) > 0.16) {
+            primaryAudio.currentTime = video.currentTime;
+          }
+          primaryAudio.playbackRate = video.playbackRate;
+          if (roomState.isPlaying && !video.paused && primaryAudio.paused) {
+            primaryAudio.play().catch(() => {});
+          } else if ((!roomState.isPlaying || video.paused) && !primaryAudio.paused) {
+            primaryAudio.pause();
+          }
+        }
+
         const secEl = secondaryAudioRef.current;
         if (secEl && roomState.secondaryStream) {
           const secTarget = Math.max(0, target - roomState.secondaryStream.offsetSec);
@@ -447,6 +588,20 @@ export function useSyncPlayer({
             video.playbackRate = 1.0;
           }
 
+          // 若直播流也存在独立伴随音轨则同步锁步
+          const primaryAudio = primaryAudioRef.current;
+          if (primaryAudio && roomState.primaryAudioUrl) {
+            if (Math.abs(primaryAudio.currentTime - video.currentTime) > 0.16) {
+              primaryAudio.currentTime = video.currentTime;
+            }
+            primaryAudio.playbackRate = video.playbackRate;
+            if (roomState.isPlaying && !video.paused && primaryAudio.paused) {
+              primaryAudio.play().catch(() => {});
+            } else if ((!roomState.isPlaying || video.paused) && !primaryAudio.paused) {
+              primaryAudio.pause();
+            }
+          }
+
           // 同步副路解说直播流（按房主设定的 offsetSec 实时对齐主画面，支持 ±0.5s/±5s 与视觉自动对齐）
           const secEl = secondaryAudioRef.current;
           if (secEl && roomState.secondaryStream) {
@@ -496,7 +651,7 @@ export function useSyncPlayer({
         }
       }
     },
-    [videoRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt]
+    [videoRef, primaryAudioRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt]
   );
 
   // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步，无需干等 2 秒轮询

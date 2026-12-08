@@ -56,10 +56,25 @@ export default function App() {
   const [primaryVolume, setPrimaryVolume] = useState(0.85);
   const [secondaryVolume, setSecondaryVolume] = useState(0.9);
   const [masterVoiceVolume, setMasterVoiceVolume] = useState(1.0);
-  const [sfxVolume, setSfxVolume] = useState(0.8);
+  const [sfxVolume, setSfxVolume] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('syncstage_sfx_volume'));
+    if (Number.isFinite(saved) && saved >= 0 && saved <= 1 && localStorage.getItem('syncstage_sfx_volume') !== null) {
+      return saved;
+    }
+    return 0.35;
+  });
+
+  const handleChangeSfxVolume = useCallback((next: number) => {
+    const clamped = Math.max(0, Math.min(1, Number(next.toFixed(2))));
+    setSfxVolume(clamped);
+    try {
+      localStorage.setItem('syncstage_sfx_volume', String(clamped));
+    } catch {}
+  }, []);
 
   const stageMainRef = useRef<HTMLElement | null>(null);
   const directVideoRef = useRef<HTMLVideoElement | null>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const screenShareVideoRef = useRef<HTMLVideoElement | null>(null);
   const secondaryAudioRef = useRef<HTMLVideoElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -113,6 +128,7 @@ export default function App() {
         setRoomState({
           ...rawRoomState,
           streamUrl: clear.streamUrl,
+          primaryAudioUrl: clear.primaryAudioUrl || '',
           streamTitle: clear.streamTitle,
           referer: clear.referer,
           secondaryStream: clear.secondaryStream,
@@ -187,6 +203,7 @@ export default function App() {
     authToken: auth?.token || '',
     clientIsLan,
     videoRef: directVideoRef,
+    primaryAudioRef,
     secondaryAudioRef,
     socket,
     roomState,
@@ -292,17 +309,19 @@ export default function App() {
           }
         }
         try {
-          const resp = await fetch(fullUrl);
-          const cipherBuf = await resp.arrayBuffer();
-          const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
-          if (!plainBuf) return;
-          const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mime }));
-          const audio = new Audio(blobUrl);
-          audio.volume = sfxVolRef.current;
-          audio.onended = () => URL.revokeObjectURL(blobUrl);
-          audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+          if (sfxVolRef.current > 0) {
+            const resp = await fetch(fullUrl);
+            const cipherBuf = await resp.arrayBuffer();
+            const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
+            if (!plainBuf) return;
+            const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mime }));
+            const audio = new Audio(blobUrl);
+            audio.volume = sfxVolRef.current;
+            audio.onended = () => URL.revokeObjectURL(blobUrl);
+            audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+          }
         } catch {}
-      } else if (!ev.encrypted) {
+      } else if (!ev.encrypted && sfxVolRef.current > 0) {
         const audio = new Audio(fullUrl);
         audio.volume = sfxVolRef.current;
         audio.play().catch(() => {});
@@ -351,13 +370,15 @@ export default function App() {
           plainBuf = base64ToArrayBuffer(ev.plainAudioB64);
         }
         if (!plainBuf) return;
-        const blobUrl = URL.createObjectURL(
-          new Blob([plainBuf], { type: ev.mimeType || 'audio/webm' })
-        );
-        const audio = new Audio(blobUrl);
-        audio.volume = Math.min(1, sfxVolRef.current * 1.1);
-        audio.onended = () => URL.revokeObjectURL(blobUrl);
-        audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+        if (sfxVolRef.current > 0) {
+          const blobUrl = URL.createObjectURL(
+            new Blob([plainBuf], { type: ev.mimeType || 'audio/webm' })
+          );
+          const audio = new Audio(blobUrl);
+          audio.volume = Math.min(1, sfxVolRef.current);
+          audio.onended = () => URL.revokeObjectURL(blobUrl);
+          audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+        }
         showToast(`🎙️ [${ev.seatId ? `${ev.seatId}号座 ` : ''}${ev.badgeText}] 座位语音喊话`);
       } catch {}
     });
@@ -546,6 +567,7 @@ export default function App() {
       if (e2eePassphrase && rawRoomState?.encryptedMediaEnvelope) {
         const clearPayload: EncryptedMediaClearPayload = {
           streamUrl: roomState.streamUrl,
+          primaryAudioUrl: roomState.primaryAudioUrl || undefined,
           streamTitle: roomState.streamTitle,
           referer: roomState.referer,
           secondaryStream: { ...roomState.secondaryStream, offsetSec: clamped },
@@ -606,6 +628,7 @@ export default function App() {
         aria-hidden="true"
         className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
       />
+      <audio ref={primaryAudioRef} playsInline autoPlay aria-hidden="true" className="hidden" />
       <video
         ref={screenShareVideoRef}
         playsInline
@@ -741,7 +764,7 @@ export default function App() {
           masterVoiceVolume={masterVoiceVolume}
           onChangeMasterVoiceVolume={setMasterVoiceVolume}
           sfxVolume={sfxVolume}
-          onChangeSfxVolume={setSfxVolume}
+          onChangeSfxVolume={handleChangeSfxVolume}
         />
       </div>
     </div>

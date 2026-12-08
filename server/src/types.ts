@@ -93,6 +93,7 @@ export interface RoomStateSnapshot {
   screenSharerIdentity: string | null;
   screenSharerName: string | null;
   streamUrl: string;
+  primaryAudioUrl?: string;
   streamTitle: string;
   mode: StreamMode;
   referer?: string;

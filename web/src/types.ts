@@ -59,6 +59,7 @@ export interface ResolvedStreamOption {
   id: string;
   label: string;
   url: string;
+  audioUrl?: string;
   protocol: 'hls' | 'flv' | 'mp4' | 'other';
   width?: number;
   height?: number;
@@ -139,6 +140,7 @@ export interface SecondaryAudioStream {
 
 export interface EncryptedMediaClearPayload {
   streamUrl: string;
+  primaryAudioUrl?: string;
   streamTitle: string;
   referer?: string;
   secondaryStream: SecondaryAudioStream | null;
@@ -185,6 +187,7 @@ export interface RoomStateSnapshot {
   screenSharerIdentity: string | null;
   screenSharerName: string | null;
   streamUrl: string;
+  primaryAudioUrl?: string;
   streamTitle: string;
   mode: StreamMode;
   referer?: string;

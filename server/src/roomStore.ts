@@ -62,6 +62,7 @@ export class TheaterRoomStore {
     screenSharerIdentity: null,
     screenSharerName: null,
     streamUrl: '',
+    primaryAudioUrl: '',
     streamTitle: '等待房主选流、从 NAS 点片或开启 E2EE 投屏',
     mode: 'live',
     referer: '',
@@ -341,6 +342,7 @@ export class TheaterRoomStore {
    */
   setDirectStream(payload: {
     streamUrl?: string;
+    primaryAudioUrl?: string;
     streamTitle?: string;
     mode: StreamMode;
     referer?: string;
@@ -355,6 +357,7 @@ export class TheaterRoomStore {
       screenSharerName: null,
       nasMovie: null,
       streamUrl: isEncrypted ? '' : (payload.streamUrl || '').trim(),
+      primaryAudioUrl: isEncrypted ? '' : (payload.primaryAudioUrl || '').trim(),
       streamTitle: isEncrypted
         ? '🔒 E2EE 端到端加密信号'
         : payload.streamTitle?.trim() || '同步直链播放',
@@ -379,6 +382,7 @@ export class TheaterRoomStore {
       nasMovie: movie,
       encryptedMediaEnvelope: null,
       streamUrl: `/api/nas/stream/${movie.ticket}`,
+      primaryAudioUrl: '',
       streamTitle: `🗄️ NAS: ${movie.filename}`,
       mode: 'vod',
       referer: '',

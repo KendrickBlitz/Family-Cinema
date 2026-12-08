@@ -149,32 +149,81 @@ async function resolveStreamLocally(rawUrl, cookie) {
   });
   const parsed = JSON.parse(stdout);
   const defaultReferer = parsed?.http_headers?.Referer || parsed?.http_headers?.referer || url;
-  const options = [];
+  const fmts = Array.isArray(parsed.formats) ? parsed.formats : [];
+  const audioOnlyCandidates = fmts
+    .filter(
+      (f) =>
+        f.url &&
+        /^https?:\/\//i.test(f.url) &&
+        f.vcodec === 'none' &&
+        Boolean(f.acodec && f.acodec !== 'none')
+    )
+    .sort((a, b) => {
+      const aAac =
+        (a.acodec || '').toLowerCase().includes('mp4a') || a.ext === 'm4a' ? 1000 : 0;
+      const bAac =
+        (b.acodec || '').toLowerCase().includes('mp4a') || b.ext === 'm4a' ? 1000 : 0;
+      return bAac + (b.tbr || 0) - (aAac + (a.tbr || 0));
+    });
+  const bestAudioUrl = audioOnlyCandidates[0]?.url;
+
+  const scored = [];
   const seen = new Set();
 
-  for (const f of parsed.formats || []) {
+  for (const f of fmts) {
     if (!f.url || !/^https?:\/\//i.test(f.url)) continue;
     if (f.vcodec === 'none' && f.acodec === 'none') continue;
     if (seen.has(f.url)) continue;
     seen.add(f.url);
     const proto = detectProto(f.url, f.ext);
+    const isAudioOnly = f.vcodec === 'none';
+    const isVideoOnly = Boolean(f.vcodec && f.vcodec !== 'none' && f.acodec === 'none');
+    const pairedAudioUrl = isVideoOnly && bestAudioUrl ? bestAudioUrl : undefined;
+    const vcodecLower = (f.vcodec || '').toLowerCase();
+    const isH264 = vcodecLower.startsWith('avc') || vcodecLower.includes('h264');
     const resPart = f.height
       ? `${f.height}p${f.fps && f.fps >= 50 ? Math.round(f.fps) : ''}`
       : f.format_note || f.format_id || '默认';
     const brPart = f.tbr ? ` · ${(f.tbr / 1000).toFixed(1)}Mbps` : '';
-    const audioOnlyTag = f.vcodec === 'none' ? ' [仅音频]' : '';
-    options.push({
-      id: f.format_id || `fmt_${options.length}`,
-      label: `${resPart}${audioOnlyTag} (${(f.ext || proto).toUpperCase()})${brPart}`,
+    const codecTag = isH264
+      ? ' · H264'
+      : vcodecLower.startsWith('hev') || vcodecLower.startsWith('hvc')
+      ? ' · HEVC'
+      : vcodecLower.startsWith('av01')
+      ? ' · AV1'
+      : '';
+    const modeTag = isAudioOnly
+      ? ' [仅音频]'
+      : pairedAudioUrl
+      ? ' [音画双轨]'
+      : isVideoOnly
+      ? ' [无声纯画面]'
+      : '';
+
+    const opt = {
+      id: f.format_id || `fmt_${scored.length}`,
+      label: `${resPart}${modeTag} (${(f.ext || proto).toUpperCase()}${codecTag})${brPart}`,
       url: f.url,
+      audioUrl: pairedAudioUrl,
       protocol: proto,
       width: f.width,
       height: f.height,
       fps: f.fps,
       tbrKbps: f.tbr ? Math.round(f.tbr) : undefined,
       referer: f.http_headers?.Referer || f.http_headers?.referer || defaultReferer,
-    });
+    };
+    const hasSoundVideo = !isAudioOnly && (!isVideoOnly || Boolean(pairedAudioUrl));
+    const score =
+      (hasSoundVideo ? 20000 : isAudioOnly ? -10000 : -5000) +
+      (!isAudioOnly && !isVideoOnly ? 500 : 0) +
+      (isH264 ? 350 : 0) +
+      (f.height || 0) * 10 +
+      (f.tbr || 0) / 100;
+    scored.push({ opt, score });
   }
+
+  scored.sort((a, b) => b.score - a.score);
+  const options = scored.map((x) => x.opt);
 
   if (options.length === 0 && parsed.url) {
     options.push({
@@ -185,12 +234,6 @@ async function resolveStreamLocally(rawUrl, cookie) {
       referer: defaultReferer,
     });
   }
-
-  options.sort((a, b) => {
-    const aA = a.label.includes('[仅音频]') ? -10000 : 0;
-    const bA = b.label.includes('[仅音频]') ? -10000 : 0;
-    return bA + (b.height || 0) * 10 + (b.tbrKbps || 0) / 100 - (aA + (a.height || 0) * 10 + (a.tbrKbps || 0) / 100);
-  });
 
   return {
     platform: parsed.extractor_key || 'Web Stream',
@@ -294,10 +337,20 @@ function createWindow() {
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = { ...details.responseHeaders };
-    const hasAcao = Object.keys(responseHeaders).some(
-      (k) => k.toLowerCase() === 'access-control-allow-origin'
+    const hasCredentials = Object.entries(responseHeaders).some(
+      ([k, v]) =>
+        k.toLowerCase() === 'access-control-allow-credentials' &&
+        Array.isArray(v) &&
+        v.some((item) => String(item).toLowerCase() === 'true')
     );
-    if (!hasAcao) {
+    if (!hasCredentials) {
+      // 外部媒体流（如 B 站/YouTube CDN）不带 credentials，可能回传特定 Origin 导致本地客户端 crossOrigin="anonymous" 拒播；
+      // 先清除大小写变体再写单一 '*' 彻底规避重复头与跨域拦截
+      for (const k of Object.keys(responseHeaders)) {
+        if (k.toLowerCase() === 'access-control-allow-origin') {
+          delete responseHeaders[k];
+        }
+      }
       responseHeaders['Access-Control-Allow-Origin'] = ['*'];
       responseHeaders['Access-Control-Allow-Headers'] = ['*'];
     }

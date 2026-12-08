@@ -696,7 +696,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         while (pendingDanmakuRef.current.length > 0) {
           const msg = pendingDanmakuRef.current.shift()!;
           if (!cur.danmakuEnabled) continue;
-          const display = `${msg.nickname}: ${msg.text}`;
+          const display = msg.text;
           dmCtx.font = 'bold 34px "Microsoft YaHei", "PingFang SC", sans-serif';
           const tw = Math.ceil(dmCtx.measureText(display).width);
           let bestRow = 0;
