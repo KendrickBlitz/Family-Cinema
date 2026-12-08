@@ -26,6 +26,7 @@ import {
   type TheaterMember,
 } from '../types';
 import { createVoicePlayback } from '../utils/voicePlayback';
+import { createRemoteAudioInput } from '../utils/remoteAudioInput';
 import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
 import {
   probeVideoCodecCapabilities,
@@ -154,7 +155,7 @@ class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioPro
 }
 
 interface RemoteAudioPipeline {
-  keepAliveEl: HTMLAudioElement;
+  input: ReturnType<typeof createRemoteAudioInput>;
   source: MediaStreamAudioSourceNode;
   track: RemoteTrack;
   playback: ReturnType<typeof createVoicePlayback>;
@@ -175,10 +176,7 @@ function updateVoice(pipe: RemoteAudioPipeline, uid: string, members: TheaterMem
 function disposeVoice(pipe: RemoteAudioPipeline) {
   pipe.source.disconnect();
   pipe.playback.disconnect();
-  pipe.track.detach(pipe.keepAliveEl);
-  pipe.keepAliveEl.pause();
-  pipe.keepAliveEl.srcObject = null;
-  pipe.keepAliveEl.remove();
+  pipe.input.dispose();
 }
 
 interface ScreenShareAudioMixer {
@@ -461,15 +459,8 @@ export function useVoiceAndScreen({
       // 投屏音频严格经由 CinemaAudioEngine 播放：
       // - 关闭拟真音效时为严格平衡双声道直通（彻底修复偏左耳/被误挂到座位声像的问题）
       // - 开启拟真音效时从影院四周固定 5 声道音箱发出，并随观影座位自然微变
-      const keepAliveEl = track.attach() as HTMLAudioElement;
-      keepAliveEl.autoplay = true;
-      keepAliveEl.muted = true;
-      keepAliveEl.style.display = 'none';
-      document.body.appendChild(keepAliveEl);
-      keepAliveEl.play().catch(() => {});
-
       const engine = ensureCinemaEngine();
-      engine.attachMediaStream(`screen_${participantId}`, new MediaStream([mediaStreamTrack]), keepAliveEl);
+      engine.attachMediaStream(`screen_${participantId}`, mediaStreamTrack);
     },
     [ensureCinemaEngine]
   );
@@ -485,16 +476,12 @@ export function useVoiceAndScreen({
 
       const ctx = ensureAudioContext();
       const output = spatialOutDestRef.current!;
-      const keepAliveEl = track.attach() as HTMLAudioElement;
-      keepAliveEl.muted = true;
-      keepAliveEl.autoplay = true;
-      keepAliveEl.style.display = 'none';
-      document.body.appendChild(keepAliveEl);
-      keepAliveEl.play().catch(() => {});
-
-      const source = ctx.createMediaStreamSource(new MediaStream([mediaStreamTrack]));
+      // LiveKit startAudio() unmutes SDK-attached elements. Only the mixed
+      // output should play; feed the received track directly into Web Audio.
+      const input = createRemoteAudioInput(mediaStreamTrack);
+      const source = ctx.createMediaStreamSource(input.stream);
       const playback = createVoicePlayback(ctx, output);
-      const pipe = { keepAliveEl, source, playback, track };
+      const pipe = { input, source, playback, track };
       updateVoice(pipe, participantId, membersRef.current, myUserIdRef.current,
         (memberVolumesRef.current[participantId] ?? 1) * masterVoiceVolRef.current, spatialAudioEnabledRef.current);
       source.connect(playback.input);
@@ -580,6 +567,7 @@ export function useVoiceAndScreen({
       pub: RemoteTrackPublication,
       participant: RemoteParticipant
     ) => {
+      if (cancelled) return;
       if (pub.source === Track.Source.Microphone && track.kind === Track.Kind.Audio) {
         attachRemoteMicTrack(participant.identity, track);
       } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {

@@ -1,4 +1,5 @@
 import { getSeatPosition3D } from '../types';
+import { createRemoteAudioInput } from './remoteAudioInput';
 
 /**
  * 3D 电影院拟真多声道环绕声引擎（5 只固定影院音箱 + 轻度放映厅声学混响 + 无缝直通开关）
@@ -65,7 +66,7 @@ export class CinemaAudioEngine {
   private mediaElementSources = new Map<HTMLMediaElement, MediaElementAudioSourceNode>();
   private streamSources = new Map<
     string,
-    { source: MediaStreamAudioSourceNode; gain: GainNode; keepAliveEl?: HTMLAudioElement }
+    { source: MediaStreamAudioSourceNode; gain: GainNode; input: ReturnType<typeof createRemoteAudioInput> }
   >();
 
   private enabled = false;
@@ -288,16 +289,17 @@ export class CinemaAudioEngine {
   /**
    * 挂载一个 MediaStream（例如 LiveKit ScreenShareAudio），彻底消除单声道偏耳与错误座位定位
    */
-  public attachMediaStream(id: string, stream: MediaStream, keepAliveEl?: HTMLAudioElement) {
+  public attachMediaStream(id: string, track: MediaStreamTrack) {
     this.detachMediaStream(id);
     const ctx = this.initGraph();
     if (!this.inputBus) return;
-    const src = ctx.createMediaStreamSource(stream);
+    const input = createRemoteAudioInput(track);
+    const src = ctx.createMediaStreamSource(input.stream);
     const gain = ctx.createGain();
     gain.gain.value = this.volume;
     src.connect(gain);
     gain.connect(this.inputBus);
-    this.streamSources.set(id, { source: src, gain, keepAliveEl });
+    this.streamSources.set(id, { source: src, gain, input });
   }
 
   public detachMediaStream(id: string) {
@@ -307,11 +309,7 @@ export class CinemaAudioEngine {
       existing.source.disconnect();
       existing.gain.disconnect();
     } catch {}
-    if (existing.keepAliveEl) {
-      existing.keepAliveEl.pause();
-      existing.keepAliveEl.srcObject = null;
-      existing.keepAliveEl.remove();
-    }
+    existing.input.dispose();
     this.streamSources.delete(id);
   }
 
