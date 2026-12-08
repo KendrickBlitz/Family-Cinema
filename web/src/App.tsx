@@ -67,6 +67,12 @@ export default function App() {
 
   const sfxVolRef = useRef(sfxVolume);
   sfxVolRef.current = sfxVolume;
+  const reactionAudioPoolRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const envelopeCacheRef = useRef<{
+    passphrase: string;
+    envelope: string;
+    clear: EncryptedMediaClearPayload | null;
+  } | null>(null);
 
   const e2eePassphrase = auth?.e2eePassphrase || '';
 
@@ -77,14 +83,15 @@ export default function App() {
     }, 3400);
   }, []);
 
-  // 客户端本地解密房间流地址与节目名信封（云服务器全程不可见）
+  // 客户端本地解密房间流地址与节目名信封（带密文缓存，避免 room:members 高频更新触发重复异步 PBKDF2/AES 解密）
   useEffect(() => {
     let cancelled = false;
     if (!rawRoomState) {
       setRoomState(null);
       return;
     }
-    if (!rawRoomState.encryptedMediaEnvelope) {
+    const env = rawRoomState.encryptedMediaEnvelope;
+    if (!env) {
       setRoomState(rawRoomState);
       return;
     }
@@ -95,11 +102,8 @@ export default function App() {
       });
       return;
     }
-    decryptJsonPayload<EncryptedMediaClearPayload>(
-      e2eePassphrase,
-      rawRoomState.encryptedMediaEnvelope
-    ).then((clear) => {
-      if (cancelled) return;
+
+    const applyClear = (clear: EncryptedMediaClearPayload | null) => {
       if (!clear) {
         setRoomState({
           ...rawRoomState,
@@ -114,6 +118,18 @@ export default function App() {
           secondaryStream: clear.secondaryStream,
         });
       }
+    };
+
+    const cached = envelopeCacheRef.current;
+    if (cached && cached.passphrase === e2eePassphrase && cached.envelope === env) {
+      applyClear(cached.clear);
+      return;
+    }
+
+    decryptJsonPayload<EncryptedMediaClearPayload>(e2eePassphrase, env).then((clear) => {
+      if (cancelled) return;
+      envelopeCacheRef.current = { passphrase: e2eePassphrase, envelope: env, clear };
+      applyClear(clear);
     });
     return () => {
       cancelled = true;
@@ -306,7 +322,15 @@ export default function App() {
       };
       const meta = sfxMap[ev.type];
       if (meta && sfxVolRef.current > 0) {
-        const audio = new Audio(`${auth.serverUrl}${meta.file}`);
+        const prevAudio = reactionAudioPoolRef.current.get(ev.type);
+        if (prevAudio) {
+          prevAudio.pause();
+          prevAudio.currentTime = 0;
+        }
+        const audio = prevAudio || new Audio(`${auth.serverUrl}${meta.file}`);
+        if (!prevAudio) {
+          reactionAudioPoolRef.current.set(ev.type, audio);
+        }
         audio.volume = Math.min(1, sfxVolRef.current);
         audio.play().catch(() => {});
       }
@@ -352,6 +376,10 @@ export default function App() {
     });
 
     return () => {
+      for (const a of reactionAudioPoolRef.current.values()) {
+        a.pause();
+      }
+      reactionAudioPoolRef.current.clear();
       sock.disconnect();
       setSocket(null);
     };
@@ -399,7 +427,13 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [auth, e2eePassphrase, roomState?.bgmTrack?.soundId, roomState?.bgmTrack?.isPlaying]);
+  }, [
+    auth?.serverUrl,
+    auth?.token,
+    e2eePassphrase,
+    roomState?.bgmTrack?.soundId,
+    roomState?.bgmTrack?.isPlaying,
+  ]);
 
   useEffect(() => {
     if (bgmAudioRef.current) {
@@ -425,8 +459,12 @@ export default function App() {
     } catch {}
   }, []);
 
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+  const pttActiveRef = useRef(false);
+
   useEffect(() => {
-    if (!auth || !socket) return;
+    if (!auth?.token || !socket) return;
 
     const isInputFocused = () => {
       const tag = document.activeElement?.tagName.toLowerCase();
@@ -441,6 +479,13 @@ export default function App() {
       '5': 'fireworks',
     };
 
+    const releasePtt = () => {
+      if (pttActiveRef.current) {
+        pttActiveRef.current = false;
+        voiceRef.current.setMicActive(false);
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (isInputFocused() || e.repeat) return;
       if (reactionKeys[e.key]) {
@@ -449,25 +494,28 @@ export default function App() {
         toggleFullscreen();
       } else if (e.key.toLowerCase() === 'f') {
         setCameraMode((prev) => (prev === 'focus' ? 'seat' : 'focus'));
-      } else if (e.key.toLowerCase() === 'v' && !voice.micEnabled) {
-        voice.setMicActive(true);
+      } else if (e.key.toLowerCase() === 'v' && !voiceRef.current.micEnabled) {
+        pttActiveRef.current = true;
+        voiceRef.current.setMicActive(true);
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (isInputFocused()) return;
-      if (e.key.toLowerCase() === 'v' && voice.micEnabled) {
-        voice.setMicActive(false);
+      if (e.key.toLowerCase() === 'v') {
+        releasePtt();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releasePtt);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releasePtt);
+      releasePtt();
     };
-  }, [auth, socket, voice, toggleFullscreen]);
+  }, [auth?.token, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
     socket?.emit('room:leave_explicit');
@@ -542,10 +590,8 @@ export default function App() {
     return <JoinLobbyModal onAuthenticated={(bundle) => setAuth(bundle)} />;
   }
 
-  const activeVideoEl =
-    roomState?.sourceMode === 'webrtc_screenshare'
-      ? screenShareVideoRef.current
-      : directVideoRef.current;
+  const activeVideoRef =
+    roomState?.sourceMode === 'webrtc_screenshare' ? screenShareVideoRef : directVideoRef;
 
   return (
     <div
@@ -588,6 +634,7 @@ export default function App() {
         knocks={knocks}
         driftMs={syncPlayer.driftMs}
         currentMediaTime={syncPlayer.currentMediaTime}
+        mediaDuration={syncPlayer.mediaDuration}
         wanEgressMbps={wanEgressMbps}
         onSyncNow={() => syncPlayer.syncNow(true)}
         cameraMode={cameraMode}
@@ -624,7 +671,7 @@ export default function App() {
       <div className="relative flex flex-1 min-h-0 overflow-hidden">
         <main ref={stageMainRef} className="relative flex-1 h-full bg-black overflow-hidden">
           <Theater3DStage
-            activeVideoEl={activeVideoEl}
+            activeVideoRef={activeVideoRef}
             roomState={roomState}
             members={roomState?.members || []}
             myUserId={auth.user.userId}
@@ -642,7 +689,7 @@ export default function App() {
 
           <SecondaryPipOverlay
             secondaryStream={roomState?.secondaryStream || null}
-            secondaryVideoEl={secondaryAudioRef.current}
+            secondaryVideoRef={secondaryAudioRef}
           />
 
           {(toastBanner || syncPlayer.streamError || voice.e2eeError) && (

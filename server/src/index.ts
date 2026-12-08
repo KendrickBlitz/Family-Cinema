@@ -143,8 +143,8 @@ async function main() {
     limits: { fileSize: MAX_SOUND_SIZE_MB * 1024 * 1024 },
   });
   await app.register(fastifyStatic, {
-    root: DATA_DIR,
-    prefix: '/uploads/',
+    root: path.join(DATA_DIR, 'sounds'),
+    prefix: '/uploads/sounds/',
     decorateReply: false,
   });
 
@@ -371,6 +371,17 @@ async function main() {
     if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
       return reply.code(400).send({ error: '缺少有效代理目标地址' });
     }
+    try {
+      const parsedTarget = new URL(targetUrl);
+      if (
+        parsedTarget.pathname.startsWith('/api/stream/proxy') ||
+        parsedTarget.hostname === '169.254.169.254'
+      ) {
+        return reply.code(400).send({ error: '禁止代理递归或元数据地址' });
+      }
+    } catch {
+      return reply.code(400).send({ error: '无效的代理目标 URL' });
+    }
 
     const referer = (req.query.referer || '').trim();
     const token = extractTokenFromReq(req);
@@ -388,8 +399,22 @@ async function main() {
       headers['Range'] = String(req.headers.range);
     }
 
+    const abortController = new AbortController();
+    let streamReadable: import('node:stream').Readable | null = null;
+    const onClientClose = () => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+        streamReadable?.destroy();
+      }
+    };
+    req.raw.on('close', onClientClose);
+
     try {
-      const upstream = await fetch(targetUrl, { headers, redirect: 'follow' });
+      const upstream = await fetch(targetUrl, {
+        headers,
+        redirect: 'follow',
+        signal: abortController.signal,
+      });
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       const isM3u8 =
         targetUrl.toLowerCase().includes('.m3u8') ||
@@ -418,6 +443,7 @@ async function main() {
             return makeProxyUrl(trimmed);
           })
           .join('\n');
+        req.raw.off('close', onClientClose);
         reply.type('application/vnd.apple.mpegurl; charset=utf-8');
         return reply.send(rewritten);
       }
@@ -430,11 +456,20 @@ async function main() {
       if (cr) reply.header('Content-Range', cr);
 
       if (!upstream.body) {
+        req.raw.off('close', onClientClose);
         return reply.send();
       }
       const { Readable } = await import('node:stream');
-      return reply.send(Readable.fromWeb(upstream.body as never));
+      streamReadable = Readable.fromWeb(upstream.body as never);
+      streamReadable.on('error', () => {
+        abortController.abort();
+      });
+      return reply.send(streamReadable);
     } catch (err) {
+      req.raw.off('close', onClientClose);
+      if (abortController.signal.aborted || reply.raw.writableEnded) {
+        return;
+      }
       return reply.code(502).send({ error: err instanceof Error ? err.message : '上游流代理失败' });
     }
   });
@@ -520,12 +555,16 @@ async function main() {
   });
 
   setInterval(() => {
+    if (io.sockets.sockets.size === 0) return;
     const stats = nasManager.meter.getStats();
     io.emit('network:egress_stats', {
       wanEgressMbps: stats.wanEgressMbps,
       activeWanStreams: stats.activeWanStreams,
       homeUploadLimitMbps: HOME_UPLOAD_LIMIT_MBPS,
     });
+    if (roomStore.consumeDriftDirty()) {
+      io.emit('room:members', snapshotNow().members);
+    }
   }, 3000);
 
   const lobbyNs = io.of('/lobby');
@@ -595,6 +634,7 @@ async function main() {
   });
 
   const lastSoundAt = new Map<string, number>();
+  const lastReactAt = new Map<string, number>();
 
   io.on('connection', (socket) => {
     const session = socket.data.session as ApprovedSession;
@@ -731,7 +771,6 @@ async function main() {
 
     socket.on('player:report', (payload: { driftMs: number }) => {
       roomStore.reportDrift(session.userId, Number(payload?.driftMs || 0));
-      io.emit('room:members', snapshotNow().members);
     });
 
     // 房主选流：若开启 E2EE，payload 仅含 encryptedMediaEnvelope，服务端完全看不到流 URL 与节目名
@@ -762,6 +801,7 @@ async function main() {
 
     socket.on('room:set_secondary_stream', (payload: SecondaryAudioStream | null) => {
       if (session.role !== 'host') return;
+      if (CLOUD_FORCE_E2EE && payload) return;
       roomStore.setSecondaryStream(payload);
       io.emit('room:state', snapshotNow());
     });
@@ -821,14 +861,21 @@ async function main() {
     socket.on('theater:react', (payload: { type: TheaterReactionType }) => {
       const allowed: TheaterReactionType[] = ['cheer', 'oooh', 'clap', 'nooo', 'fireworks'];
       if (!allowed.includes(payload?.type)) return;
-      const member = snapshotNow().members.find((m) => m.userId === session.userId);
+      const snap = snapshotNow();
+      if (snap.propsMuted && session.role !== 'host') return;
+      const now = Date.now();
+      const cooldown = session.role === 'host' ? 350 : 900;
+      const prev = lastReactAt.get(session.userId) || 0;
+      if (now - prev < cooldown) return;
+      lastReactAt.set(session.userId, now);
+      const member = snap.members.find((m) => m.userId === session.userId);
       io.emit('theater:reaction', {
         id: crypto.randomBytes(4).toString('hex'),
         userId: user.userIdFrom(session),
         nickname: session.nickname,
         seatId: member?.seatId ?? null,
         type: payload.type,
-        timestamp: Date.now(),
+        timestamp: now,
       });
     });
 

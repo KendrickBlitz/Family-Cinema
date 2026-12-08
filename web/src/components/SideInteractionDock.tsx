@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   MessageSquare,
   Mic,
@@ -117,6 +117,14 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   const [recordingClip, setRecordingClip] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const clipChunksRef = useRef<BlobPart[]>([]);
+  const clipTimerRef = useRef<number | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'chat') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages.length, activeTab]);
 
   // 聊天与弹幕发送（开启 E2EE 时在本地加密为 AES-256-GCM 密文信封，服务器内存零明文）
   const handleSendChat = async (e: React.FormEvent) => {
@@ -218,11 +226,13 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
       mediaRecorderRef.current = recorder;
       recorder.start();
       setRecordingClip(true);
-      window.setTimeout(() => {
+      if (clipTimerRef.current) window.clearTimeout(clipTimerRef.current);
+      clipTimerRef.current = window.setTimeout(() => {
         if (mediaRecorderRef.current?.state === 'recording') {
           mediaRecorderRef.current.stop();
-          setRecordingClip(false);
         }
+        setRecordingClip(false);
+        clipTimerRef.current = null;
       }, 5000);
     } catch {
       setRecordingClip(false);
@@ -230,6 +240,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   const stopVoiceClipRecord = () => {
+    if (clipTimerRef.current) {
+      window.clearTimeout(clipTimerRef.current);
+      clipTimerRef.current = null;
+    }
     if (mediaRecorderRef.current?.state === 'recording') {
       mediaRecorderRef.current.stop();
     }
@@ -237,6 +251,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   const members = roomState?.members || [];
+  const myMember = members.find((m) => m.userId === user.userId);
   const filteredSounds =
     sfxFilter === 'all' ? sounds : sounds.filter((s) => s.category === sfxFilter);
 
@@ -370,6 +385,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   </div>
                 ))
               )}
+              <div ref={chatEndRef} />
             </div>
 
             <form onSubmit={handleSendChat} className="mt-2 pt-2 border-t border-zinc-800 space-y-2">
@@ -448,8 +464,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   type="button"
                   onMouseDown={startVoiceClipRecord}
                   onMouseUp={stopVoiceClipRecord}
+                  onMouseLeave={stopVoiceClipRecord}
                   onTouchStart={startVoiceClipRecord}
                   onTouchEnd={stopVoiceClipRecord}
+                  onTouchCancel={stopVoiceClipRecord}
                   className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition ${
                     recordingClip
                       ? 'bg-rose-600 text-white animate-pulse'
@@ -843,6 +861,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-zinc-400">头饰切换</span>
                 <select
+                  value={myMember?.avatar.accessory || 'none'}
                   onChange={(e) =>
                     socket?.emit('theater:update_avatar', {
                       accessory: e.target.value as FanAvatar['accessory'],

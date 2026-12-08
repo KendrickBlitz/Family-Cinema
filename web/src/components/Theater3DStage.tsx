@@ -12,7 +12,7 @@ import {
 } from '../types';
 
 interface Theater3DStageProps {
-  activeVideoEl: HTMLVideoElement | null;
+  activeVideoRef: React.RefObject<HTMLVideoElement | null>;
   roomState: RoomStateSnapshot | null;
   members: TheaterMember[];
   myUserId: string;
@@ -66,7 +66,7 @@ interface ParticleBurst {
 }
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
-  activeVideoEl,
+  activeVideoRef,
   roomState,
   members,
   myUserId,
@@ -83,8 +83,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // 用 Ref 持有动态状态，供 60fps 渲染循环读取而不重建 WebGL 上下文
+  // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const stateRef = useRef({
+    activeVideoRef,
+    onPickSeat,
     members,
     myUserId,
     activeSpeakers,
@@ -95,6 +97,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     danmakuOpacity,
   });
   stateRef.current = {
+    activeVideoRef,
+    onPickSeat,
     members,
     myUserId,
     activeSpeakers,
@@ -527,7 +531,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if (hits.length > 0) {
         const sid = hits[0].object.userData?.seatId;
         if (typeof sid === 'number') {
-          onPickSeat(sid);
+          stateRef.current.onPickSeat(sid);
         }
       }
     };
@@ -569,7 +573,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const nowMs = Date.now();
       const cur = stateRef.current;
 
-      // 动态绑定当前活跃的 <video>（直链流或 LiveKit 投屏流）
+      // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
+      const activeVideoEl = cur.activeVideoRef.current;
       if (activeVideoEl && activeVideoEl !== boundVideo) {
         videoTexture?.dispose();
         videoTexture = new THREE.VideoTexture(activeVideoEl);
@@ -583,9 +588,19 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         lastVideoTime = -1;
       }
 
+      const hasActiveSignal = Boolean(
+        activeVideoEl &&
+          (activeVideoEl.srcObject || activeVideoEl.currentSrc || activeVideoEl.getAttribute('src')) &&
+          activeVideoEl.readyState >= 2 &&
+          activeVideoEl.videoWidth > 0
+      );
+
       // 双保险：WebRTC MediaStream 每帧强制上传纹理（避免 currentTime 不变或 requestVideoFrameCallback 停滞导致静止一帧），
-      // 普通视频流则在 currentTime 推进时上传；若流被意外暂停则自动拉起
-      if (videoTexture && activeVideoEl && activeVideoEl.readyState >= 2 && activeVideoEl.videoWidth > 0) {
+      // 普通视频流则在 currentTime 推进时上传；无有效画面时置暗银幕避免残留上一场最后一帧
+      if (videoTexture && activeVideoEl && hasActiveSignal) {
+        if (screenMat.color.getHex() !== 0xffffff) {
+          screenMat.color.setHex(0xffffff);
+        }
         if (activeVideoEl.srcObject) {
           if (activeVideoEl.paused) {
             activeVideoEl.play().catch(() => {});
@@ -595,10 +610,12 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           lastVideoTime = activeVideoEl.currentTime;
           videoTexture.needsUpdate = true;
         }
+      } else if (screenMat.color.getHex() !== 0x07070c) {
+        screenMat.color.setHex(0x07070c);
       }
 
-      // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形）
-      if (videoTexture && activeVideoEl && activeVideoEl.videoWidth > 0 && activeVideoEl.videoHeight > 0) {
+      // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
+      if (videoTexture && activeVideoEl && hasActiveSignal && activeVideoEl.videoHeight > 0) {
         const tf = cur.screenTransform || DEFAULT_SCREEN_TRANSFORM;
         const cL = Math.max(0, Math.min(0.45, tf.cropLeft || 0));
         const cR = Math.max(0, Math.min(0.45, tf.cropRight || 0));
@@ -643,14 +660,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         }
 
         screenMesh.scale.set(scaleX, scaleY, 1);
+        dmMesh.scale.set(scaleX, scaleY, 1);
         videoTexture.repeat.set(repU, repV);
         videoTexture.offset.set(offU, offV);
       } else {
         screenMesh.scale.set(1, 1, 1);
+        dmMesh.scale.set(1, 1, 1);
       }
 
       // 每 120ms 低开销采样巨幕左右边缘色彩，平滑驱动影院墙壁漫反射光
-      if (activeVideoEl && activeVideoEl.readyState >= 2 && nowMs - lastSampleAt > 120 && sampleCtx) {
+      if (activeVideoEl && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
         lastSampleAt = nowMs;
         try {
           sampleCtx.drawImage(activeVideoEl, 0, 0, 8, 4);
@@ -942,7 +961,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
-  }, [activeVideoEl, onPickSeat]);
+  }, []);
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">

@@ -46,6 +46,7 @@ export class TheaterRoomStore {
   private knockQueue = new Map<string, KnockRequestItem>();
   private sessions = new Map<string, ApprovedSession>();
   private memberRuntime = new Map<string, { seatId: number | null; driftMs: number }>();
+  private driftDirty = false;
 
   private state: Omit<
     RoomStateSnapshot,
@@ -183,7 +184,7 @@ export class TheaterRoomStore {
         this.sessions.delete(sid);
         this.memberRuntime.delete(userId);
         if (this.state.screenSharerIdentity === userId) {
-          this.state.sourceMode = 'direct_stream';
+          this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
           this.state.screenSharerIdentity = null;
           this.state.screenSharerName = null;
         }
@@ -198,7 +199,7 @@ export class TheaterRoomStore {
     if (s) {
       this.memberRuntime.delete(s.userId);
       if (this.state.screenSharerIdentity === s.userId) {
-        this.state.sourceMode = 'direct_stream';
+        this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
         this.state.screenSharerIdentity = null;
         this.state.screenSharerName = null;
       }
@@ -208,14 +209,26 @@ export class TheaterRoomStore {
 
   pruneExpiredSessions() {
     const now = Date.now();
+    const hostGraceMs = Math.max(this.graceMs, 5 * 60_000);
     for (const [sid, s] of this.sessions.entries()) {
-      if (s.role === 'viewer' && s.activeSocketId === null && s.disconnectedAt !== null) {
-        if (now - s.disconnectedAt > this.graceMs) {
+      if (s.activeSocketId === null && s.disconnectedAt !== null) {
+        const limit = s.role === 'host' ? hostGraceMs : this.graceMs;
+        if (now - s.disconnectedAt > limit) {
           this.memberRuntime.delete(s.userId);
           this.sessions.delete(sid);
         }
       }
     }
+  }
+
+  private isSeatOccupiedByOther(seatId: number, excludeUserId: string): boolean {
+    for (const other of this.sessions.values()) {
+      if (other.activeSocketId !== null && other.userId !== excludeUserId) {
+        const rt = this.memberRuntime.get(other.userId);
+        if (rt?.seatId === seatId) return true;
+      }
+    }
+    return false;
   }
 
   bindSocket(sessionId: string, socketId: string, isLan: boolean): ApprovedSession | null {
@@ -224,11 +237,14 @@ export class TheaterRoomStore {
     s.activeSocketId = socketId;
     s.isLan = isLan;
     s.disconnectedAt = null;
-    if (!this.memberRuntime.has(s.userId)) {
+    const existing = this.memberRuntime.get(s.userId);
+    if (!existing) {
       this.memberRuntime.set(s.userId, {
         seatId: this.findOptimalFreeSeat(),
         driftMs: 0,
       });
+    } else if (existing.seatId === null || this.isSeatOccupiedByOther(existing.seatId, s.userId)) {
+      existing.seatId = this.findOptimalFreeSeat();
     }
     return s;
   }
@@ -239,7 +255,7 @@ export class TheaterRoomStore {
       s.activeSocketId = null;
       s.disconnectedAt = Date.now();
       if (this.state.screenSharerIdentity === s.userId) {
-        this.state.sourceMode = 'direct_stream';
+        this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
         this.state.screenSharerIdentity = null;
         this.state.screenSharerName = null;
       }
@@ -306,7 +322,17 @@ export class TheaterRoomStore {
 
   reportDrift(userId: string, driftMs: number) {
     const rt = this.memberRuntime.get(userId);
-    if (rt) rt.driftMs = Math.round(driftMs);
+    const next = Math.round(driftMs);
+    if (rt && rt.driftMs !== next) {
+      rt.driftMs = next;
+      this.driftDirty = true;
+    }
+  }
+
+  consumeDriftDirty(): boolean {
+    if (!this.driftDirty) return false;
+    this.driftDirty = false;
+    return true;
   }
 
   /**

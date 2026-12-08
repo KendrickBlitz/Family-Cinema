@@ -58,7 +58,7 @@ function probeHealth(port, timeoutMs = 1500) {
         res.on('end', () => {
           try {
             const data = JSON.parse(body);
-            resolve(data?.status === 'ok' ? data : null);
+            resolve(data?.status === 'ok' && data?.service === 'SyncStage-3D' ? data : null);
           } catch {
             resolve(null);
           }
@@ -331,7 +331,12 @@ class LocalServerManager {
 
     if (this.serverProc) {
       if (Object.keys(patch).length > 0) {
-        await this.stop();
+        // 仅重启房间服务进程（例如更换本地电影目录），保留 LiveKit 运行不中断语音/投屏
+        try {
+          this.serverProc.kill();
+        } catch {}
+        this.serverProc = null;
+        await new Promise((r) => setTimeout(r, 250));
       } else {
         return this.getStatus();
       }
@@ -428,7 +433,7 @@ class LocalServerManager {
     return this.getStatus();
   }
 
-  async stop() {
+  stopSync() {
     if (this.serverProc) {
       try {
         this.serverProc.kill();
@@ -437,12 +442,20 @@ class LocalServerManager {
     }
     if (this.livekitProc) {
       try {
-        this.livekitProc.kill();
-      } catch {}
+        this.livekitProc.kill('SIGKILL');
+      } catch {
+        try {
+          this.livekitProc.kill();
+        } catch {}
+      }
       this.livekitProc = null;
     }
     this.livekitRunning = false;
     this.external = false;
+  }
+
+  async stop() {
+    this.stopSync();
     await new Promise((r) => setTimeout(r, 250));
     return this.getStatus();
   }

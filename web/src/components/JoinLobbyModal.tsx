@@ -86,6 +86,18 @@ function getInitialSlot(): EndpointSlot {
   return 'lan';
 }
 
+function normalizeServerAddress(raw: string, slot: EndpointSlot): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // 友好容错：好友直接粘贴 192.168.1.8:3001 或域名时自动补全协议前缀
+  const looksLocal =
+    /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(trimmed) ||
+    /:\d+$/.test(trimmed);
+  const scheme = slot === 'cloud' && !looksLocal ? 'https://' : looksLocal ? 'http://' : 'https://';
+  return `${scheme}${trimmed}`;
+}
+
 export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated }) => {
   const desktopMode = isDesktopApp();
 
@@ -131,7 +143,7 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
   const [cloudGuideDomain, setCloudGuideDomain] = useState<string>('');
 
   const serverUrl = slotUrls[slot];
-  const normalizedServer = serverUrl.trim().replace(/\/+$/, '');
+  const normalizedServer = normalizeServerAddress(serverUrl, slot);
   const mustHaveE2ee = slot === 'cloud' || serverRequiresE2ee;
 
   const markCopied = (tag: string, text: string) => {
@@ -205,25 +217,32 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setServerReachable('checking');
-    fetch(`${normalizedServer}/api/health`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (cancelled) return;
-        if (data?.status === 'ok') {
-          setServerReachable('ok');
-          setHostOnline(Boolean(data.hostOnline));
-          setDetectedLan(Boolean(data.clientIsLan));
-          setServerRequiresE2ee(Boolean(data.e2eeRequired));
-        } else {
-          setServerReachable('fail');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setServerReachable('fail');
-      });
+
+    const timer = window.setTimeout(() => {
+      fetch(`${normalizedServer}/api/health`, { signal: controller.signal })
+        .then((r) => r.json())
+        .then((data) => {
+          if (cancelled) return;
+          if (data?.status === 'ok') {
+            setServerReachable('ok');
+            setHostOnline(Boolean(data.hostOnline));
+            setDetectedLan(Boolean(data.clientIsLan));
+            setServerRequiresE2ee(Boolean(data.e2eeRequired));
+          } else {
+            setServerReachable('fail');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setServerReachable('fail');
+        });
+    }, 300);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
   }, [normalizedServer, slot, healthTick]);
 
@@ -674,7 +693,7 @@ export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated 
             </div>
           </label>
           <input
-            type="url"
+            type="text"
             value={serverUrl}
             onChange={(e) => updateCurrentUrl(e.target.value)}
             disabled={Boolean(waitingKnockId)}

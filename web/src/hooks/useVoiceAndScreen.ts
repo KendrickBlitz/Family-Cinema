@@ -29,12 +29,22 @@ class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioPro
   name = 'rnnoise-wasm-processor';
   processedTrack?: MediaStreamTrack;
   private ctx?: AudioContext;
+  private ownsCtx = false;
   private workletNode?: RnnoiseWorkletNode;
   private sourceNode?: MediaStreamAudioSourceNode;
   private destNode?: MediaStreamAudioDestinationNode;
 
   async init(opts: AudioProcessorOptions): Promise<void> {
-    this.ctx = opts.audioContext || new AudioContext({ sampleRate: 48000 });
+    if (opts.audioContext) {
+      this.ctx = opts.audioContext;
+      this.ownsCtx = false;
+    } else {
+      this.ctx = new AudioContext({ sampleRate: 48000 });
+      this.ownsCtx = true;
+    }
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume().catch(() => {});
+    }
     const wasmBinary = await loadRnnoise({
       url: rnnoiseWasmPath,
       simdUrl: rnnoiseSimdWasmPath,
@@ -63,6 +73,11 @@ class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioPro
     this.workletNode?.disconnect();
     this.workletNode?.destroy();
     this.processedTrack?.stop();
+    if (this.ownsCtx && this.ctx && this.ctx.state !== 'closed') {
+      await this.ctx.close().catch(() => {});
+    }
+    this.ctx = undefined;
+    this.ownsCtx = false;
   }
 }
 
@@ -151,6 +166,26 @@ export function useVoiceAndScreen({
 
   const speakCooldownTimer = useRef<number | null>(null);
 
+  // 用 Ref 持有动态依赖，彻底避免 LiveKit 事件回调捕获进房瞬间的陈旧闭包（尤其是初始为 null 的 socket）
+  const socketRef = useRef<Socket | null>(socket);
+  socketRef.current = socket;
+  const masterVoiceVolRef = useRef(masterVoiceVolume);
+  masterVoiceVolRef.current = masterVoiceVolume;
+  const screenAudioVolRef = useRef(screenAudioVolume);
+  screenAudioVolRef.current = screenAudioVolume;
+  const spatialAudioEnabledRef = useRef(spatialAudioEnabled);
+  spatialAudioEnabledRef.current = spatialAudioEnabled;
+  const autoDuckingRef = useRef(autoDucking);
+  autoDuckingRef.current = autoDucking;
+  const isSomeoneSpeakingRef = useRef(isSomeoneSpeaking);
+  isSomeoneSpeakingRef.current = isSomeoneSpeaking;
+  const memberVolumesRef = useRef<Record<string, number>>(memberVolumes);
+  memberVolumesRef.current = memberVolumes;
+  const membersRef = useRef<TheaterMember[]>(members);
+  membersRef.current = members;
+  const myUserIdRef = useRef<string | null>(myUserId);
+  myUserIdRef.current = myUserId;
+
   const ensureAudioContext = useCallback(() => {
     if (!audioCtxRef.current) {
       audioCtxRef.current = new AudioContext();
@@ -190,7 +225,7 @@ export function useVoiceAndScreen({
     setScreenAudioLevel(0);
   }, []);
 
-  const stopScreenShare = useCallback(async () => {
+  const releaseCurrentLocalScreenTracks = useCallback(async () => {
     const room = roomRef.current;
     if (room) {
       if (publishedScreenVideoTrackRef.current) {
@@ -212,14 +247,42 @@ export function useVoiceAndScreen({
     rawScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
     rawScreenStreamRef.current = null;
     cleanupScreenMixer();
+  }, [cleanupScreenMixer]);
 
+  const stopScreenShare = useCallback(async () => {
+    await releaseCurrentLocalScreenTracks();
     if (screenVideoRef.current) {
       screenVideoRef.current.srcObject = null;
     }
     setIsScreenSharing(false);
     setScreenCaptureInfo(null);
-    socket?.emit('screenshare:announce', { active: false });
-  }, [cleanupScreenMixer, screenVideoRef, socket]);
+    socketRef.current?.emit('screenshare:announce', { active: false });
+  }, [releaseCurrentLocalScreenTracks, screenVideoRef]);
+
+  const detachScreenAudioTrack = useCallback((participantId: string) => {
+    const prevEl = screenAudioEls.current.get(participantId);
+    if (prevEl) {
+      prevEl.pause();
+      prevEl.srcObject = null;
+      prevEl.remove();
+      screenAudioEls.current.delete(participantId);
+    }
+  }, []);
+
+  const attachScreenAudioTrack = useCallback(
+    (participantId: string, track: RemoteTrack) => {
+      detachScreenAudioTrack(participantId);
+      const el = track.attach() as HTMLAudioElement;
+      el.autoplay = true;
+      el.style.display = 'none';
+      const factor = autoDuckingRef.current && isSomeoneSpeakingRef.current ? 0.35 : 1.0;
+      el.volume = Math.max(0, Math.min(1, screenAudioVolRef.current * factor));
+      document.body.appendChild(el);
+      el.play().catch(() => {});
+      screenAudioEls.current.set(participantId, el);
+    },
+    [detachScreenAudioTrack]
+  );
 
   const attachRemoteMicTrack = useCallback(
     (participantId: string, track: RemoteTrack) => {
@@ -251,12 +314,22 @@ export function useVoiceAndScreen({
       panner.maxDistance = 25.0;
       panner.rolloffFactor = 0.75;
 
-      const userVol = memberVolumes[participantId] ?? 1.0;
-      const effVol = Math.max(0, Math.min(2, userVol * masterVoiceVolume));
+      const userVol = memberVolumesRef.current[participantId] ?? 1.0;
+      const effVol = Math.max(0, Math.min(2, userVol * masterVoiceVolRef.current));
 
-      if (spatialAudioEnabled && spatialOutDestRef.current) {
+      if (spatialAudioEnabledRef.current && spatialOutDestRef.current) {
         keepAliveEl.muted = true;
         gain.gain.value = effVol;
+        const curMembers = membersRef.current;
+        const myMember = curMembers.find((m) => m.userId === myUserIdRef.current);
+        const myPos = myMember?.seatId ? getSeatPosition3D(myMember.seatId) : [0, 0.6, 0.35];
+        const targetMember = curMembers.find((m) => m.userId === participantId);
+        const targetPos = targetMember?.seatId
+          ? getSeatPosition3D(targetMember.seatId)
+          : [0, 0.6, -1.5];
+        panner.positionX.value = targetPos[0] - myPos[0];
+        panner.positionY.value = targetPos[1] - myPos[1];
+        panner.positionZ.value = targetPos[2] - myPos[2];
       } else {
         // 关闭 3D 空间音效时直通原生 <audio> 播放，零延迟 + 100% 原生硬件回声消除
         keepAliveEl.muted = false;
@@ -273,7 +346,7 @@ export function useVoiceAndScreen({
 
       remoteAudioMap.current.set(participantId, { keepAliveEl, source, gain, panner });
     },
-    [ensureAudioContext, masterVoiceVolume, memberVolumes, spatialAudioEnabled]
+    [ensureAudioContext]
   );
 
   useEffect(() => {
@@ -351,7 +424,37 @@ export function useVoiceAndScreen({
     });
     roomRef.current = room;
 
-    room.on(RoomEvent.Connected, () => setConnected(true));
+    const handleSubscribedTrack = (
+      track: RemoteTrack,
+      pub: RemoteTrackPublication,
+      participant: RemoteParticipant
+    ) => {
+      if (pub.source === Track.Source.Microphone && track.kind === Track.Kind.Audio) {
+        attachRemoteMicTrack(participant.identity, track);
+      } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
+        if (screenVideoRef.current) {
+          screenVideoRef.current.muted = true;
+          screenVideoRef.current.autoplay = true;
+          screenVideoRef.current.playsInline = true;
+          track.attach(screenVideoRef.current);
+          screenVideoRef.current.play().catch(() => {});
+        }
+      } else if (pub.source === Track.Source.ScreenShareAudio && track.kind === Track.Kind.Audio) {
+        attachScreenAudioTrack(participant.identity, track);
+      }
+    };
+
+    room.on(RoomEvent.Connected, () => {
+      setConnected(true);
+      // 迟到进房 / 重连兜底：扫描房间里已存在且已订阅的远端轨道，防止漏挂投屏画面或语音
+      for (const participant of room.remoteParticipants.values()) {
+        for (const pub of participant.trackPublications.values()) {
+          if (pub.isSubscribed && pub.track) {
+            handleSubscribedTrack(pub.track, pub, participant);
+          }
+        }
+      }
+    });
     room.on(RoomEvent.Disconnected, () => {
       setConnected(false);
       setE2eeMediaActive(false);
@@ -382,27 +485,7 @@ export function useVoiceAndScreen({
       }
     });
 
-    room.on(
-      RoomEvent.TrackSubscribed,
-      (track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) => {
-        if (pub.source === Track.Source.Microphone && track.kind === Track.Kind.Audio) {
-          attachRemoteMicTrack(participant.identity, track);
-        } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
-          if (screenVideoRef.current) {
-            screenVideoRef.current.muted = true;
-            screenVideoRef.current.autoplay = true;
-            screenVideoRef.current.playsInline = true;
-            track.attach(screenVideoRef.current);
-            screenVideoRef.current.play().catch(() => {});
-          }
-        } else if (pub.source === Track.Source.ScreenShareAudio && track.kind === Track.Kind.Audio) {
-          const el = track.attach() as HTMLAudioElement;
-          el.volume = screenAudioVolume;
-          el.play().catch(() => {});
-          screenAudioEls.current.set(participant.identity, el);
-        }
-      }
-    );
+    room.on(RoomEvent.TrackSubscribed, handleSubscribedTrack);
 
     room.on(
       RoomEvent.TrackUnsubscribed,
@@ -419,8 +502,12 @@ export function useVoiceAndScreen({
             pipe.keepAliveEl.remove();
             remoteAudioMap.current.delete(participant.identity);
           }
+        } else if (pub.source === Track.Source.ScreenShare) {
+          if (screenVideoRef.current) {
+            screenVideoRef.current.srcObject = null;
+          }
         } else if (pub.source === Track.Source.ScreenShareAudio) {
-          screenAudioEls.current.delete(participant.identity);
+          detachScreenAudioTrack(participant.identity);
         }
       }
     );
@@ -437,9 +524,12 @@ export function useVoiceAndScreen({
 
     room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
       if (pub.source === Track.Source.ScreenShare) {
-        setIsScreenSharing(false);
-        setScreenCaptureInfo(null);
-        socket?.emit('screenshare:announce', { active: false });
+        // 仅当不是切屏替换（已无新轨道）时才通知全房结束投屏
+        if (!publishedScreenVideoTrackRef.current) {
+          setIsScreenSharing(false);
+          setScreenCaptureInfo(null);
+          socketRef.current?.emit('screenshare:announce', { active: false });
+        }
       }
     });
 
@@ -478,7 +568,20 @@ export function useVoiceAndScreen({
         spatialOutElRef.current = null;
       }
       spatialOutDestRef.current = null;
+      if (speakCooldownTimer.current) {
+        window.clearTimeout(speakCooldownTimer.current);
+        speakCooldownTimer.current = null;
+      }
+      for (const el of screenAudioEls.current.values()) {
+        el.pause();
+        el.srcObject = null;
+        el.remove();
+      }
       screenAudioEls.current.clear();
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
       rawScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       rawScreenStreamRef.current = null;
       cleanupScreenMixer();
@@ -486,7 +589,17 @@ export function useVoiceAndScreen({
       e2eeWorker?.terminate();
       roomRef.current = null;
     };
-  }, [livekitUrl, livekitToken, e2eePassphrase, e2eeRequired, cleanupScreenMixer]);
+  }, [
+    livekitUrl,
+    livekitToken,
+    e2eePassphrase,
+    e2eeRequired,
+    cleanupScreenMixer,
+    attachRemoteMicTrack,
+    attachScreenAudioTrack,
+    detachScreenAudioTrack,
+    screenVideoRef,
+  ]);
 
   const applyDenoiseModeToTrack = useCallback(async (mode: DenoiseMode) => {
     const room = roomRef.current;
@@ -567,9 +680,9 @@ export function useVoiceAndScreen({
         return { ok: false, error: 'LiveKit 音视频引擎未连接，请确认服务器已开启 LiveKit (端口 7880)' };
       }
 
+      let newStream: MediaStream | null = null;
+      let replacedOldTracks = false;
       try {
-        await stopScreenShare();
-
         if (window.syncstageDesktop?.prepareCapture) {
           await window.syncstageDesktop.prepareCapture({
             sourceId: config.sourceId,
@@ -584,7 +697,8 @@ export function useVoiceAndScreen({
         };
         const targetRes = resMap[config.resolution] || resMap['1080p'];
 
-        const stream = await navigator.mediaDevices.getDisplayMedia({
+        // 先拉起新采集流，再替换旧轨道：若用户在浏览器弹窗中点取消，当前投屏完全不中断、不闪断
+        newStream = await navigator.mediaDevices.getDisplayMedia({
           video: {
             width: { ideal: targetRes.width },
             height: { ideal: targetRes.height },
@@ -600,19 +714,26 @@ export function useVoiceAndScreen({
               : false,
         });
 
-        rawScreenStreamRef.current = stream;
-        const videoTrack = stream.getVideoTracks()[0];
+        const videoTrack = newStream.getVideoTracks()[0];
         if (!videoTrack) {
-          stream.getTracks().forEach((t) => t.stop());
+          newStream.getTracks().forEach((t) => t.stop());
           return { ok: false, error: '未获取到有效画面轨' };
         }
+
+        // 平滑释放旧推流轨道（不触发 screenshare:announce=false，防止观众端闪切回旧流）
+        await releaseCurrentLocalScreenTracks();
+        replacedOldTracks = true;
+        rawScreenStreamRef.current = newStream;
+        newStream = null;
 
         try {
           videoTrack.contentHint = config.contentHint;
         } catch {}
 
         videoTrack.onended = () => {
-          stopScreenShare();
+          if (publishedScreenVideoTrackRef.current === videoTrack) {
+            stopScreenShare();
+          }
         };
 
         publishedScreenVideoTrackRef.current = videoTrack;
@@ -636,7 +757,7 @@ export function useVoiceAndScreen({
         }
 
         // OBS 风格推流前音频混音管线：GainNode（独立音量/静音）→ DynamicsCompressorNode（防爆音限幅）→ AnalyserNode（实时电平表）
-        const rawAudioTrack = stream.getAudioTracks()[0];
+        const rawAudioTrack = rawScreenStreamRef.current.getAudioTracks()[0];
         let hasAudio = false;
         setScreenAudioGainState(config.audioGain);
         setScreenAudioMutedState(config.audioMuted);
@@ -644,6 +765,9 @@ export function useVoiceAndScreen({
         if (rawAudioTrack && config.audioMode === 'system') {
           hasAudio = true;
           const mixCtx = new AudioContext({ sampleRate: 48000 });
+          if (mixCtx.state === 'suspended') {
+            await mixCtx.resume().catch(() => {});
+          }
           const source = mixCtx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
           const gainNode = mixCtx.createGain();
           gainNode.gain.value = config.audioMuted ? 0 : Math.max(0, Math.min(2, config.audioGain));
@@ -710,18 +834,23 @@ export function useVoiceAndScreen({
         });
 
         setIsScreenSharing(true);
-        socket?.emit('room:set_screen_transform', config.transform);
-        socket?.emit('screenshare:announce', { active: true });
+        socketRef.current?.emit('room:set_screen_transform', config.transform);
+        socketRef.current?.emit('screenshare:announce', { active: true });
         return { ok: true };
       } catch (err) {
-        await stopScreenShare();
+        if (newStream) {
+          newStream.getTracks().forEach((t) => t.stop());
+        }
+        if (replacedOldTracks) {
+          await stopScreenShare();
+        }
         return {
           ok: false,
           error: err instanceof Error ? err.message : '取消或无法开启桌面投屏',
         };
       }
     },
-    [connected, screenVideoRef, socket, stopScreenShare]
+    [connected, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
   );
 
   const setScreenAudioGain = useCallback(

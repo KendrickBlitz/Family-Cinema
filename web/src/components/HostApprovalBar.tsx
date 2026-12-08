@@ -54,6 +54,7 @@ interface HostApprovalBarProps {
   knocks: KnockRequestItem[];
   driftMs: number;
   currentMediaTime: number;
+  mediaDuration: number;
   wanEgressMbps: number;
   onSyncNow: () => void;
   cameraMode: TheaterCameraMode;
@@ -113,6 +114,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   knocks,
   driftMs,
   currentMediaTime,
+  mediaDuration,
   wanEgressMbps,
   onSyncNow,
   cameraMode,
@@ -162,6 +164,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [probedInfo, setProbedInfo] = useState<ProbedMediaInfo | null>(null);
   const [selectedWanProfile, setSelectedWanProfile] = useState<NasWanProfile>('wan_4m');
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
+  const [seekDraft, setSeekDraft] = useState<number | null>(null);
 
   const prevKnockCount = useRef(0);
 
@@ -342,23 +345,41 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     }
   };
 
+  const unwrapProxyUrl = (raw: string): { url: string; referer: string; proxied: boolean } => {
+    const clean = (raw || '').trim();
+    if (!clean.includes('/api/stream/proxy')) {
+      return { url: clean, referer: '', proxied: false };
+    }
+    try {
+      const parsed = new URL(clean, 'http://local.placeholder');
+      const inner = parsed.searchParams.get('url') || clean;
+      const ref = parsed.searchParams.get('referer') || '';
+      return { url: inner, referer: ref, proxied: true };
+    } catch {
+      return { url: clean, referer: '', proxied: false };
+    }
+  };
+
   const openMediaDialog = () => {
     setResolveError(null);
-    const curUrl = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
-    setStreamUrl(curUrl);
-    setPrimaryInputUrl(curUrl);
+    const rawPrimary = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
+    const unwrappedPrimary = unwrapProxyUrl(rawPrimary);
+    setStreamUrl(unwrappedPrimary.url);
+    setPrimaryInputUrl(unwrappedPrimary.url);
     setStreamTitle(roomState?.streamTitle || '');
     setStreamMode(roomState?.mode || 'live');
-    setReferer(roomState?.referer || '');
+    setReferer(unwrappedPrimary.referer || roomState?.referer || '');
     setTargetLatency(roomState?.targetLiveLatencySec || 8);
 
     const curSec = roomState?.secondaryStream;
-    setSecUrl(curSec?.streamUrl || '');
-    setSecInputUrl(curSec?.streamUrl || '');
+    const unwrappedSec = unwrapProxyUrl(curSec?.streamUrl || '');
+    setSecUrl(unwrappedSec.url);
+    setSecInputUrl(unwrappedSec.url);
     setSecTitle(curSec?.streamTitle || '副路解说');
-    setSecReferer(curSec?.referer || '');
+    setSecReferer(unwrappedSec.referer || curSec?.referer || '');
     setSecOffset(curSec?.offsetSec || 0);
     setSecPip(curSec?.pip || DEFAULT_PIP);
+    setUseLocalProxy(unwrappedPrimary.proxied || unwrappedSec.proxied);
 
     if (roomState?.sourceMode === 'nas_movie' && roomState?.deployMode !== 'cloud') {
       setModalTab('nas');
@@ -450,7 +471,15 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const isVodOrNas =
     roomState?.sourceMode === 'nas_movie' ||
     (roomState?.sourceMode === 'direct_stream' && roomState.mode === 'vod');
-  const totalDuration = roomState?.nasMovie?.durationSec || 0;
+  const totalDuration = roomState?.nasMovie?.durationSec || mediaDuration || 0;
+  const displayedTime = seekDraft !== null ? seekDraft : currentMediaTime;
+  const commitSeek = (val: number) => {
+    setSeekDraft(null);
+    socket?.emit('player:control', {
+      mediaTime: val,
+      isPlaying: roomState?.isPlaying ?? true,
+    });
+  };
 
   return (
     <>
@@ -606,17 +635,17 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     type="range"
                     min={0}
                     max={Math.floor(totalDuration)}
-                    value={Math.min(Math.floor(totalDuration), Math.floor(currentMediaTime))}
-                    onChange={(e) =>
-                      socket?.emit('player:control', {
-                        mediaTime: Number(e.target.value),
-                        isPlaying: true,
-                      })
-                    }
+                    value={Math.min(Math.floor(totalDuration), Math.floor(displayedTime))}
+                    onChange={(e) => setSeekDraft(Number(e.target.value))}
+                    onMouseUp={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
+                    onTouchEnd={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
+                    onKeyUp={(e) => {
+                      if (seekDraft !== null) commitSeek(seekDraft);
+                    }}
                     className="w-24"
                   />
                   <span className="text-[11px] text-zinc-400 tabular-nums">
-                    {formatDuration(currentMediaTime)} / {formatDuration(totalDuration)}
+                    {formatDuration(displayedTime)} / {formatDuration(totalDuration)}
                   </span>
                 </>
               )}
@@ -856,7 +885,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </div>
                   <div className="flex gap-1.5">
                     <input
-                      type="url"
+                      type="text"
                       value={primaryInputUrl}
                       onChange={(e) => {
                         setPrimaryInputUrl(e.target.value);
@@ -917,7 +946,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     <div className="col-span-2">
                       <label className="block text-[11px] text-zinc-400 mb-0.5">当前选用流直链</label>
                       <input
-                        type="url"
+                        type="text"
                         required
                         value={streamUrl}
                         onChange={(e) => setStreamUrl(e.target.value)}

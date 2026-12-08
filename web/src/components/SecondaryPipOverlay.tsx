@@ -3,7 +3,7 @@ import type { SecondaryAudioStream } from '../types';
 
 interface SecondaryPipOverlayProps {
   secondaryStream: SecondaryAudioStream | null;
-  secondaryVideoEl: HTMLVideoElement | null;
+  secondaryVideoRef: React.RefObject<HTMLVideoElement | null>;
 }
 
 /**
@@ -12,19 +12,27 @@ interface SecondaryPipOverlayProps {
  */
 export const SecondaryPipOverlay: React.FC<SecondaryPipOverlayProps> = ({
   secondaryStream,
-  secondaryVideoEl,
+  secondaryVideoRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pip = secondaryStream?.pip;
 
   useEffect(() => {
-    if (!pip?.enabled || !secondaryVideoEl) return;
+    if (!pip?.enabled) return;
     let rafId = 0;
 
     const renderFrame = () => {
       rafId = requestAnimationFrame(renderFrame);
       const canvas = canvasRef.current;
-      if (!canvas || secondaryVideoEl.readyState < 2 || secondaryVideoEl.videoWidth <= 0) return;
+      const secondaryVideoEl = secondaryVideoRef.current;
+      if (
+        !canvas ||
+        !secondaryVideoEl ||
+        secondaryVideoEl.readyState < 2 ||
+        secondaryVideoEl.videoWidth <= 0
+      ) {
+        return;
+      }
 
       const vw = secondaryVideoEl.videoWidth;
       const vh = secondaryVideoEl.videoHeight;
@@ -53,7 +61,7 @@ export const SecondaryPipOverlay: React.FC<SecondaryPipOverlayProps> = ({
     pip?.cropBottom,
     pip?.cropLeft,
     pip?.cropRight,
-    secondaryVideoEl,
+    secondaryVideoRef,
   ]);
 
   if (!secondaryStream || !pip?.enabled) return null;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Monitor,
   AppWindow,
@@ -121,6 +121,8 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const [sourceFilter, setSourceFilter] = useState<'all' | 'screen' | 'window'>('all');
   const [loadingSources, setLoadingSources] = useState(false);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const selectedSourceIdRef = useRef<string | null>(null);
+  selectedSourceIdRef.current = selectedSourceId;
 
   const [resolution, setResolution] = useState<'720p' | '1080p' | '1440p'>('1080p');
   const [fps, setFps] = useState<15 | 30 | 60>(60);
@@ -142,13 +144,14 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
     try {
       const list = await window.syncstageDesktop.listCaptureSources();
       setSources(list);
-      if (list.length > 0 && (!selectedSourceId || !list.some((s) => s.id === selectedSourceId))) {
+      const curSel = selectedSourceIdRef.current;
+      if (list.length > 0 && (!curSel || !list.some((s) => s.id === curSel))) {
         setSelectedSourceId(list[0].id);
       }
     } finally {
       setLoadingSources(false);
     }
-  }, [selectedSourceId]);
+  }, []);
 
   useEffect(() => {
     if (open && isDesktop) {

@@ -7,7 +7,7 @@ const { LocalServerManager } = require('./localServer.cjs');
 
 const execFileAsync = promisify(execFile);
 
-let currentRefererRule = { host: '', referer: '' };
+const refererRulesByHost = new Map();
 let pendingCaptureConfig = { sourceId: null, audioMode: 'system' };
 const localServer = new LocalServerManager();
 
@@ -268,15 +268,24 @@ function createWindow() {
     }
   });
 
-  // 2. 本地网卡层注入自定义 Referer 与 CORS 头（0 服务器视频转发 + 解锁 3D Ambilight 色彩采样）
+  // 2. 本地网卡层注入多域名自定义 Referer 与规范化 CORS 头（支持主副双源不同 CDN，且绝不覆盖带凭据的已有 CORS 头）
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     const headers = { ...details.requestHeaders };
-    if (currentRefererRule.host && currentRefererRule.referer) {
+    if (refererRulesByHost.size > 0) {
       try {
-        const reqHost = new URL(details.url).hostname;
-        if (reqHost === currentRefererRule.host || reqHost.endsWith('.' + currentRefererRule.host)) {
-          headers['Referer'] = currentRefererRule.referer;
-          headers['Origin'] = new URL(currentRefererRule.referer).origin;
+        const reqHost = new URL(details.url).hostname.toLowerCase();
+        let matchedReferer = refererRulesByHost.get(reqHost);
+        if (!matchedReferer) {
+          for (const [ruleHost, ref] of refererRulesByHost.entries()) {
+            if (reqHost.endsWith('.' + ruleHost)) {
+              matchedReferer = ref;
+              break;
+            }
+          }
+        }
+        if (matchedReferer) {
+          headers['Referer'] = matchedReferer;
+          headers['Origin'] = new URL(matchedReferer).origin;
         }
       } catch {}
     }
@@ -285,8 +294,13 @@ function createWindow() {
 
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = { ...details.responseHeaders };
-    responseHeaders['Access-Control-Allow-Origin'] = ['*'];
-    responseHeaders['Access-Control-Allow-Headers'] = ['*'];
+    const hasAcao = Object.keys(responseHeaders).some(
+      (k) => k.toLowerCase() === 'access-control-allow-origin'
+    );
+    if (!hasAcao) {
+      responseHeaders['Access-Control-Allow-Origin'] = ['*'];
+      responseHeaders['Access-Control-Allow-Headers'] = ['*'];
+    }
     callback({ responseHeaders });
   });
 
@@ -306,8 +320,17 @@ function createWindow() {
 
 ipcMain.on('syncstage:set-referer', (_event, payload) => {
   try {
-    const host = new URL(payload.url).hostname;
-    currentRefererRule = { host, referer: payload.referer || '' };
+    const host = new URL(payload.url).hostname.toLowerCase();
+    const ref = String(payload.referer || '').trim();
+    if (!ref) {
+      refererRulesByHost.delete(host);
+      return;
+    }
+    refererRulesByHost.set(host, ref);
+    if (refererRulesByHost.size > 16) {
+      const oldest = refererRulesByHost.keys().next().value;
+      if (oldest) refererRulesByHost.delete(oldest);
+    }
   } catch {}
 });
 
@@ -389,10 +412,10 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
-  localServer.stop();
+  localServer.stopSync();
 });
 
 app.on('window-all-closed', () => {
-  localServer.stop();
+  localServer.stopSync();
   if (process.platform !== 'darwin') app.quit();
 });

@@ -40,9 +40,14 @@ export function useSyncPlayer({
   // 当 NAS 走 FFmpeg 管道实时转封装/限流 (?start=X) 时，记录当前流起点偏移秒数
   const nasPipeBaseSecRef = useRef<number>(0);
   const lastPipeReloadAtRef = useRef<number>(0);
+  const roomStateRef = useRef<RoomStateSnapshot | null>(roomState);
+  roomStateRef.current = roomState;
 
   const [driftMs, setDriftMs] = useState<number>(0);
+  const driftMsRef = useRef<number>(0);
+  driftMsRef.current = driftMs;
   const [currentMediaTime, setCurrentMediaTime] = useState<number>(0);
+  const [mediaDuration, setMediaDuration] = useState<number>(0);
   const [streamError, setStreamError] = useState<string | null>(null);
 
   // 1. NTP 5 轮最小 RTT 时钟校准
@@ -182,10 +187,12 @@ export function useSyncPlayer({
   );
 
   // 挂载家庭 Linux NAS 影片（自动区分 HTTP 206 原盘直出与 FFmpeg 管道转封装/外网限流，并自动挂载 WebVTT 字幕）
+  // 关键：从 roomStateRef 读取最新状态，绝不把 isPlaying 或整个 nasMovie 对象放进依赖，防止暂停/继续或成员更新触发整片重载
   const loadNasMovieAt = useCallback(
     (startSec: number) => {
       const video = videoRef.current;
-      const nas = roomState?.nasMovie;
+      const curState = roomStateRef.current;
+      const nas = curState?.nasMovie;
       if (!video || !nas || !serverUrl || !authToken) return;
 
       hlsRef.current?.destroy();
@@ -218,41 +225,63 @@ export function useSyncPlayer({
       if (!isPiped && startSec > 0.5) {
         video.currentTime = startSec;
       }
-      if (roomState?.isPlaying) {
+      if (curState?.isPlaying) {
         video.play().catch(() => {});
       }
     },
-    [videoRef, roomState?.nasMovie, roomState?.isPlaying, serverUrl, authToken, clientIsLan]
+    [videoRef, serverUrl, authToken, clientIsLan]
   );
 
-  // 2. 主画面信号源切换（外部直链 vs NAS 电影 vs WebRTC 投屏）
+  // 组件卸载时彻底销毁所有 MSE/HLS/FLV 解码器，释放内存与网络连接
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !roomState) return;
-
-    if (roomState.sourceMode === 'webrtc_screenshare') {
+    return () => {
       hlsRef.current?.destroy();
       hlsRef.current = null;
       flvRef.current?.destroy();
       flvRef.current = null;
+      secHlsRef.current?.destroy();
+      secHlsRef.current = null;
+      secFlvRef.current?.destroy();
+      secFlvRef.current = null;
+    };
+  }, []);
+
+  // 2. 主画面信号源切换（外部直链 vs NAS 电影 vs WebRTC 投屏）
+  useEffect(() => {
+    const video = videoRef.current;
+    const curState = roomStateRef.current;
+    if (!video || !curState) return;
+
+    if (curState.sourceMode === 'webrtc_screenshare') {
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+      flvRef.current?.destroy();
+      flvRef.current = null;
+      // 切入投屏时必须暂停并清空直链/NAS 视频，防止背景电影声音与投屏音频串音混叠
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      setMediaDuration(0);
       setStreamError(null);
       return;
     }
 
-    if (roomState.sourceMode === 'nas_movie' && roomState.nasMovie) {
+    if (curState.sourceMode === 'nas_movie' && curState.nasMovie) {
       const serverNow = Date.now() + clockOffsetRef.current;
-      const elapsed = roomState.isPlaying ? (serverNow - roomState.baseServerTime) / 1000 : 0;
-      const initialTarget = Math.max(0, roomState.baseMediaTime + elapsed * roomState.playbackRate);
+      const elapsed = curState.isPlaying ? (serverNow - curState.baseServerTime) / 1000 : 0;
+      const initialTarget = Math.max(0, curState.baseMediaTime + elapsed * curState.playbackRate);
+      setMediaDuration(curState.nasMovie.durationSec || 0);
       loadNasMovieAt(initialTarget);
       return;
     }
 
+    setMediaDuration(0);
     attachExternalSource(
       video,
-      roomState.streamUrl,
-      roomState.mode === 'live',
-      roomState.targetLiveLatencySec || 8,
-      roomState.referer,
+      curState.streamUrl,
+      curState.mode === 'live',
+      curState.targetLiveLatencySec || 8,
+      curState.referer,
       'primary'
     );
   }, [
@@ -266,6 +295,7 @@ export function useSyncPlayer({
     roomState?.targetLiveLatencySec,
     roomState?.nasMovie?.ticket,
     roomState?.nasMovie?.wanProfile,
+    roomState?.nasMovie?.audioTrackIndex,
   ]);
 
   // 3. 副流解说挂载
@@ -338,6 +368,13 @@ export function useSyncPlayer({
           : video.currentTime;
 
         setCurrentMediaTime(actualTime);
+        const reportedDur =
+          roomState.sourceMode === 'nas_movie'
+            ? roomState.nasMovie?.durationSec || 0
+            : Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : 0;
+        if (reportedDur > 0) setMediaDuration(reportedDur);
         const drift = actualTime - target;
         setDriftMs(Math.round(drift * 1000));
 
@@ -409,11 +446,70 @@ export function useSyncPlayer({
           } else {
             video.playbackRate = 1.0;
           }
+
+          // 同步副路解说直播流（按房主设定的 offsetSec 实时对齐主画面，支持 ±0.5s/±5s 与视觉自动对齐）
+          const secEl = secondaryAudioRef.current;
+          if (secEl && roomState.secondaryStream) {
+            if (roomState.isPlaying && secEl.paused) secEl.play().catch(() => {});
+            let secLatency: number | null = null;
+            if (secHlsRef.current && typeof secHlsRef.current.latency === 'number') {
+              secLatency = secHlsRef.current.latency;
+            } else if (secEl.seekable && secEl.seekable.length > 0) {
+              const secEdge = secEl.seekable.end(secEl.seekable.length - 1);
+              if (Number.isFinite(secEdge) && secEdge > 0) {
+                secLatency = secEdge - secEl.currentTime;
+              }
+            }
+            if (secLatency !== null) {
+              let secSpan = 0;
+              if (secEl.seekable && secEl.seekable.length > 0) {
+                secSpan = secEl.seekable.end(secEl.seekable.length - 1) - secEl.seekable.start(0);
+              }
+              const desiredSecLat = safeTargetLat + (roomState.secondaryStream.offsetSec || 0);
+              const safeSecLat =
+                secSpan > 2
+                  ? Math.max(1.5, Math.min(desiredSecLat, Math.max(2.0, secSpan * 0.85)))
+                  : Math.max(1.5, Math.min(desiredSecLat, 15));
+              const secDrift = safeSecLat - secLatency;
+              if (
+                (forceHardSeek || Math.abs(secDrift) > 2.2) &&
+                secEl.seekable &&
+                secEl.seekable.length > 0
+              ) {
+                const secStart = secEl.seekable.start(0);
+                const secEdge = secEl.seekable.end(secEl.seekable.length - 1);
+                secEl.currentTime = Math.max(secStart + 0.2, Math.min(secEdge - 0.8, secEdge - safeSecLat));
+                secEl.playbackRate = 1.0;
+              } else if (Math.abs(secDrift) > 0.35) {
+                let secFwd = 0;
+                if (secEl.buffered && secEl.buffered.length > 0) {
+                  secFwd = secEl.buffered.end(secEl.buffered.length - 1) - secEl.currentTime;
+                }
+                const rawSecAdj = Math.max(-0.08, Math.min(0.14, -secDrift * 0.08));
+                const secAdj = rawSecAdj < 0 && secFwd < 2.0 ? 0 : rawSecAdj;
+                secEl.playbackRate = Number((1.0 + secAdj).toFixed(3));
+              } else {
+                secEl.playbackRate = 1.0;
+              }
+            }
+          }
         }
       }
     },
     [videoRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt]
   );
+
+  // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步，无需干等 2 秒轮询
+  useEffect(() => {
+    syncNow(false);
+  }, [
+    roomState?.isPlaying,
+    roomState?.baseMediaTime,
+    roomState?.baseServerTime,
+    roomState?.playbackRate,
+    roomState?.secondaryStream?.offsetSec,
+    syncNow,
+  ]);
 
   useEffect(() => {
     const timer = setInterval(() => syncNow(false), 2000);
@@ -423,10 +519,10 @@ export function useSyncPlayer({
   useEffect(() => {
     if (!socket) return;
     const timer = setInterval(() => {
-      socket.emit('player:report', { driftMs });
+      socket.emit('player:report', { driftMs: driftMsRef.current });
     }, 3000);
     return () => clearInterval(timer);
-  }, [socket, driftMs]);
+  }, [socket]);
 
-  return { driftMs, currentMediaTime, syncNow, streamError };
+  return { driftMs, currentMediaTime, mediaDuration, syncNow, streamError };
 }
