@@ -47,7 +47,14 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<TheaterCameraMode>('seat');
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
   const [danmakuOpacity, setDanmakuOpacity] = useState(0.9);
-  const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(true);
+  const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
+    try { return localStorage.getItem('syncstage_spatial_voice') === 'true'; }
+    catch { return false; }
+  });
+  const handleToggleSpatialAudio = useCallback((enabled: boolean) => {
+    setSpatialAudioEnabled(enabled);
+    try { localStorage.setItem('syncstage_spatial_voice', String(enabled)); } catch {}
+  }, []);
   const [autoDucking, setAutoDucking] = useState(true);
   const [showObsModal, setShowObsModal] = useState(false);
   const [autoAlignProgress, setAutoAlignProgress] = useState<number | null>(null);
@@ -734,6 +741,7 @@ export default function App() {
       <div className="relative flex flex-1 min-h-0 overflow-hidden">
         <main ref={stageMainRef} className="relative flex-1 h-full bg-black overflow-hidden">
           <Theater3DStage
+            renderPaused={voice.localPreviewSuspended}
             activeVideoRef={activeVideoRef}
             roomState={roomState}
             members={roomState?.members || []}
@@ -792,7 +800,7 @@ export default function App() {
           onSwitchDenoise={voice.switchDenoiseMode}
           activeSpeakers={voice.activeSpeakers}
           spatialAudioEnabled={spatialAudioEnabled}
-          onToggleSpatialAudio={setSpatialAudioEnabled}
+          onToggleSpatialAudio={handleToggleSpatialAudio}
           cinemaAudioEnabled={cinemaAudioEnabled}
           onToggleCinemaAudio={handleToggleCinemaAudio}
           autoDucking={autoDucking}

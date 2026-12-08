@@ -6,6 +6,7 @@ import {
   RoomEvent,
   Track,
   type LocalAudioTrack,
+  type LocalVideoTrack,
   type Participant,
   type RemoteTrack,
   type RemoteTrackPublication,
@@ -24,6 +25,7 @@ import {
   type ScreenSharePublishConfig,
   type TheaterMember,
 } from '../types';
+import { createVoicePlayback } from '../utils/voicePlayback';
 import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
 import {
   probeVideoCodecCapabilities,
@@ -154,8 +156,29 @@ class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioPro
 interface RemoteAudioPipeline {
   keepAliveEl: HTMLAudioElement;
   source: MediaStreamAudioSourceNode;
-  gain: GainNode;
-  panner: PannerNode;
+  track: RemoteTrack;
+  playback: ReturnType<typeof createVoicePlayback>;
+}
+
+function updateVoice(pipe: RemoteAudioPipeline, uid: string, members: TheaterMember[], self: string | null, volume: number, spatial: boolean) {
+  if (!spatial) {
+    pipe.playback.update(volume);
+    return;
+  }
+  const listener = members.find(m => m.userId === self)?.seatId;
+  const speaker = members.find(m => m.userId === uid)?.seatId;
+  const a = listener ? getSeatPosition3D(listener) : [0, 0.6, 0.35];
+  const b = speaker ? getSeatPosition3D(speaker) : [0, 0.6, -1.5];
+  pipe.playback.update(volume, [b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+}
+
+function disposeVoice(pipe: RemoteAudioPipeline) {
+  pipe.source.disconnect();
+  pipe.playback.disconnect();
+  pipe.track.detach(pipe.keepAliveEl);
+  pipe.keepAliveEl.pause();
+  pipe.keepAliveEl.srcObject = null;
+  pipe.keepAliveEl.remove();
 }
 
 interface ScreenShareAudioMixer {
@@ -228,6 +251,40 @@ export function useVoiceAndScreen({
   const [e2eeError, setE2eeError] = useState<string | null>(null);
   const [micEnabled, setMicEnabled] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [localPreview, setLocalPreview] = useState<LocalVideoTrack | null>(null);
+  const preferGameRef = useRef(false);
+  const [localPreviewSuspended, setLocalPreviewSuspended] = useState(false);
+  useEffect(() => {
+    const el = screenVideoRef.current;
+    if (!el || !localPreview) {
+      setLocalPreviewSuspended(false);
+      return;
+    }
+
+    const update = () => {
+      const suspend = preferGameRef.current && (document.hidden || !document.hasFocus());
+      setLocalPreviewSuspended(suspend);
+      // Detach only our preview sink. The published WebRTC track stays live.
+      const attached = localPreview.attachedElements.includes(el);
+      if (suspend && attached) localPreview.detach(el);
+      if (!suspend && !attached) {
+        el.muted = true;
+        el.autoplay = true;
+        localPreview.attach(el);
+        el.play().catch(() => {});
+      }
+    };
+    update();
+    window.addEventListener('focus', update);
+    window.addEventListener('blur', update);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      window.removeEventListener('focus', update);
+      window.removeEventListener('blur', update);
+      document.removeEventListener('visibilitychange', update);
+      if (localPreview.attachedElements.includes(el)) localPreview.detach(el);
+    };
+  }, [localPreview, screenVideoRef]);
   const [screenAudioGain, setScreenAudioGainState] = useState(1.0);
   const [screenAudioMuted, setScreenAudioMutedState] = useState(false);
   const [screenAudioLevel, setScreenAudioLevel] = useState(0);
@@ -239,6 +296,8 @@ export function useVoiceAndScreen({
     hasAudio: boolean;
     codec?: string;
     limitation?: string;
+    encoder?: string;
+    encodeMs?: number;
   } | null>(null);
 
   const [denoiseMode, setDenoiseMode] = useState<DenoiseMode>('rnnoise');
@@ -357,6 +416,7 @@ export function useVoiceAndScreen({
   }, []);
 
   const releaseCurrentLocalScreenTracks = useCallback(async () => {
+    setLocalPreview(null);
     const room = roomRef.current;
     if (room) {
       if (publishedScreenVideoTrackRef.current) {
@@ -420,88 +480,32 @@ export function useVoiceAndScreen({
       if (!mediaStreamTrack) return;
 
       const prev = remoteAudioMap.current.get(participantId);
-      if (prev) {
-        prev.source.disconnect();
-        prev.gain.disconnect();
-        prev.panner.disconnect();
-        prev.keepAliveEl.pause();
-        prev.keepAliveEl.srcObject = null;
-        prev.keepAliveEl.remove();
-      }
+      if (prev?.track === track) return;
+      if (prev) disposeVoice(prev);
 
+      const ctx = ensureAudioContext();
+      const output = spatialOutDestRef.current!;
       const keepAliveEl = track.attach() as HTMLAudioElement;
+      keepAliveEl.muted = true;
       keepAliveEl.autoplay = true;
       keepAliveEl.style.display = 'none';
       document.body.appendChild(keepAliveEl);
-
-      const ctx = ensureAudioContext();
-      const source = ctx.createMediaStreamSource(new MediaStream([mediaStreamTrack]));
-      const gain = ctx.createGain();
-      const panner = ctx.createPanner();
-      panner.panningModel = 'HRTF';
-      panner.distanceModel = 'inverse';
-      panner.refDistance = 2.0;
-      panner.maxDistance = 25.0;
-      panner.rolloffFactor = 0.75;
-
-      const userVol = memberVolumesRef.current[participantId] ?? 1.0;
-      const effVol = Math.max(0, Math.min(2, userVol * masterVoiceVolRef.current));
-
-      if (spatialAudioEnabledRef.current && spatialOutDestRef.current) {
-        keepAliveEl.muted = true;
-        gain.gain.value = effVol;
-        const curMembers = membersRef.current;
-        const myMember = curMembers.find((m) => m.userId === myUserIdRef.current);
-        const myPos = myMember?.seatId ? getSeatPosition3D(myMember.seatId) : [0, 0.6, 0.35];
-        const targetMember = curMembers.find((m) => m.userId === participantId);
-        const targetPos = targetMember?.seatId
-          ? getSeatPosition3D(targetMember.seatId)
-          : [0, 0.6, -1.5];
-        panner.positionX.value = targetPos[0] - myPos[0];
-        panner.positionY.value = targetPos[1] - myPos[1];
-        panner.positionZ.value = targetPos[2] - myPos[2];
-      } else {
-        // 关闭 3D 空间音效时直通原生 <audio> 播放，零延迟 + 100% 原生硬件回声消除
-        keepAliveEl.muted = false;
-        keepAliveEl.volume = Math.min(1, effVol);
-        gain.gain.value = 0;
-      }
       keepAliveEl.play().catch(() => {});
 
-      source.connect(gain);
-      gain.connect(panner);
-      if (spatialOutDestRef.current) {
-        panner.connect(spatialOutDestRef.current);
-      }
-
-      remoteAudioMap.current.set(participantId, { keepAliveEl, source, gain, panner });
+      const source = ctx.createMediaStreamSource(new MediaStream([mediaStreamTrack]));
+      const playback = createVoicePlayback(ctx, output);
+      const pipe = { keepAliveEl, source, playback, track };
+      updateVoice(pipe, participantId, membersRef.current, myUserIdRef.current,
+        (memberVolumesRef.current[participantId] ?? 1) * masterVoiceVolRef.current, spatialAudioEnabledRef.current);
+      source.connect(playback.input);
+      remoteAudioMap.current.set(participantId, pipe);
     },
     [ensureAudioContext]
   );
 
   useEffect(() => {
-    const myMember = members.find((m) => m.userId === myUserId);
-    const myPos = myMember?.seatId ? getSeatPosition3D(myMember.seatId) : [0, 0.6, 0.35];
-
-    for (const [uid, pipe] of remoteAudioMap.current.entries()) {
-      const individualVol = memberVolumes[uid] ?? 1.0;
-      const effVol = Math.max(0, Math.min(2, individualVol * masterVoiceVolume));
-
-      if (!spatialAudioEnabled) {
-        pipe.gain.gain.value = 0;
-        pipe.keepAliveEl.muted = false;
-        pipe.keepAliveEl.volume = Math.min(1, effVol);
-      } else {
-        pipe.keepAliveEl.muted = true;
-        pipe.gain.gain.value = effVol;
-        const targetMember = members.find((m) => m.userId === uid);
-        const targetPos = targetMember?.seatId
-          ? getSeatPosition3D(targetMember.seatId)
-          : [0, 0.6, -1.5];
-        pipe.panner.positionX.value = targetPos[0] - myPos[0];
-        pipe.panner.positionY.value = targetPos[1] - myPos[1];
-        pipe.panner.positionZ.value = targetPos[2] - myPos[2];
-      }
+    for (const [uid, pipe] of remoteAudioMap.current) {
+      updateVoice(pipe, uid, members, myUserId, (memberVolumes[uid] ?? 1) * masterVoiceVolume, spatialAudioEnabled);
     }
   }, [members, myUserId, masterVoiceVolume, memberVolumes, spatialAudioEnabled]);
 
@@ -604,6 +608,7 @@ export function useVoiceAndScreen({
     });
     room.on(RoomEvent.Disconnected, () => {
       setConnected(false);
+      setLocalPreview(null);
       setE2eeMediaActive(false);
       setMicEnabled(false);
       setIsScreenSharing(false);
@@ -640,13 +645,8 @@ export function useVoiceAndScreen({
         track.detach();
         if (pub.source === Track.Source.Microphone) {
           const pipe = remoteAudioMap.current.get(participant.identity);
-          if (pipe) {
-            pipe.source.disconnect();
-            pipe.gain.disconnect();
-            pipe.panner.disconnect();
-            pipe.keepAliveEl.pause();
-            pipe.keepAliveEl.srcObject = null;
-            pipe.keepAliveEl.remove();
+          if (pipe?.track === track) {
+            disposeVoice(pipe);
             remoteAudioMap.current.delete(participant.identity);
           }
         } else if (pub.source === Track.Source.ScreenShare) {
@@ -660,12 +660,8 @@ export function useVoiceAndScreen({
     );
 
     room.on(RoomEvent.LocalTrackPublished, (pub) => {
-      if (pub.source === Track.Source.ScreenShare && pub.videoTrack && screenVideoRef.current) {
-        screenVideoRef.current.muted = true;
-        screenVideoRef.current.autoplay = true;
-        screenVideoRef.current.playsInline = true;
-        pub.videoTrack.attach(screenVideoRef.current);
-        screenVideoRef.current.play().catch(() => {});
+      if (pub.source === Track.Source.ScreenShare && pub.videoTrack) {
+        setLocalPreview(pub.videoTrack);
       }
     });
 
@@ -673,6 +669,7 @@ export function useVoiceAndScreen({
       if (pub.source === Track.Source.ScreenShare) {
         // 仅当不是切屏替换（已无新轨道）时才通知全房结束投屏
         if (!publishedScreenVideoTrackRef.current) {
+          setLocalPreview(null);
           setIsScreenSharing(false);
           setScreenCaptureInfo(null);
           socketRef.current?.emit('screenshare:announce', { active: false });
@@ -700,12 +697,7 @@ export function useVoiceAndScreen({
     return () => {
       cancelled = true;
       for (const pipe of remoteAudioMap.current.values()) {
-        pipe.source.disconnect();
-        pipe.gain.disconnect();
-        pipe.panner.disconnect();
-        pipe.keepAliveEl.pause();
-        pipe.keepAliveEl.srcObject = null;
-        pipe.keepAliveEl.remove();
+        disposeVoice(pipe);
       }
       remoteAudioMap.current.clear();
       if (spatialOutElRef.current) {
@@ -728,6 +720,7 @@ export function useVoiceAndScreen({
       rawScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
       rawScreenStreamRef.current = null;
       cleanupScreenMixer();
+      setLocalPreview(null);
       room.disconnect();
       e2eeWorker?.terminate();
       roomRef.current = null;
@@ -898,6 +891,7 @@ export function useVoiceAndScreen({
           }
         };
 
+        preferGameRef.current = Boolean(window.syncstageDesktop) && config.fps === 60 && config.contentHint === 'motion';
         publishedScreenVideoTrackRef.current = videoTrack;
         // 三层兼容保障：按本机 GPU 探测结果选定主编码器（H.264 / H.265 / AV1 / VP9），并附带 backupCodec（H.264/VP8）按需双轨回退防老设备黑屏
         const targetBitrate = Math.max(1500, config.maxBitrateKbps) * 1000;
@@ -920,14 +914,6 @@ export function useVoiceAndScreen({
             config.contentHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate',
         });
 
-        // 本地无回声预览已由 RoomEvent.LocalTrackPublished 统一 attach，避免重复覆盖 srcObject 打断播放管线
-        if (screenVideoRef.current && !screenVideoRef.current.srcObject) {
-          screenVideoRef.current.muted = true;
-          screenVideoRef.current.autoplay = true;
-          screenVideoRef.current.srcObject = new MediaStream([videoTrack]);
-          screenVideoRef.current.play().catch(() => {});
-        }
-
         // OBS 风格推流前音频混音管线：支持 Windows 原生 WASAPI 窗口独占/排除本软件零回环采音，以及标准桌面采音
         let hasAudio = false;
         setScreenAudioGainState(config.audioGain);
@@ -941,7 +927,7 @@ export function useVoiceAndScreen({
         if (useDesktopNativeWasapi && window.syncstageDesktop?.startWasapiCapture && window.syncstageDesktop?.onWasapiPcm) {
           const capRes = await window.syncstageDesktop.startWasapiCapture({
             mode: effectiveAudioMode === 'window' ? 'window' : 'system_no_self',
-            sourceId: config.sourceId,
+            sourceId: config.audioWindowId ?? config.sourceId,
           });
           if (capRes.ok) {
             mixCtx = new AudioContext({ sampleRate: 48000 });
@@ -1054,11 +1040,13 @@ export function useVoiceAndScreen({
         });
 
         // 每 2 秒读取真实 WebRTC 出站编码帧率与实际协商编码格式（H265/AV1/H264/VP9/VP8）
+        let previousEncode: { ssrc: number; codecId: string; frames: number; seconds: number } | undefined;
         statsTimerRef.current = window.setInterval(async () => {
           try {
             const sender = videoPub?.track?.sender;
             if (!sender) return;
             const stats = await sender.getStats();
+            if (publishedScreenVideoTrackRef.current !== videoTrack) return;
             stats.forEach((report) => {
               if (report.type === 'outbound-rtp' && report.kind === 'video') {
                 const liveFps = Math.round(Number(report.framesPerSecond || 0));
@@ -1072,6 +1060,16 @@ export function useVoiceAndScreen({
                     if (parts[1]) liveCodec = parts[1].toUpperCase();
                   }
                 }
+                let encodeMs: number | undefined;
+                if (typeof report.framesEncoded === 'number' && typeof report.totalEncodeTime === 'number') {
+                  const frames = report.framesEncoded;
+                  const seconds = report.totalEncodeTime;
+                  if (previousEncode && previousEncode.ssrc === report.ssrc && previousEncode.codecId === report.codecId &&
+                       frames > previousEncode.frames && seconds >= previousEncode.seconds) {
+                    encodeMs = Math.round(10000 * (seconds - previousEncode.seconds) / (frames - previousEncode.frames)) / 10;
+                  }
+                  previousEncode = { ssrc: report.ssrc, codecId: report.codecId, frames, seconds };
+                }
                 if (liveFps > 0 || liveCodec) {
                   setScreenCaptureInfo((prev) =>
                     prev
@@ -1082,6 +1080,8 @@ export function useVoiceAndScreen({
                           height: liveH > 0 ? liveH : prev.height,
                           codec: liveCodec || prev.codec,
                           limitation: report.qualityLimitationReason,
+                          encoder: report.encoderImplementation,
+                          encodeMs,
                         }
                       : prev
                   );
@@ -1152,6 +1152,7 @@ export function useVoiceAndScreen({
     setMicActive,
     toggleMic,
     isScreenSharing,
+    localPreviewSuspended,
     startScreenShare,
     stopScreenShare,
     screenAudioGain,

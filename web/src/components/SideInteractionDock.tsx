@@ -573,10 +573,20 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               </div>
 
               <div className="flex flex-col gap-2 pt-1">
-                <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
-                  <span>🎧 好友语音 3D 座位空间立体声 (HRTF)</span>
+                <label className="flex items-center justify-between gap-3 rounded-lg bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 text-zinc-200 cursor-pointer">
+                  <span>
+                    <span className="block font-medium">空间语音</span>
+                    <span id="voice-mode-description" className="block mt-1 text-[11px] text-zinc-400">
+                      {spatialAudioEnabled
+                        ? '已开启 · 好友声音随座位方向和距离变化'
+                        : '普通语音 · 好友声音居中，音量不随座位变化'}
+                    </span>
+                  </span>
                   <input
                     type="checkbox"
+                    role="switch"
+                    aria-label="空间语音"
+                    aria-describedby="voice-mode-description"
                     checked={spatialAudioEnabled}
                     onChange={(e) => onToggleSpatialAudio(e.target.checked)}
                   />

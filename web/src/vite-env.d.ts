@@ -52,6 +52,7 @@ interface LocalServerStatus {
 interface Window {
   syncstageDesktop?: {
     isDesktop?: boolean;
+    windowsDisplayCapture?: boolean;
     setRefererRule: (payload: { url: string; referer: string }) => void;
     listCaptureSources?: () => Promise<
       Array<{

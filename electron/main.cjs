@@ -12,9 +12,19 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
+// On our Windows Chromium build this selects Desktop Duplication for monitor
+// sources. Window-only sharing keeps its separate WGC capture path.
+if (process.platform === 'win32') {
+  const disabled = app.commandLine.getSwitchValue('disable-features').split(',').filter(Boolean);
+  app.commandLine.appendSwitch('disable-features', [...new Set([...disabled, 'AllowWgcScreenCapturer'])].join(','));
+}
 app.commandLine.appendSwitch(
   'enable-features',
-  'WebRtcAllowH265Send,WebRtcAllowH265Receive,PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport'
+  [
+    app.commandLine.getSwitchValue('enable-features'),
+    'WebRtcAllowH265Send,WebRtcAllowH265Receive,PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport',
+    process.platform === 'win32' ? 'MediaFoundationH264CbpEncoding' : '',
+  ].filter(Boolean).join(',')
 );
 
 const execFileAsync = promisify(execFile);
@@ -477,26 +487,22 @@ function createWindow() {
 
   // 1. OBS 风格屏幕 / 窗口采集处理器：根据前端弹窗选定的 sourceId 与音频模式精准采集
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    const { sourceId, audioMode } = pendingCaptureConfig;
+    pendingCaptureConfig = { sourceId: null, audioMode: 'system_no_self' };
+    let grant = {};
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
-      if (sources.length === 0) {
-        callback({});
-        return;
+      if (sourceId && /^(screen|window):/.test(sourceId)) {
+        const types = [sourceId.startsWith('screen:') ? 'screen' : 'window'];
+        const sources = await desktopCapturer.getSources({ types, thumbnailSize: { width: 0, height: 0 } });
+        const video = sources.find((s) => s.id === sourceId);
+        if (video) grant = audioMode === 'system' ? { video, audio: 'loopback' } : { video };
       }
-      const chosen =
-        pendingCaptureConfig.sourceId ? sources.find((s) => s.id === pendingCaptureConfig.sourceId) : sources[0];
-      const audioMode = pendingCaptureConfig.audioMode || 'system';
-      pendingCaptureConfig = { sourceId: null, audioMode: 'system_no_self' };
-
-      if (!chosen) { callback({}); return; }
-      // window / system_no_self 模式由原生 wasapi-capture.exe 独立采音（彻底消除好友自声回环），此处只采纯视频轨
-      if (audioMode === 'none' || audioMode === 'window' || audioMode === 'system_no_self') {
-        callback({ video: chosen });
-      } else {
-        callback({ video: chosen, audio: 'loopback' });
-      }
-    } catch {
-      callback({});
+    } catch (err) {
+      console.warn('Capture source unavailable:', err.message);
+    }
+    // Electron 36 can throw on denial after consuming its one-shot callback.
+    try { callback(grant); } catch (err) {
+      if (grant.video) console.warn('Capture request failed:', err.message);
     }
   });
 

@@ -58,6 +58,7 @@ export type ScreenShareVideoCodec = 'auto' | 'h264' | 'h265' | 'av1' | 'vp9';
 
 export interface ScreenSharePublishConfig {
   sourceId: string | null;
+  audioWindowId?: string;
   sourceName: string;
   resolution: '720p' | '1080p' | '1440p';
   fps: 15 | 30 | 60;

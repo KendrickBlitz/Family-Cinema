@@ -12,6 +12,7 @@ import {
 } from '../types';
 
 interface Theater3DStageProps {
+  renderPaused: boolean;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
   roomState: RoomStateSnapshot | null;
   members: TheaterMember[];
@@ -93,6 +94,7 @@ interface ParticleBurst {
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   activeVideoRef,
+  renderPaused,
   roomState,
   members,
   myUserId,
@@ -107,6 +109,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   onChangeCameraMode,
   onPickSeat,
 }) => {
+  const setRenderPausedRef = useRef<((paused: boolean) => void) | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
@@ -117,6 +120,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     myUserId,
     activeSpeakers,
     cameraMode,
+    renderPaused,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
@@ -130,6 +134,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     myUserId,
     activeSpeakers,
     cameraMode,
+    renderPaused,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
@@ -143,7 +148,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   const pendingDanmakuRef = useRef<ChatMessageItem[]>([]);
 
   useEffect(() => {
-    if (!latestReaction) return;
+    if (!latestReaction || stateRef.current.renderPaused) return;
     reactionMapRef.current.set(latestReaction.userId, {
       type: latestReaction.type,
       until: Date.now() + 2800,
@@ -152,7 +157,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, [latestReaction]);
 
   useEffect(() => {
-    if (!latestMessage || !latestMessage.danmaku || !latestMessage.text) return;
+    if (stateRef.current.renderPaused || !latestMessage || !latestMessage.danmaku || !latestMessage.text) return;
     pendingDanmakuRef.current.push(latestMessage);
   }, [latestMessage]);
 
@@ -1111,9 +1116,19 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       renderer.render(scene, camera);
     };
 
-    animId = requestAnimationFrame(animate);
+    setRenderPausedRef.current = (paused) => {
+      cancelAnimationFrame(animId);
+      if (paused) {
+        pendingReactionsRef.current.length = 0;
+        pendingDanmakuRef.current.length = 0;
+      } else {
+        lastFrameTime = performance.now();
+        animId = requestAnimationFrame(animate);
+      }
+    };
 
     return () => {
+      setRenderPausedRef.current = null;
       cancelAnimationFrame(animId);
       cancelBoundRvfc();
       resizeObserver.disconnect();
@@ -1139,6 +1154,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       container.removeChild(renderer.domElement);
     };
   }, []);
+
+  useEffect(() => {
+    setRenderPausedRef.current?.(renderPaused);
+  }, [renderPaused]);
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">

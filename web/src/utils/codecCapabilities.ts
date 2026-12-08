@@ -45,7 +45,7 @@ function hasRtpCodec(kind: 'send' | 'recv', mime: string): boolean {
 
 async function checkHardwareEncode(codec: ConcreteShareCodec): Promise<boolean> {
   if (typeof navigator === 'undefined' || !navigator.mediaCapabilities?.encodingInfo) {
-    return codec === 'h264';
+    return false;
   }
   try {
     const info = await navigator.mediaCapabilities.encodingInfo({
@@ -60,7 +60,7 @@ async function checkHardwareEncode(codec: ConcreteShareCodec): Promise<boolean> 
     });
     return Boolean(info.supported && info.powerEfficient);
   } catch {
-    return codec === 'h264';
+    return false;
   }
 }
 
@@ -98,23 +98,23 @@ export async function probeVideoCodecCapabilities(
           ? '当前浏览器/内核未开放 WebRTC H.265（请使用最新 SyncStage3D 桌面端）'
           : '当前浏览器不支持该 WebRTC 编码器';
     } else if (hw) {
-      badge = '⚡ GPU 硬编就绪';
+      badge = '支持高能效编码';
       note =
         codec === 'h265'
           ? 'GPU 硬件 HEVC 编码，比 H.264 省流约 30% 且支持 E2EE，自动附带 H.264 兼容备份轨'
           : codec === 'av1'
           ? 'GPU 硬件 AV1 编码，比 H.264 省流约 40%，自动附带 H.264 兼容备份轨'
           : codec === 'h264'
-          ? '全平台硬编/硬解最稳，60fps 极低延迟'
+          ? '运行时编码器信息可在投屏后查看'
           : '支持 GPU 硬件加速';
     } else {
-      badge = '⚠️ 仅 CPU 软编';
+      badge = '硬件加速未确认';
       note =
         codec === 'av1'
           ? '未检测到 AV1 硬件编码器（需 RTX 40+/Arc/RX7000+），使用软编在 1080p60 下可能掉帧'
           : codec === 'h265'
           ? '未检测到 H.265 硬件编码器，高分辨率下可能占用较高 CPU'
-          : '使用软件编码兜底';
+          : '实际编码方式取决于驱动和 WebRTC 协商';
     }
 
     out[codec] = {
@@ -154,7 +154,7 @@ export function resolvePublishVideoCodec(
       return {
         primary: next,
         backup: next === 'h265' ? 'h264' : 'vp8',
-        fallbackNotice: `E2EE 模式下 AV1 暂不支持帧级加密，已自动切换为 ${next.toUpperCase()} 硬编`,
+        fallbackNotice: `E2EE 模式下 AV1 暂不支持帧级加密，已自动切换为 ${next.toUpperCase()}`,
       };
     }
     if (caps.av1.selectable) {

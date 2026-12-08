@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('syncstageDesktop', {
   isDesktop: true,
+  windowsDisplayCapture: process.platform === 'win32',
   setRefererRule: (payload) => {
     try {
       ipcRenderer.sendSync('syncstage:set-referer', payload);

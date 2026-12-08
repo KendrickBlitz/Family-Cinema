@@ -52,6 +52,8 @@ interface ObsScreenShareModalProps {
     hasAudio: boolean;
     codec?: string;
     limitation?: string;
+    encoder?: string;
+    encodeMs?: number;
   } | null;
 }
 
@@ -135,6 +137,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const [sourceFilter, setSourceFilter] = useState<'all' | 'screen' | 'window'>('all');
   const [loadingSources, setLoadingSources] = useState(false);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [gameDisplayId, setGameDisplayId] = useState('');
   const selectedSourceIdRef = useRef<string | null>(null);
   selectedSourceIdRef.current = selectedSourceId;
 
@@ -145,7 +148,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const [videoCodec, setVideoCodec] = useState<ScreenShareVideoCodec>(() => {
     const saved = localStorage.getItem('syncstage_share_codec') as ScreenShareVideoCodec | null;
     if (saved && ['auto', 'h264', 'h265', 'av1', 'vp9'].includes(saved)) return saved;
-    return 'h264';
+    return window.syncstageDesktop?.windowsDisplayCapture ? 'auto' : 'h264';
   });
   const [codecCaps, setCodecCaps] = useState<CodecCapabilityMap | null>(null);
   const [audioMode, setAudioMode] = useState<ScreenShareAudioMode>(() =>
@@ -178,8 +181,9 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
       const list = await window.syncstageDesktop.listCaptureSources();
       setSources(list);
       const curSel = selectedSourceIdRef.current;
-      if (list.length > 0 && (!curSel || !list.some((s) => s.id === curSel))) {
-        setSelectedSourceId(list[0].id);
+      if (curSel && !list.some((s) => s.id === curSel)) {
+        setSelectedSourceId(null);
+        setGameDisplayId('');
       }
     } finally {
       setLoadingSources(false);
@@ -197,6 +201,11 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const filteredSources =
     sourceFilter === 'all' ? sources : sources.filter((s) => s.kind === sourceFilter);
   const selectedSource = sources.find((s) => s.id === selectedSourceId) || null;
+  const useGameDisplay = !!window.syncstageDesktop?.windowsDisplayCapture &&
+    selectedSource?.kind === 'window' && !!gameDisplayId;
+  const videoSource = useGameDisplay
+    ? sources.find((s) => s.id === gameDisplayId && s.kind === 'screen')
+    : selectedSource;
 
   const applyTransformPatch = (patch: Partial<ScreenTransformConfig>) => {
     const next = { ...transform, ...patch };
@@ -211,8 +220,9 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
     setBusy(true);
     try {
       const res = await onStartShare({
-        sourceId: isDesktop ? selectedSourceId : null,
-        sourceName: selectedSource?.name || '共享画面',
+        sourceId: isDesktop ? videoSource?.id ?? null : null,
+        sourceName: videoSource?.name || '共享画面',
+        audioWindowId: useGameDisplay && audioMode === 'window' ? selectedSource!.id : undefined,
         resolution,
         fps,
         maxBitrateKbps,
@@ -248,6 +258,15 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                 ? `正在推送：${screenCaptureInfo.sourceName} (${screenCaptureInfo.width}×${screenCaptureInfo.height} @ ${screenCaptureInfo.fps}fps${screenCaptureInfo.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
                 : '自由选择单个窗口或整块显示器，实时调节 3D 银幕比例裁剪与推流音频增益'}
             </p>
+            {isScreenSharing && (screenCaptureInfo?.encoder || screenCaptureInfo?.encodeMs != null) && (
+              <p className="text-xs text-zinc-400">
+                {[screenCaptureInfo.encoder, screenCaptureInfo.encodeMs != null && `每帧编码 ${screenCaptureInfo.encodeMs} ms`].filter(Boolean).join(' · ')}
+                {screenCaptureInfo.encoder === 'OpenH264' && ' · 当前使用 CPU 编码。可尝试自动优选后重新推流。'}
+              </p>
+            )}
+            {isDesktop && fps === 60 && contentHint === 'motion' && !isScreenSharing && (
+              <p className="text-xs text-zinc-400">切回游戏时自动暂停本机影院预览，返回此窗口后恢复。</p>
+            )}
             {isScreenSharing && screenCaptureInfo?.limitation === 'cpu' && (
               <p className="text-xs text-amber-300">编码受处理能力限制，可降低投屏分辨率。</p>
             )}
@@ -320,6 +339,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                     type="button"
                     onClick={() => {
                       setSelectedSourceId(src.id);
+                      setGameDisplayId('');
                       // 选中应用窗口时默认切到「仅采集该窗口声音（零回环）」；选中整屏时默认切到「系统声音剔除本软件」
                       if (isDesktop && audioMode !== 'none') {
                         setAudioMode(src.kind === 'window' ? 'window' : 'system_no_self');
@@ -362,6 +382,24 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs text-zinc-400">
               当前为浏览器环境：点击下方「开始投屏」后，将弹出浏览器原生窗口/标签页/屏幕选择器；下方比例裁剪、码率预设与推流混音器同样全部生效。
             </div>
+          )}
+          {window.syncstageDesktop?.windowsDisplayCapture && selectedSource?.kind === 'window' && (
+            <label className="block space-y-1 text-xs text-zinc-300">
+              <span>游戏画面来源</span>
+              <select value={gameDisplayId} onChange={(e) => setGameDisplayId(e.target.value)}
+                className="block w-full rounded border border-zinc-700 bg-zinc-900 p-2">
+                <option value="">仅分享此窗口</option>
+                {sources.filter((s) => s.kind === 'screen').map((s) => (
+                  <option key={s.id} value={s.id}>游戏显示器（整屏） · {s.name}</option>
+                ))}
+              </select>
+              <span>玩高刷游戏时若窗口采集影响手感，可以选择游戏所在的显示器。窗口音频仍可单独采集。</span>
+            </label>
+          )}
+          {(useGameDisplay || selectedSource?.kind === 'screen') && (
+            <p className="text-xs text-amber-300" role="status">
+              将共享整台显示器「{videoSource?.name ?? '已断开'}」。切出游戏后的桌面、通知和其他窗口也会被看见。
+            </p>
           )}
         </div>
 
@@ -473,7 +511,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                 className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1 text-[11px] text-white"
               >
                 <option value="h264">
-                  H.264（默认最稳 · 全显卡硬编）{codecCaps ? ` · ${codecCaps.h264.badge}` : ''}
+                  H.264（默认）{codecCaps ? ` · ${codecCaps.h264.badge}` : ''}
                 </option>
                 <option value="h265" disabled={Boolean(codecCaps && !codecCaps.h265.selectable)}>
                   H.265 / HEVC（省流 30% · 支持 E2EE）{codecCaps ? ` · ${codecCaps.h265.badge}` : ''}
@@ -491,7 +529,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               <p className="text-[10px] text-zinc-400 leading-relaxed">
                 {codecCaps && videoCodec !== 'auto'
                   ? codecCaps[videoCodec].note
-                  : '启用 H.265 / AV1 时自动挂载 H.264 备份轨：若房间内有老设备不支持解码，LiveKit 将自动向其下发 H.264，绝不黑屏。'}
+                  : '优先使用本机报告为高能效的 H.265，否则使用 H.264。观众兼容性可能触发备用编码。'}
               </p>
             </div>
           </div>
@@ -747,12 +785,12 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={busy || !livekitConnected || (isDesktop && !selectedSourceId)}
+              disabled={busy || !livekitConnected || (isDesktop && !videoSource)}
               onClick={handleStart}
               className="inline-flex items-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 px-5 py-2 text-xs font-semibold text-white"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              {busy ? '正在启动采集...' : isScreenSharing ? '切换并重新推流' : '开始 OBS 级投屏'}
+              {busy ? '正在启动采集...' : useGameDisplay || selectedSource?.kind === 'screen' ? '共享整台显示器' : isScreenSharing ? '切换并重新推流' : '开始投屏'}
             </button>
           </div>
         </div>
