@@ -31,7 +31,7 @@ const STARTER_SOUNDS: Array<{
 }> = [
   {
     id: 'builtin_ooooh',
-    name: '玩机器绕后哦哦哦',
+    name: '😮哦！哦！哦！',
     category: 'meme',
     emoji: '😮',
     lavfiArgs: [
