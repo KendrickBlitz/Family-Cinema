@@ -331,13 +331,19 @@ export default function App() {
 
     sock.on('theater:reaction', (ev: TheaterReactionEvent) => {
       setLatestReaction(ev);
-      // 1~5 快捷键专属有梗真实音效（播放对应内置录音，即时响应）
+      // 1~5 快捷键与 6 款纯享投掷道具均采用 0.7~1.1 秒简短纯拟声音效（零 BGM、不拖沓）
       const sfxMap: Record<TheaterReactionType, { file: string; label: string }> = {
-        cheer: { file: '/uploads/sounds/builtin_cheer.mp3', label: '🎉 欢呼燃起来!' },
-        oooh: { file: '/uploads/sounds/builtin_gong.mp3', label: '😱 卧槽?!' },
-        clap: { file: '/uploads/sounds/builtin_clap.mp3', label: '👏 666 鼓掌!' },
-        nooo: { file: '/uploads/sounds/builtin_boo.mp3', label: '🍅 飞番茄嘘声!' },
-        fireworks: { file: '/uploads/sounds/builtin_fireworks.mp3', label: '🎆 绝杀烟花!' },
+        cheer: { file: '/uploads/sounds/sfx_key_cheer.mp3', label: '🎉 欢呼!' },
+        oooh: { file: '/uploads/sounds/sfx_key_oooh.mp3', label: '😱 卧槽?!' },
+        clap: { file: '/uploads/sounds/sfx_key_clap.mp3', label: '👏 666 鼓掌!' },
+        nooo: { file: '/uploads/sounds/sfx_key_tomato.mp3', label: '🍅 飞番茄啪啪!' },
+        fireworks: { file: '/uploads/sounds/sfx_key_fireworks.mp3', label: '🎆 绝杀烟花!' },
+        throw_tomato: { file: '/uploads/sounds/sfx_key_tomato.mp3', label: '🍅 砸出了番茄' },
+        throw_egg: { file: '/uploads/sounds/sfx_throw_egg.mp3', label: '🥚 扔出了臭鸡蛋' },
+        throw_rose: { file: '/uploads/sounds/sfx_throw_rose.mp3', label: '🌹 抛出了玫瑰花' },
+        throw_popcorn: { file: '/uploads/sounds/sfx_throw_popcorn.mp3', label: '🍿 撒出了爆米花' },
+        throw_slipper: { file: '/uploads/sounds/sfx_throw_slipper.mp3', label: '🩴 甩出了拖鞋' },
+        throw_confetti: { file: '/uploads/sounds/sfx_throw_confetti.mp3', label: '🎊 喷出了彩纸礼花' },
       };
       const meta = sfxMap[ev.type];
       if (meta && sfxVolRef.current > 0) {

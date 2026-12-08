@@ -3,7 +3,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('syncstageDesktop', {
   isDesktop: true,
   setRefererRule: (payload) => {
-    ipcRenderer.send('syncstage:set-referer', payload);
+    try {
+      ipcRenderer.sendSync('syncstage:set-referer', payload);
+    } catch {
+      ipcRenderer.send('syncstage:set-referer', payload);
+    }
   },
   listCaptureSources: () => ipcRenderer.invoke('syncstage:list-capture-sources'),
   prepareCapture: (opts) => ipcRenderer.invoke('syncstage:prepare-capture', opts),

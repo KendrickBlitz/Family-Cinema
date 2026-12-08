@@ -698,6 +698,36 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               />
             </div>
 
+            {/* 纯享 3D 投掷道具区（零 BGM · 简短纯拟声 · 从座位抛向银幕） */}
+            <div className="rounded-xl bg-zinc-900/90 border border-zinc-800 p-2.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-zinc-200">🎯 纯享投掷道具（无 BGM）</span>
+                <span className="text-[10px] text-zinc-500">点击向银幕投掷</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    ['throw_tomato', '🍅', '砸番茄'],
+                    ['throw_egg', '🥚', '扔鸡蛋'],
+                    ['throw_rose', '🌹', '抛玫瑰'],
+                    ['throw_popcorn', '🍿', '撒爆米花'],
+                    ['throw_slipper', '🩴', '飞拖鞋'],
+                    ['throw_confetti', '🎊', '喷礼花'],
+                  ] as Array<[TheaterReactionType, string, string]>
+                ).map(([type, emoji, label]) => (
+                  <button
+                    key={type}
+                    type="button"
+                    onClick={() => triggerReaction(type)}
+                    className="flex items-center justify-center gap-1 rounded-lg bg-zinc-950 hover:bg-zinc-800 active:scale-95 border border-zinc-800 hover:border-amber-500/60 py-1.5 px-2 text-[11px] font-medium text-zinc-100 transition"
+                  >
+                    <span className="text-sm">{emoji}</span>
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-1">
               {(
                 [

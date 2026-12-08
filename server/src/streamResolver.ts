@@ -191,6 +191,204 @@ async function tryResolveBilibiliLive(
 }
 
 /**
+ * 过滤 B 站 PCDN/MCDN 异常节点（如 mountaintoys.cn:8082、mcdn.bilivideo.cn:8082），优先官方 443 端口 bilivideo.com 节点
+ */
+function pickOfficialBiliCdnUrl(baseUrl?: string, backupUrls?: string[]): string {
+  const candidates = [...(Array.isArray(backupUrls) ? backupUrls : []), baseUrl || ''].filter(Boolean);
+  const isPcdn = (u: string) => {
+    try {
+      const parsed = new URL(u);
+      const h = parsed.hostname.toLowerCase();
+      if (h.includes('mcdn.') || h.includes('mountaintoys.') || h.includes('szbdyd.')) return true;
+      if (parsed.port && parsed.port !== '443' && parsed.port !== '80') return true;
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const official = candidates.find((u) => !isPcdn(u));
+  return official || candidates[0] || '';
+}
+
+/**
+ * B 站普通视频（BV / av / b23.tv）快速原生解析：
+ * 首选官方 bilivideo.com 节点的单文件音画合一 MP4（fnval=1&platform=html5，100% 带声且无 PCDN 断连），
+ * 同时提供去 PCDN 后的官方 CDN 高清双轨选项。
+ */
+async function tryResolveBilibiliVod(
+  inputUrl: string,
+  cookie?: string
+): Promise<ResolvedStreamResult | null> {
+  let effectiveUrl = inputUrl;
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Referer: 'https://www.bilibili.com/',
+  };
+  if (cookie?.trim()) headers['Cookie'] = cookie.trim();
+
+  if (/^https?:\/\/b23\.tv\//i.test(effectiveUrl)) {
+    try {
+      const redir = await fetch(effectiveUrl, { headers, redirect: 'follow' });
+      if (redir.url) effectiveUrl = redir.url;
+    } catch {}
+  }
+
+  const bvMatch = /bilibili\.com\/video\/(BV[0-9A-Za-z]+)/i.exec(effectiveUrl);
+  const avMatch = !bvMatch ? /bilibili\.com\/video\/av(\d+)/i.exec(effectiveUrl) : null;
+  if (!bvMatch && !avMatch) return null;
+
+  const pageMatch = /[?&]p=(\d+)/i.exec(effectiveUrl);
+  const pageNum = Math.max(1, Number(pageMatch?.[1] || 1));
+  const idQuery = bvMatch ? `bvid=${bvMatch[1]}` : `aid=${avMatch![1]}`;
+  const videoReferer = bvMatch
+    ? `https://www.bilibili.com/video/${bvMatch[1]}`
+    : `https://www.bilibili.com/video/av${avMatch![1]}`;
+  headers.Referer = videoReferer;
+
+  const viewResp = await fetch(`https://api.bilibili.com/x/web-interface/view?${idQuery}`, { headers });
+  const viewJson = (await viewResp.json()) as {
+    code?: number;
+    data?: {
+      bvid?: string;
+      title?: string;
+      cid?: number;
+      owner?: { name?: string };
+      pages?: Array<{ page?: number; cid?: number; part?: string }>;
+    };
+  };
+  if (viewJson.code !== 0 || !viewJson.data) return null;
+
+  const pageItem = viewJson.data.pages?.find((p) => p.page === pageNum) || viewJson.data.pages?.[0];
+  const cid = pageItem?.cid || viewJson.data.cid;
+  const bvid = viewJson.data.bvid || bvMatch?.[1] || '';
+  if (!cid) return null;
+
+  const title =
+    pageNum > 1 && pageItem?.part
+      ? `${viewJson.data.title || 'B站视频'} - P${pageNum} ${pageItem.part}`
+      : viewJson.data.title || `B站视频 ${bvid}`;
+  const author = viewJson.data.owner?.name;
+
+  const options: ResolvedStreamOption[] = [];
+  const qnNames: Record<number, string> = {
+    120: '4K',
+    116: '1080p60',
+    112: '1080p+',
+    80: '1080p',
+    64: '720p',
+    32: '480p',
+    16: '360p',
+  };
+
+  // 1) 首选：单文件音画合一官方 MP4（platform=html5&high_quality=1&fnval=1），100% 有声且自带 CORS *
+  try {
+    const durlResp = await fetch(
+      `https://api.bilibili.com/x/player/playurl?${bvid ? `bvid=${bvid}` : idQuery}&cid=${cid}&fnval=1&qn=80&platform=html5&high_quality=1`,
+      { headers }
+    );
+    const durlJson = (await durlResp.json()) as {
+      code?: number;
+      data?: {
+        quality?: number;
+        durl?: Array<{ url?: string; backup_url?: string[]; size?: number }>;
+      };
+    };
+    const d0 = durlJson.data?.durl?.[0];
+    const muxedUrl = pickOfficialBiliCdnUrl(d0?.url, d0?.backup_url);
+    if (durlJson.code === 0 && muxedUrl) {
+      const qn = durlJson.data?.quality || 64;
+      options.push({
+        id: `bili_muxed_${qn}`,
+        label: `${qnNames[qn] || `${qn}`} · 音画合一直出 (MP4 · 推荐)`,
+        url: muxedUrl,
+        protocol: 'mp4',
+        height: qn >= 80 ? 1080 : qn >= 64 ? 720 : 480,
+        referer: videoReferer,
+        userAgent: headers['User-Agent'],
+      });
+    }
+  } catch {}
+
+  // 2) 备选：官方 CDN 去 PCDN 的 DASH 音画双轨（带 Cookie 时可解锁 1080p/4K）
+  try {
+    const dashResp = await fetch(
+      `https://api.bilibili.com/x/player/playurl?${bvid ? `bvid=${bvid}` : idQuery}&cid=${cid}&fnval=16&qn=112`,
+      { headers }
+    );
+    const dashJson = (await dashResp.json()) as {
+      code?: number;
+      data?: {
+        dash?: {
+          video?: Array<{
+            id?: number;
+            baseUrl?: string;
+            backupUrl?: string[];
+            codecs?: string;
+            width?: number;
+            height?: number;
+            bandwidth?: number;
+            frameRate?: string;
+          }>;
+          audio?: Array<{
+            id?: number;
+            baseUrl?: string;
+            backupUrl?: string[];
+            bandwidth?: number;
+          }>;
+        };
+      };
+    };
+    const dash = dashJson.data?.dash;
+    if (dash?.video?.length && dash?.audio?.length) {
+      const sortedAudios = [...dash.audio].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+      const bestAudioUrl = pickOfficialBiliCdnUrl(sortedAudios[0].baseUrl, sortedAudios[0].backupUrl);
+      const seenDash = new Set<string>();
+      const sortedVideos = [...dash.video].sort((a, b) => {
+        const aH264 = (a.codecs || '').startsWith('avc') ? 1 : 0;
+        const bH264 = (b.codecs || '').startsWith('avc') ? 1 : 0;
+        return (b.height || 0) * 10 + bH264 * 500 - ((a.height || 0) * 10 + aH264 * 500);
+      });
+      for (const v of sortedVideos) {
+        const vUrl = pickOfficialBiliCdnUrl(v.baseUrl, v.backupUrl);
+        if (!vUrl || !bestAudioUrl || seenDash.has(vUrl)) continue;
+        seenDash.add(vUrl);
+        const codec = (v.codecs || '').startsWith('avc')
+          ? 'H264'
+          : (v.codecs || '').startsWith('hev') || (v.codecs || '').startsWith('hvc')
+          ? 'HEVC'
+          : 'AV1';
+        const qLabel = qnNames[v.id || 0] || `${v.height || 720}p`;
+        const mbps = v.bandwidth ? ` · ${(v.bandwidth / 1_000_000).toFixed(1)}Mbps` : '';
+        options.push({
+          id: `bili_dash_${v.id}_${codec}`,
+          label: `${qLabel} [官方双轨] (${codec})${mbps}`,
+          url: vUrl,
+          audioUrl: bestAudioUrl,
+          protocol: 'mp4',
+          width: v.width,
+          height: v.height,
+          referer: videoReferer,
+          userAgent: headers['User-Agent'],
+        });
+        if (options.length >= 8) break;
+      }
+    }
+  } catch {}
+
+  if (options.length === 0) return null;
+  return {
+    platform: 'Bilibili Video',
+    title,
+    author,
+    isLive: false,
+    originalUrl: inputUrl,
+    referer: videoReferer,
+    options,
+  };
+}
+
+/**
  * 通用多平台直播/点播解析（支持斗鱼、虎牙、抖音、Twitch、YouTube、B站、Kick 等 yt-dlp 全生态站点 + 直链探测）
  */
 export async function resolveStreamUrl(
@@ -226,6 +424,16 @@ export async function resolveStreamUrl(
     const bili = await tryResolveBilibiliLive(url, cookie);
     if (bili && (bili.options.length > 0 || !bili.isLive)) {
       return bili;
+    }
+  } catch {
+    // 回退 yt-dlp
+  }
+
+  // 2.5 B 站普通视频快速原生解析（优先官方单文件音画合一 MP4，彻底规避 PCDN 断连与无声）
+  try {
+    const biliVod = await tryResolveBilibiliVod(url, cookie);
+    if (biliVod && biliVod.options.length > 0) {
+      return biliVod;
     }
   } catch {
     // 回退 yt-dlp

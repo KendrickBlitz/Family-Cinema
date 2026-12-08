@@ -860,12 +860,25 @@ async function main() {
     });
 
     socket.on('theater:react', (payload: { type: TheaterReactionType }) => {
-      const allowed: TheaterReactionType[] = ['cheer', 'oooh', 'clap', 'nooo', 'fireworks'];
+      const allowed: TheaterReactionType[] = [
+        'cheer',
+        'oooh',
+        'clap',
+        'nooo',
+        'fireworks',
+        'throw_tomato',
+        'throw_egg',
+        'throw_rose',
+        'throw_popcorn',
+        'throw_slipper',
+        'throw_confetti',
+      ];
       if (!allowed.includes(payload?.type)) return;
       const snap = snapshotNow();
       if (snap.propsMuted && session.role !== 'host') return;
       const now = Date.now();
-      const cooldown = session.role === 'host' ? 350 : 900;
+      const isThrow = payload.type.startsWith('throw_');
+      const cooldown = session.role === 'host' ? 250 : isThrow ? 550 : 850;
       const prev = lastReactAt.get(session.userId) || 0;
       if (now - prev < cooldown) return;
       lastReactAt.set(session.userId, now);

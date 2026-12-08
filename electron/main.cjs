@@ -134,6 +134,149 @@ async function resolveStreamLocally(rawUrl, cookie) {
     } catch {}
   }
 
+  // 1.5 B 站普通视频本地原生解析（优先官方 bilivideo.com 单文件音画合一 MP4，彻底解决 B 站视频无声）
+  let vodUrl = url;
+  if (/^https?:\/\/b23\.tv\//i.test(vodUrl)) {
+    try {
+      const redir = await fetch(vodUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        redirect: 'follow',
+      });
+      if (redir.url) vodUrl = redir.url;
+    } catch {}
+  }
+  const bvMatch = /bilibili\.com\/video\/(BV[0-9A-Za-z]+)/i.exec(vodUrl);
+  const avMatch = !bvMatch ? /bilibili\.com\/video\/av(\d+)/i.exec(vodUrl) : null;
+  if (bvMatch || avMatch) {
+    try {
+      const pickOfficial = (baseUrl, backups) => {
+        const list = [...(Array.isArray(backups) ? backups : []), baseUrl || ''].filter(Boolean);
+        const isPcdn = (u) => {
+          try {
+            const p = new URL(u);
+            const h = p.hostname.toLowerCase();
+            if (h.includes('mcdn.') || h.includes('mountaintoys.') || h.includes('szbdyd.')) return true;
+            if (p.port && p.port !== '443' && p.port !== '80') return true;
+            return false;
+          } catch {
+            return true;
+          }
+        };
+        return list.find((u) => !isPcdn(u)) || list[0] || '';
+      };
+      const pageMatch = /[?&]p=(\d+)/i.exec(vodUrl);
+      const pageNum = Math.max(1, Number(pageMatch?.[1] || 1));
+      const idQuery = bvMatch ? `bvid=${bvMatch[1]}` : `aid=${avMatch[1]}`;
+      const videoReferer = bvMatch
+        ? `https://www.bilibili.com/video/${bvMatch[1]}`
+        : `https://www.bilibili.com/video/av${avMatch[1]}`;
+      const headers = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Referer: videoReferer,
+      };
+      if (cookie && cookie.trim()) headers['Cookie'] = cookie.trim();
+
+      const viewJson = await (
+        await fetch(`https://api.bilibili.com/x/web-interface/view?${idQuery}`, { headers })
+      ).json();
+      if (viewJson.code === 0 && viewJson.data) {
+        const pageItem =
+          (viewJson.data.pages || []).find((p) => p.page === pageNum) || viewJson.data.pages?.[0];
+        const cid = pageItem?.cid || viewJson.data.cid;
+        const bvid = viewJson.data.bvid || bvMatch?.[1] || '';
+        if (cid) {
+          const title =
+            pageNum > 1 && pageItem?.part
+              ? `${viewJson.data.title || 'B站视频'} - P${pageNum} ${pageItem.part}`
+              : viewJson.data.title || `B站视频 ${bvid}`;
+          const qnNames = { 120: '4K', 116: '1080p60', 112: '1080p+', 80: '1080p', 64: '720p', 32: '480p', 16: '360p' };
+          const vodOptions = [];
+
+          try {
+            const durlJson = await (
+              await fetch(
+                `https://api.bilibili.com/x/player/playurl?${bvid ? `bvid=${bvid}` : idQuery}&cid=${cid}&fnval=1&qn=80&platform=html5&high_quality=1`,
+                { headers }
+              )
+            ).json();
+            const d0 = durlJson?.data?.durl?.[0];
+            const muxedUrl = pickOfficial(d0?.url, d0?.backup_url);
+            if (durlJson.code === 0 && muxedUrl) {
+              const qn = durlJson.data?.quality || 64;
+              vodOptions.push({
+                id: `bili_muxed_${qn}`,
+                label: `${qnNames[qn] || qn} · 音画合一直出 (MP4 · 推荐)`,
+                url: muxedUrl,
+                protocol: 'mp4',
+                height: qn >= 80 ? 1080 : qn >= 64 ? 720 : 480,
+                referer: videoReferer,
+              });
+            }
+          } catch {}
+
+          try {
+            const dashJson = await (
+              await fetch(
+                `https://api.bilibili.com/x/player/playurl?${bvid ? `bvid=${bvid}` : idQuery}&cid=${cid}&fnval=16&qn=112`,
+                { headers }
+              )
+            ).json();
+            const dash = dashJson?.data?.dash;
+            if (dash?.video?.length && dash?.audio?.length) {
+              const sortedAudios = [...dash.audio].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+              const bestAudioUrl = pickOfficial(sortedAudios[0].baseUrl, sortedAudios[0].backupUrl);
+              const seenDash = new Set();
+              const sortedVideos = [...dash.video].sort((a, b) => {
+                const aH = (a.codecs || '').startsWith('avc') ? 1 : 0;
+                const bH = (b.codecs || '').startsWith('avc') ? 1 : 0;
+                return (b.height || 0) * 10 + bH * 500 - ((a.height || 0) * 10 + aH * 500);
+              });
+              for (const v of sortedVideos) {
+                const vUrl = pickOfficial(v.baseUrl, v.backupUrl);
+                if (!vUrl || !bestAudioUrl || seenDash.has(vUrl)) continue;
+                seenDash.add(vUrl);
+                const codec = (v.codecs || '').startsWith('avc')
+                  ? 'H264'
+                  : (v.codecs || '').startsWith('hev') || (v.codecs || '').startsWith('hvc')
+                  ? 'HEVC'
+                  : 'AV1';
+                const qLabel = qnNames[v.id || 0] || `${v.height || 720}p`;
+                const mbps = v.bandwidth ? ` · ${(v.bandwidth / 1_000_000).toFixed(1)}Mbps` : '';
+                vodOptions.push({
+                  id: `bili_dash_${v.id}_${codec}`,
+                  label: `${qLabel} [官方双轨] (${codec})${mbps}`,
+                  url: vUrl,
+                  audioUrl: bestAudioUrl,
+                  protocol: 'mp4',
+                  width: v.width,
+                  height: v.height,
+                  referer: videoReferer,
+                });
+                if (vodOptions.length >= 8) break;
+              }
+            }
+          } catch {}
+
+          if (vodOptions.length > 0) {
+            return {
+              platform: 'Bilibili Video',
+              title,
+              author: viewJson.data.owner?.name,
+              isLive: false,
+              originalUrl: url,
+              referer: videoReferer,
+              options: vodOptions,
+            };
+          }
+        }
+      }
+    } catch {}
+  }
+
   // yt-dlp 本地多平台解析
   const ytdlp = resolveYtDlpPath();
   const args = ['--dump-single-json', '--no-playlist', '--no-warnings', '--skip-download'];
@@ -371,20 +514,21 @@ function createWindow() {
   }
 }
 
-ipcMain.on('syncstage:set-referer', (_event, payload) => {
+ipcMain.on('syncstage:set-referer', (event, payload) => {
   try {
     const host = new URL(payload.url).hostname.toLowerCase();
     const ref = String(payload.referer || '').trim();
     if (!ref) {
       refererRulesByHost.delete(host);
-      return;
-    }
-    refererRulesByHost.set(host, ref);
-    if (refererRulesByHost.size > 16) {
-      const oldest = refererRulesByHost.keys().next().value;
-      if (oldest) refererRulesByHost.delete(oldest);
+    } else {
+      refererRulesByHost.set(host, ref);
+      if (refererRulesByHost.size > 16) {
+        const oldest = refererRulesByHost.keys().next().value;
+        if (oldest) refererRulesByHost.delete(oldest);
+      }
     }
   } catch {}
+  event.returnValue = true;
 });
 
 ipcMain.handle('syncstage:list-capture-sources', async () => {

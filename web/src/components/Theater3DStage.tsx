@@ -46,16 +46,42 @@ interface FloatingReactionBillboard {
   ttlMs: number;
 }
 
-const REACTION_META: Record<
-  TheaterReactionType,
-  { emoji: string; label: string; color: string; bg: string }
+const REACTION_META: Partial<
+  Record<TheaterReactionType, { emoji: string; label: string; color: string; bg: string }>
 > = {
-  cheer: { emoji: '🎉', label: '欢呼燃起来!', color: '#facc15', bg: 'rgba(113, 63, 18, 0.92)' },
+  cheer: { emoji: '🎉', label: '欢呼!', color: '#facc15', bg: 'rgba(113, 63, 18, 0.92)' },
   oooh: { emoji: '😱', label: '卧槽?!', color: '#22d3ee', bg: 'rgba(22, 78, 99, 0.92)' },
   clap: { emoji: '👏', label: '666 鼓掌!', color: '#34d399', bg: 'rgba(6, 78, 59, 0.92)' },
-  nooo: { emoji: '🍅', label: '下饭嘘声!', color: '#fb7185', bg: 'rgba(136, 19, 55, 0.92)' },
+  nooo: { emoji: '🍅', label: '飞番茄!', color: '#fb7185', bg: 'rgba(136, 19, 55, 0.92)' },
   fireworks: { emoji: '🎆', label: '绝杀烟花!', color: '#c084fc', bg: 'rgba(88, 28, 135, 0.92)' },
 };
+
+const THROWABLE_PROP_CONFIG: Partial<
+  Record<
+    TheaterReactionType,
+    { emoji: string; splatColor: string; count: number; scale: number; spin: number }
+  >
+> = {
+  nooo: { emoji: '🍅', splatColor: '#ef4444', count: 5, scale: 0.56, spin: 9 },
+  throw_tomato: { emoji: '🍅', splatColor: '#ef4444', count: 6, scale: 0.58, spin: 9 },
+  throw_egg: { emoji: '🥚', splatColor: '#fde047', count: 6, scale: 0.54, spin: 10 },
+  throw_rose: { emoji: '🌹', splatColor: '#f43f5e', count: 7, scale: 0.6, spin: 6 },
+  throw_popcorn: { emoji: '🍿', splatColor: '#fef08a', count: 9, scale: 0.5, spin: 11 },
+  throw_slipper: { emoji: '🩴', splatColor: '#38bdf8', count: 4, scale: 0.72, spin: 14 },
+  throw_confetti: { emoji: '🎊', splatColor: '#c084fc', count: 8, scale: 0.58, spin: 8 },
+};
+
+interface ThrownProjectile {
+  sprite: THREE.Sprite;
+  material: THREE.SpriteMaterial;
+  start: THREE.Vector3;
+  end: THREE.Vector3;
+  arcHeight: number;
+  bornAt: number;
+  flightMs: number;
+  spinSpeed: number;
+  splatColor: string;
+}
 
 interface ParticleBurst {
   points: THREE.Points;
@@ -386,12 +412,76 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       return rig;
     }
 
-    // ==================== 6. 3D 烟花、飞番茄粒子与座位头顶发光气泡 ====================
+    // ==================== 6. 3D 烟花、纯享投掷物抛物线与座位头顶发光气泡 ====================
     const activeBursts: ParticleBurst[] = [];
     const activeBillboards: FloatingReactionBillboard[] = [];
+    const activeProjectiles: ThrownProjectile[] = [];
+    const emojiTexCache = new Map<string, THREE.CanvasTexture>();
+
+    function getEmojiTexture(emoji: string): THREE.CanvasTexture {
+      const existing = emojiTexCache.get(emoji);
+      if (existing) return existing;
+      const c = document.createElement('canvas');
+      c.width = 128;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '92px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+        ctx.fillText(emoji, 64, 70);
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      emojiTexCache.set(emoji, tex);
+      return tex;
+    }
+
+    function spawnThrownProps(ev: TheaterReactionEvent) {
+      const cfg = THROWABLE_PROP_CONFIG[ev.type];
+      if (!cfg) return;
+      const originSeat = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 0.9, 0.5];
+      const tex = getEmojiTexture(cfg.emoji);
+      const now = Date.now();
+
+      for (let i = 0; i < cfg.count; i++) {
+        const material = new THREE.SpriteMaterial({
+          map: tex,
+          transparent: true,
+          depthWrite: false,
+        });
+        const sprite = new THREE.Sprite(material);
+        const start = new THREE.Vector3(
+          originSeat[0] + (Math.random() - 0.5) * 0.45,
+          originSeat[1] + 0.95 + Math.random() * 0.25,
+          originSeat[2] - 0.2
+        );
+        const end = new THREE.Vector3(
+          (Math.random() - 0.5) * 7.6,
+          1.2 + Math.random() * 3.7,
+          -8.62
+        );
+        sprite.position.copy(start);
+        sprite.scale.set(cfg.scale, cfg.scale, 1);
+        scene.add(sprite);
+
+        activeProjectiles.push({
+          sprite,
+          material,
+          start,
+          end,
+          arcHeight: 1.4 + Math.random() * 1.4,
+          bornAt: now + i * 55,
+          flightMs: 560 + Math.random() * 240,
+          spinSpeed: (Math.random() > 0.5 ? 1 : -1) * cfg.spin,
+          splatColor: cfg.splatColor,
+        });
+      }
+    }
 
     function spawnReactionBillboard(ev: TheaterReactionEvent) {
-      const meta = REACTION_META[ev.type] || REACTION_META.cheer;
+      const meta = REACTION_META[ev.type];
+      if (!meta) return;
       const origin = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 0.9, 0];
 
       const c = document.createElement('canvas');
@@ -824,11 +914,17 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         }
       }
 
-      // 消费新触发的 1~5 快捷键全套视听特效（头顶发光气泡 + 差异化粒子与灯光爆发）
+      // 消费新触发的 1~5 快捷键与 6 款纯享投掷道具（3D 抛物线飞向银幕 + 撞屏飞溅）
       while (pendingReactionsRef.current.length > 0) {
         const ev = pendingReactionsRef.current.shift()!;
-        spawnReactionBillboard(ev);
         const originSeat = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 1.0, 0];
+
+        if (THROWABLE_PROP_CONFIG[ev.type]) {
+          spawnThrownProps(ev);
+        }
+        if (REACTION_META[ev.type]) {
+          spawnReactionBillboard(ev);
+        }
 
         if (ev.type === 'fireworks') {
           spawnBurst(new THREE.Vector3(-4.2, 4.9, -8.1), '#facc15', 85, false);
@@ -838,12 +934,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           rightBounce.color.set('#c084fc');
           centerBounce.color.set('#38bdf8');
         } else if (ev.type === 'nooo') {
-          spawnBurst(
-            new THREE.Vector3(originSeat[0], originSeat[1] + 0.9, originSeat[2]),
-            '#ef4444',
-            26,
-            true
-          );
           leftBounce.color.set('#dc2626');
           rightBounce.color.set('#dc2626');
         } else if (ev.type === 'cheer') {
@@ -870,6 +960,27 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
             38,
             false
           );
+        }
+      }
+
+      // 更新 3D 投掷道具抛物线飞行与撞击银幕爆裂效果
+      for (let i = activeProjectiles.length - 1; i >= 0; i--) {
+        const p = activeProjectiles[i];
+        const age = nowMs - p.bornAt;
+        if (age < 0) {
+          p.sprite.visible = false;
+          continue;
+        }
+        p.sprite.visible = true;
+        const t = Math.min(1, age / p.flightMs);
+        p.sprite.position.lerpVectors(p.start, p.end, t);
+        p.sprite.position.y += 4 * p.arcHeight * t * (1 - t);
+        p.material.rotation += p.spinSpeed * dt;
+        if (t >= 1) {
+          spawnBurst(p.end.clone(), p.splatColor, 18, false);
+          scene.remove(p.sprite);
+          p.material.dispose();
+          activeProjectiles.splice(i, 1);
         }
       }
 
@@ -951,6 +1062,13 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('resize', onResize);
+      for (const p of activeProjectiles) {
+        p.material.dispose();
+      }
+      for (const tex of emojiTexCache.values()) {
+        tex.dispose();
+      }
+      emojiTexCache.clear();
       for (const bb of activeBillboards) {
         bb.texture.dispose();
         bb.material.dispose();
@@ -991,7 +1109,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-amber-300">1 欢呼</span>
         <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300">2 卧槽</span>
         <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-emerald-300">3 666鼓掌</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-rose-300">4 飞番茄嘘声</span>
+        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-rose-300">4 飞番茄啪啪</span>
         <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-purple-300">5 绝杀烟花</span>
         <span className="hidden md:inline text-zinc-500">| F 贴屏 · Shift+F 全屏 · 拖动转头</span>
       </div>

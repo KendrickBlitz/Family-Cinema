@@ -2,7 +2,18 @@ export type StreamMode = 'vod' | 'live';
 export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
 export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
 export type TheaterCameraMode = 'seat' | 'focus' | 'overview';
-export type TheaterReactionType = 'cheer' | 'oooh' | 'clap' | 'nooo' | 'fireworks';
+export type TheaterReactionType =
+  | 'cheer'
+  | 'oooh'
+  | 'clap'
+  | 'nooo'
+  | 'fireworks'
+  | 'throw_tomato'
+  | 'throw_egg'
+  | 'throw_rose'
+  | 'throw_popcorn'
+  | 'throw_slipper'
+  | 'throw_confetti';
 export type SoundCategory = 'meme' | 'cheer' | 'boo' | 'custom' | 'bgm';
 export type DenoiseMode = 'rnnoise' | 'browser' | 'off';
 export type ScreenAspectMode = 'contain' | 'cover' | 'stretch' | '16:9' | '21:9' | '4:3';

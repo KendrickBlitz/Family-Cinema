@@ -229,6 +229,26 @@ export class SoundboardStore {
       });
     }
 
+    // 同步分发快捷键与纯享投掷道具专用的短促拟声文件 (sfx_*.mp3)，不混入热梗按钮列表
+    if (assetsDir) {
+      try {
+        const assetFiles = await fs.readdir(assetsDir);
+        for (const f of assetFiles) {
+          if (!f.startsWith('sfx_') || !f.endsWith('.mp3')) continue;
+          const srcPath = path.join(assetsDir, f);
+          const dstPath = path.join(this.soundsDir, f);
+          let needCopy = true;
+          try {
+            const [sSt, dSt] = await Promise.all([fs.stat(srcPath), fs.stat(dstPath)]);
+            if (sSt.size === dSt.size) needCopy = false;
+          } catch {}
+          if (needCopy) {
+            await fs.copyFile(srcPath, dstPath);
+          }
+        }
+      } catch {}
+    }
+
     await this.saveList([...builtinList, ...customOnly]);
   }
 
