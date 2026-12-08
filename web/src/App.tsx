@@ -552,24 +552,28 @@ export default function App() {
       onClick={() => voice.unlockAudio()}
       className="flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
     >
-      {/* 严禁使用 display:none (hidden)，否则 Chromium 会节流视频解码与 requestVideoFrameCallback 导致 3D 银幕 8~10 秒才刷新一帧 */}
+      {/* 严禁使用 display:none 或 -z-10 遮挡，否则 Chromium 会节流解码；screenShareVideoRef 仅承载画面轨，必须 muted+autoPlay 防止被自动播放策略拦截停在第 0 帧 */}
       <video
         ref={directVideoRef}
         playsInline
+        autoPlay
         aria-hidden="true"
-        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
       />
       <video
         ref={screenShareVideoRef}
         playsInline
+        autoPlay
+        muted
         aria-hidden="true"
-        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
       />
       <video
         ref={secondaryAudioRef}
         playsInline
+        autoPlay
         aria-hidden="true"
-        className="fixed left-0 top-0 w-1 h-1 opacity-[0.001] pointer-events-none -z-10"
+        className="fixed left-0 top-0 w-2 h-2 opacity-[0.01] pointer-events-none z-0"
       />
       <audio ref={bgmAudioRef} className="hidden" />
 

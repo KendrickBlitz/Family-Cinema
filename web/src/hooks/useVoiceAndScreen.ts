@@ -331,10 +331,10 @@ export function useVoiceAndScreen({
     }
 
     const room = new Room({
-      // 禁用 adaptiveStream：3D 银幕通过离屏 <video> 喂给 WebGL VideoTexture，
-      // 开启 adaptiveStream 会误判 <video> 尺寸过小而暂停或大幅降级远端投屏帧率
+      // 禁用 adaptiveStream 与 dynacast：3D 银幕通过离屏 <video> 喂给 WebGL VideoTexture 且投屏为单层无 simulcast，
+      // 避免 LiveKit 误判不可见或瞬时暂停推送导致静止帧
       adaptiveStream: false,
-      dynacast: true,
+      dynacast: false,
       ...(keyProvider && e2eeWorker
         ? {
             e2ee: {
@@ -389,6 +389,9 @@ export function useVoiceAndScreen({
           attachRemoteMicTrack(participant.identity, track);
         } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
           if (screenVideoRef.current) {
+            screenVideoRef.current.muted = true;
+            screenVideoRef.current.autoplay = true;
+            screenVideoRef.current.playsInline = true;
             track.attach(screenVideoRef.current);
             screenVideoRef.current.play().catch(() => {});
           }
@@ -424,8 +427,10 @@ export function useVoiceAndScreen({
 
     room.on(RoomEvent.LocalTrackPublished, (pub) => {
       if (pub.source === Track.Source.ScreenShare && pub.videoTrack && screenVideoRef.current) {
-        pub.videoTrack.attach(screenVideoRef.current);
         screenVideoRef.current.muted = true;
+        screenVideoRef.current.autoplay = true;
+        screenVideoRef.current.playsInline = true;
+        pub.videoTrack.attach(screenVideoRef.current);
         screenVideoRef.current.play().catch(() => {});
       }
     });
@@ -622,10 +627,11 @@ export function useVoiceAndScreen({
             config.contentHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate',
         });
 
-        // 本地无回声预览
-        if (screenVideoRef.current) {
-          screenVideoRef.current.srcObject = new MediaStream([videoTrack]);
+        // 本地无回声预览已由 RoomEvent.LocalTrackPublished 统一 attach，避免重复覆盖 srcObject 打断播放管线
+        if (screenVideoRef.current && !screenVideoRef.current.srcObject) {
           screenVideoRef.current.muted = true;
+          screenVideoRef.current.autoplay = true;
+          screenVideoRef.current.srcObject = new MediaStream([videoTrack]);
           screenVideoRef.current.play().catch(() => {});
         }
 

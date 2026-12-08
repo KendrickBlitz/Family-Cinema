@@ -583,15 +583,18 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         lastVideoTime = -1;
       }
 
-      // 双保险：当视频帧时间推进时主动标记纹理更新，防止部分显卡/浏览器下 requestVideoFrameCallback 节流
-      if (
-        videoTexture &&
-        activeVideoEl &&
-        activeVideoEl.readyState >= 2 &&
-        activeVideoEl.currentTime !== lastVideoTime
-      ) {
-        lastVideoTime = activeVideoEl.currentTime;
-        videoTexture.needsUpdate = true;
+      // 双保险：WebRTC MediaStream 每帧强制上传纹理（避免 currentTime 不变或 requestVideoFrameCallback 停滞导致静止一帧），
+      // 普通视频流则在 currentTime 推进时上传；若流被意外暂停则自动拉起
+      if (videoTexture && activeVideoEl && activeVideoEl.readyState >= 2 && activeVideoEl.videoWidth > 0) {
+        if (activeVideoEl.srcObject) {
+          if (activeVideoEl.paused) {
+            activeVideoEl.play().catch(() => {});
+          }
+          videoTexture.needsUpdate = true;
+        } else if (activeVideoEl.currentTime !== lastVideoTime) {
+          lastVideoTime = activeVideoEl.currentTime;
+          videoTexture.needsUpdate = true;
+        }
       }
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形）
