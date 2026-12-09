@@ -1,20 +1,5 @@
 /// <reference types="vite/client" />
 
-declare module '@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url' {
-  const src: string;
-  export default src;
-}
-
-declare module '@sapphi-red/web-noise-suppressor/rnnoise.wasm?url' {
-  const src: string;
-  export default src;
-}
-
-declare module '@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url' {
-  const src: string;
-  export default src;
-}
-
 interface UpnpMappingReport {
   supported: boolean;
   routerWanIp: string;
@@ -78,6 +63,8 @@ interface Window {
   syncstageDesktop?: {
     isDesktop?: boolean;
     windowsDisplayCapture?: boolean;
+    configureVoiceKey?: (key: number | null) => Promise<void>;
+    onVoiceKey?: (callback: (key: number, down: boolean) => void) => () => void;
     probeHevcEncoder?: () => Promise<string | null>;
     probeHardwareCodecs?: () => Promise<{hevc: string | null; av1: string | null}>;
     onWindowMinimized?: (callback: (minimized: boolean) => void) => () => void;

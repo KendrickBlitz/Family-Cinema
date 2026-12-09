@@ -215,6 +215,8 @@
   Object.defineProperty(window, 'syncstageDesktop', { value: Object.freeze({
     isDesktop: true,
     windowsDisplayCapture: true,
+    configureVoiceKey: key => invoke('configureVoiceKey', { key }),
+    onVoiceKey: callback => subscribe('voiceKey', event => callback(event.key, event.down)),
     setRefererRule(rule) {
       if (!rule || typeof rule.url !== 'string' || !/^https?:\/\//i.test(rule.url.trim())) return;
       try {

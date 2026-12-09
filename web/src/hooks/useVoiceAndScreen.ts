@@ -6,7 +6,6 @@ import {
   Room,
   RoomEvent,
   Track,
-  type LocalAudioTrack,
   type LocalVideoTrack,
   type LocalTrackPublication,
   type RemoteVideoTrack,
@@ -14,21 +13,16 @@ import {
   type RemoteTrack,
   type RemoteTrackPublication,
   type RemoteParticipant,
-  type TrackProcessor,
-  type AudioProcessorOptions,
 } from 'livekit-client';
-import { RnnoiseWorkletNode, loadRnnoise } from '@sapphi-red/web-noise-suppressor';
-import rnnoiseWorkletPath from '@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url';
-import rnnoiseWasmPath from '@sapphi-red/web-noise-suppressor/rnnoise.wasm?url';
-import rnnoiseSimdWasmPath from '@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url';
 import type { Socket } from 'socket.io-client';
 import {
   getSeatPosition3D,
-  type DenoiseMode,
   type ScreenSharePublishConfig,
   type TheaterMember,
 } from '../types';
 import { publishNativeScreen, type NativeShare } from '../utils/nativeScreenShare';
+import { useVoiceInput } from './useVoiceInput';
+import { setVoiceOutput } from '../utils/voiceInput';
 import { createVoicePlayback } from '../utils/voicePlayback';
 import { createRemoteAudioInput } from '../utils/remoteAudioInput';
 import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
@@ -39,64 +33,6 @@ import {
 
 import wasapiWorkletUrl from '../utils/wasapiPcmWorklet.js?url&no-inline';
 
-
-class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
-  name = 'rnnoise-wasm-processor';
-  processedTrack?: MediaStreamTrack;
-  private ctx?: AudioContext;
-  private ownsCtx = false;
-  private workletNode?: RnnoiseWorkletNode;
-  private sourceNode?: MediaStreamAudioSourceNode;
-  private destNode?: MediaStreamAudioDestinationNode;
-
-  async init(opts: AudioProcessorOptions): Promise<void> {
-    // RNNoise WASM strictly expects 48 kHz frames; only share LiveKit's AudioContext
-    // when its hardware sample rate is 48 kHz, otherwise create a dedicated 48 kHz context.
-    if (opts.audioContext && opts.audioContext.sampleRate === 48000) {
-      this.ctx = opts.audioContext;
-      this.ownsCtx = false;
-    } else {
-      this.ctx = new AudioContext({ sampleRate: 48000 });
-      this.ownsCtx = true;
-    }
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume().catch(() => {});
-    }
-    const wasmBinary = await loadRnnoise({
-      url: rnnoiseWasmPath,
-      simdUrl: rnnoiseSimdWasmPath,
-    });
-    await this.ctx.audioWorklet.addModule(rnnoiseWorkletPath);
-
-    this.sourceNode = this.ctx.createMediaStreamSource(new MediaStream([opts.track]));
-    this.workletNode = new RnnoiseWorkletNode(this.ctx, {
-      wasmBinary,
-      maxChannels: 1,
-    });
-    this.destNode = this.ctx.createMediaStreamDestination();
-
-    this.sourceNode.connect(this.workletNode);
-    this.workletNode.connect(this.destNode);
-    this.processedTrack = this.destNode.stream.getAudioTracks()[0];
-  }
-
-  async restart(opts: AudioProcessorOptions): Promise<void> {
-    await this.destroy();
-    await this.init(opts);
-  }
-
-  async destroy(): Promise<void> {
-    this.sourceNode?.disconnect();
-    this.workletNode?.disconnect();
-    this.workletNode?.destroy();
-    this.processedTrack?.stop();
-    if (this.ownsCtx && this.ctx && this.ctx.state !== 'closed') {
-      await this.ctx.close().catch(() => {});
-    }
-    this.ctx = undefined;
-    this.ownsCtx = false;
-  }
-}
 
 interface RemoteAudioPipeline {
   input: ReturnType<typeof createRemoteAudioInput>;
@@ -200,9 +136,39 @@ export function useVoiceAndScreen({
   const screenMixerRef = useRef<ScreenShareAudioMixer | null>(null);
 
   const [connected, setConnected] = useState(false);
+  const voiceInput = useVoiceInput(roomRef, connected);
+  const resetVoiceInput = voiceInput.reset;
+  const voiceOutputId = useRef(voiceInput.settings.output);
+  voiceOutputId.current = voiceInput.settings.output;
+  const [outputError, setOutputError] = useState('');
+  const outputRequest = useRef(Promise.resolve());
+  const applyVoiceOutput = useCallback(async (element: HTMLAudioElement, device: string) => {
+    outputRequest.current = outputRequest.current.then(async () => {
+      if (voiceOutputId.current !== device || spatialOutElRef.current !== element) return;
+      try {
+        await setVoiceOutput(element, device);
+        if (voiceOutputId.current === device) setOutputError('');
+      } catch {
+        if (voiceOutputId.current !== device) return;
+        await setVoiceOutput(element, '').catch(() => {});
+        if (voiceOutputId.current === device) setOutputError('所选语音输出不可用，正在使用系统默认设备');
+      }
+    });
+    await outputRequest.current;
+  }, []);
+  useEffect(() => {
+    if (spatialOutElRef.current) void applyVoiceOutput(spatialOutElRef.current, voiceInput.settings.output);
+    else setOutputError('');
+  }, [applyVoiceOutput, voiceInput.settings.output]);
+  useEffect(() => {
+    const refresh = () => {
+      if (spatialOutElRef.current) void applyVoiceOutput(spatialOutElRef.current, voiceOutputId.current);
+    };
+    navigator.mediaDevices?.addEventListener('devicechange', refresh);
+    return () => navigator.mediaDevices?.removeEventListener('devicechange', refresh);
+  }, [applyVoiceOutput]);
   const [e2eeMediaActive, setE2eeMediaActive] = useState(false);
   const [e2eeError, setE2eeError] = useState<string | null>(null);
-  const [micEnabled, setMicEnabled] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [localPreview, setLocalPreview] = useState<LocalVideoTrack | RemoteVideoTrack | null>(null);
   const preferGameRef = useRef(false);
@@ -255,8 +221,6 @@ export function useVoiceAndScreen({
     encodeMs?: number;
   } | null>(null);
 
-  const [denoiseMode, setDenoiseMode] = useState<DenoiseMode>('rnnoise');
-  const [denoiseStatus, setDenoiseStatus] = useState('AI 深度降噪待命');
   const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
   const [isSomeoneSpeaking, setIsSomeoneSpeaking] = useState(false);
   const [memberVolumes, setMemberVolumes] = useState<Record<string, number>>({});
@@ -266,8 +230,9 @@ export function useVoiceAndScreen({
   // 用 Ref 持有动态依赖，彻底避免 LiveKit 事件回调捕获进房瞬间的陈旧闭包（尤其是初始为 null 的 socket）
   const socketRef = useRef<Socket | null>(socket);
   socketRef.current = socket;
-  const masterVoiceVolRef = useRef(masterVoiceVolume);
-  masterVoiceVolRef.current = masterVoiceVolume;
+  const voiceVolume = voiceInput.deafened ? 0 : masterVoiceVolume;
+  const masterVoiceVolRef = useRef(voiceVolume);
+  masterVoiceVolRef.current = voiceVolume;
   const screenAudioVolRef = useRef(screenAudioVolume);
   screenAudioVolRef.current = screenAudioVolume;
   const spatialAudioEnabledRef = useRef(spatialAudioEnabled);
@@ -278,8 +243,9 @@ export function useVoiceAndScreen({
   levelMeterActiveRef.current = levelMeterActive;
   const autoDuckingRef = useRef(autoDucking);
   autoDuckingRef.current = autoDucking;
-  const isSomeoneSpeakingRef = useRef(isSomeoneSpeaking);
-  isSomeoneSpeakingRef.current = isSomeoneSpeaking;
+  const audibleSpeaker = isSomeoneSpeaking && !voiceInput.deafened;
+  const isSomeoneSpeakingRef = useRef(audibleSpeaker);
+  isSomeoneSpeakingRef.current = audibleSpeaker;
   const memberVolumesRef = useRef<Record<string, number>>(memberVolumes);
   memberVolumesRef.current = memberVolumes;
   const membersRef = useRef<TheaterMember[]>(members);
@@ -336,8 +302,8 @@ export function useVoiceAndScreen({
       el.srcObject = dest.stream;
       el.style.display = 'none';
       document.body.appendChild(el);
-      el.play().catch(() => {});
       spatialOutElRef.current = el;
+      void applyVoiceOutput(el, voiceOutputId.current).then(() => el.play()).catch(() => {});
     } else if (spatialOutElRef.current?.paused) {
       spatialOutElRef.current.play().catch(() => {});
     }
@@ -347,7 +313,7 @@ export function useVoiceAndScreen({
     void roomRef.current?.startAudio().catch(() => {});
     cinemaEngineRef.current?.unlock();
     return audioCtxRef.current;
-  }, []);
+  }, [applyVoiceOutput]);
 
   const cleanupScreenMixer = useCallback(() => {
     if (statsTimerRef.current) {
@@ -451,9 +417,9 @@ export function useVoiceAndScreen({
 
   useEffect(() => {
     for (const [uid, pipe] of remoteAudioMap.current) {
-      updateVoice(pipe, uid, members, myUserId, (memberVolumes[uid] ?? 1) * masterVoiceVolume, spatialAudioEnabled);
+      updateVoice(pipe, uid, members, myUserId, (memberVolumes[uid] ?? 1) * voiceVolume, spatialAudioEnabled);
     }
-  }, [members, myUserId, masterVoiceVolume, memberVolumes, spatialAudioEnabled]);
+  }, [members, myUserId, voiceVolume, memberVolumes, spatialAudioEnabled]);
 
   useEffect(() => {
     const myMember = members.find((m) => m.userId === myUserId);
@@ -474,10 +440,10 @@ export function useVoiceAndScreen({
   }, [cinemaAudioEnabled, ensureCinemaEngine, directVideoRef, primaryAudioRef]);
 
   useEffect(() => {
-    const factor = autoDucking && isSomeoneSpeaking ? 0.35 : 1.0;
+    const factor = autoDucking && audibleSpeaker ? 0.35 : 1.0;
     const effVol = Math.max(0, Math.min(1, screenAudioVolume * factor));
     cinemaEngineRef.current?.setVolume(effVol);
-  }, [screenAudioVolume, autoDucking, isSomeoneSpeaking]);
+  }, [screenAudioVolume, autoDucking, audibleSpeaker]);
 
   useEffect(() => {
     if (!livekitUrl || !livekitToken) return;
@@ -546,6 +512,7 @@ export function useVoiceAndScreen({
     };
 
     room.on(RoomEvent.Connected, () => {
+      if (cancelled) return;
       setConnected(true);
       // 迟到进房 / 重连兜底：扫描房间里已存在且已订阅的远端轨道，防止漏挂投屏画面或语音
       for (const participant of room.remoteParticipants.values()) {
@@ -557,12 +524,19 @@ export function useVoiceAndScreen({
         }
       }
     });
+    room.on(RoomEvent.Reconnecting, () => {
+      if (cancelled) return;
+      setConnected(false);
+      resetVoiceInput();
+    });
+    room.on(RoomEvent.Reconnected, () => { if (!cancelled) setConnected(true); });
     room.on(RoomEvent.Disconnected, () => {
+      if (cancelled) return;
       void closeNativeShare();
       setConnected(false);
       setLocalPreview(null);
       setE2eeMediaActive(false);
-      setMicEnabled(false);
+      resetVoiceInput();
       setIsScreenSharing(false);
       setScreenCaptureInfo(null);
       cleanupScreenMixer();
@@ -648,6 +622,8 @@ export function useVoiceAndScreen({
 
     return () => {
       cancelled = true;
+      resetVoiceInput();
+      setConnected(false);
       stopReceiving();
       void closeNativeShare();
       for (const pipe of remoteAudioMap.current.values()) {
@@ -689,84 +665,9 @@ export function useVoiceAndScreen({
     attachRemoteMicTrack,
     attachScreenAudioTrack,
     detachScreenAudioTrack,
+    resetVoiceInput,
     screenVideoRef,
   ]);
-
-  const applyDenoiseModeToTrack = useCallback(async (mode: DenoiseMode) => {
-    const room = roomRef.current;
-    if (!room) return;
-    const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const audioTrack = pub?.audioTrack as LocalAudioTrack | undefined;
-    if (!audioTrack) return;
-
-    await audioTrack.stopProcessor().catch(() => {});
-
-    if (mode === 'rnnoise') {
-      try {
-        await audioTrack.restartTrack({
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: false,
-        });
-        await audioTrack.setProcessor(new RnnoiseTrackProcessor());
-        setDenoiseStatus('RNNoise AI 深度降噪运行中');
-      } catch (err) {
-        console.warn('RNNoise WASM 启用失败，回退浏览器降噪:', err);
-        await audioTrack.restartTrack({
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: true,
-        });
-        setDenoiseStatus('浏览器原生降噪（回退保护）');
-      }
-    } else {
-      await audioTrack.restartTrack({
-        echoCancellation: true,
-        autoGainControl: mode === 'browser',
-        noiseSuppression: mode === 'browser',
-      });
-      setDenoiseStatus(mode === 'browser' ? '浏览器标准降噪' : '原声高保真直通');
-    }
-  }, []);
-
-  const setMicActive = useCallback(
-    async (enable: boolean) => {
-      const room = roomRef.current;
-      if (!room) return;
-      ensureAudioContext();
-      try {
-        await room.localParticipant.setMicrophoneEnabled(enable, {
-          echoCancellation: true,
-          autoGainControl: true,
-          noiseSuppression: denoiseMode === 'browser',
-        });
-        setMicEnabled(enable);
-        if (enable) {
-          await applyDenoiseModeToTrack(denoiseMode);
-        }
-      } catch (err) {
-        console.error('麦克风开启/切换失败:', err);
-        setMicEnabled(false);
-        const reason = err instanceof Error && err.message ? err.message : '请检查麦克风权限或设备连接';
-        setDenoiseStatus(`麦克风启动失败：${reason}`);
-      }
-    },
-    [denoiseMode, applyDenoiseModeToTrack, ensureAudioContext]
-  );
-
-  const toggleMic = useCallback(async () => {
-    await setMicActive(!micEnabled);
-  }, [micEnabled, setMicActive]);
-
-  const switchDenoiseMode = useCallback(
-    async (mode: DenoiseMode) => {
-      setDenoiseMode(mode);
-      if (micEnabled) {
-        await applyDenoiseModeToTrack(mode);
-      }
-    },
-    [micEnabled, applyDenoiseModeToTrack]
-  );
 
   /**
    * OBS 风格高级投屏：支持指定屏幕/窗口采集、分辨率/FPS/码率/内容提示、推流前独立音量增益+防爆音限幅+实时电平表
@@ -1145,9 +1046,8 @@ export function useVoiceAndScreen({
     connected,
     e2eeMediaActive,
     e2eeError,
-    micEnabled,
-    setMicActive,
-    toggleMic,
+    ...voiceInput,
+    outputError,
     isScreenSharing,
     localPreviewSuspended, decodedScreenRef, screenNotice,
     startScreenShare,
@@ -1158,11 +1058,9 @@ export function useVoiceAndScreen({
     setScreenAudioMuted,
     screenAudioLevel,
     screenCaptureInfo,
-    denoiseMode,
-    denoiseStatus,
-    switchDenoiseMode,
+    denoiseStatus: voiceInput.status,
     activeSpeakers,
-    isSomeoneSpeaking,
+    isSomeoneSpeaking: audibleSpeaker,
     memberVolumes,
     setIndividualVolume,
     unlockAudio: ensureAudioContext,

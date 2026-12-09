@@ -22,7 +22,9 @@ npm.cmd --prefix server run build
 node desktop/tests/phase1-smoke.cjs
 ```
 
-集成测试需要已构建的前端和桌面宿主、`bin/livekit-server.exe`、可用的 `yt-dlp.exe`（可设置 `YTDLP_PATH`）、PATH 中的 FFmpeg，以及空闲的测试端口（TCP 7880、17881、17883 和 UDP 17882）。先退出已运行的 WebView2 桌面宿主。测试创建独立的本地房间和 WebView2 用户目录，用合成音轨验证两端加密语音、RNNoise 和空间混音，同时检查回环端口冲突、HLS、Range、CORS、3D 影厅、弹幕及加密播放。
+集成测试需要已构建的前端和桌面宿主、`bin/livekit-server.exe`、可用的 `yt-dlp.exe`（可设置 `YTDLP_PATH`）、PATH 中支持 flite 的 FFmpeg，以及空闲的测试端口（TCP 7880、17881、17883 和 UDP 17882）。先退出已运行的 WebView2 桌面宿主。测试创建独立的本地房间和 WebView2 用户目录，用合成音轨验证两端加密语音、RNNoise 和空间混音，同时检查回环端口冲突、HLS、Range、CORS、3D 影厅、弹幕及加密播放。
+
+深度降噪使用 `@sapphi-red/web-noise-suppressor` 0.4.2 提供的 RNNoise AudioWorklet。RNNoise 与原声直通使用同一套 WebView2 采集参数，均关闭浏览器自动增益和浏览器降噪，并保留回声消除。加载失败时会回退到浏览器标准降噪并显示提示。
 
 传入可公开播放、含独立音轨的 B 站视频地址可追加真实 CDN 与双轨同步验收：
 

@@ -2,15 +2,26 @@ use crate::capture::Sessions;
 use anyhow::{Result, bail};
 use reqwest::Url;
 use serde_json::json;
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc,
+};
 use tokio::runtime::Handle;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+        },
+        UI::{HiDpi::*, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
     },
     core::{HSTRING, Interface, PCWSTR, PWSTR, w},
 };
@@ -20,6 +31,14 @@ use crate::relay::is_private_lan_host;
 use crate::{relay::Loopback, sys::dialogs};
 
 pub const CLASS: PCWSTR = w!("SyncStage3D.WebView2");
+const VOICE_KEY_TIMER: usize = 0x5343;
+
+#[derive(Clone, Copy)]
+struct VoiceKey {
+    key: i32,
+    pressed: bool,
+    wait_for_release: bool,
+}
 
 struct Pump {
     view: ICoreWebView2,
@@ -68,7 +87,60 @@ impl Pump {
 thread_local! {
     static CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
     static PUMP: RefCell<Option<Rc<Pump>>> = const { RefCell::new(None) };
+    static VOICE_KEY: Cell<Option<VoiceKey>> = const { Cell::new(None) };
+    static SESSION_LOCKED: Cell<bool> = const { Cell::new(false) };
     static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn configure_voice_key(hwnd: HWND, key: Option<i32>) -> Result<()> {
+    VOICE_KEY.set(None);
+    unsafe {
+        let _ = KillTimer(Some(hwnd), VOICE_KEY_TIMER);
+    }
+    if let Some(key) = key {
+        if !matches!(key, 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x7b) {
+            bail!("Unsupported push-to-talk key");
+        }
+        // Read only the configured key. The high bit represents its current state.
+        // A key already down on entry must be released before it can open the mic.
+        let pressed = unsafe { GetAsyncKeyState(key) < 0 };
+        if unsafe { SetTimer(Some(hwnd), VOICE_KEY_TIMER, 15, None) } == 0 {
+            bail!("Could not register push-to-talk timer");
+        }
+        VOICE_KEY.set(Some(VoiceKey {
+            key,
+            pressed: false,
+            wait_for_release: pressed,
+        }));
+    }
+    Ok(())
+}
+
+fn poll_voice_key() {
+    let Some(mut binding) = VOICE_KEY.get() else {
+        return;
+    };
+    if SESSION_LOCKED.get() {
+        return;
+    }
+    let down = unsafe { GetAsyncKeyState(binding.key) < 0 };
+    if binding.wait_for_release {
+        binding.wait_for_release = down;
+    } else if down != binding.pressed {
+        binding.pressed = down;
+        send_voice_key(binding.key, down);
+    }
+    VOICE_KEY.set(Some(binding));
+}
+
+fn send_voice_key(key: i32, down: bool) {
+    PUMP.with(|pump| {
+        if let Some(pump) = pump.borrow().as_ref() {
+            pump.queue.send(Event::Reply(
+                json!({"kind":"voiceKey","key":key,"down":down}),
+            ));
+        }
+    });
 }
 
 /// Apply a 100%-opaque COMPLEXREGION (full window minus a single 1x1 bottom-right
@@ -179,6 +251,25 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+                WTS_SESSION_LOCK => {
+                    SESSION_LOCKED.set(true);
+                    if let Some(mut binding) = VOICE_KEY.get() {
+                        if binding.pressed {
+                            send_voice_key(binding.key, false);
+                        }
+                        binding.pressed = false;
+                        binding.wait_for_release = true;
+                        VOICE_KEY.set(Some(binding));
+                    }
+                }
+                WTS_SESSION_UNLOCK => SESSION_LOCKED.set(false),
+                _ => {}
+            },
+            WM_TIMER if wparam.0 == VOICE_KEY_TIMER => {
+                poll_voice_key();
+                return LRESULT(0);
+            }
             WM_APP => {
                 if let Some(pump) = PUMP.with(|p| p.borrow().clone()) {
                     pump.drain();
@@ -233,6 +324,7 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -464,6 +556,7 @@ pub fn run(
     let capture = sessions.clone();
     let origin = app.origin.clone();
     unsafe {
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut token = 0;
         view.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {

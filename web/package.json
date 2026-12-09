@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@livekit/protocol": "^1.54.2",
-    "@sapphi-red/web-noise-suppressor": "^0.4.1",
+    "@sapphi-red/web-noise-suppressor": "0.4.2",
     "hls.js": "^1.5.18",
     "livekit-client": "2.26.2",
     "lucide-react": "^0.460.0",

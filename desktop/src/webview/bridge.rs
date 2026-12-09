@@ -95,6 +95,21 @@ pub(super) fn dispatch(
         return;
     }
     let immediate = match call.method.as_str() {
+        "configureVoiceKey" => Some((|| {
+            let value = &call.params["key"];
+            let key = if value.is_null() {
+                None
+            } else {
+                Some(
+                    value
+                        .as_i64()
+                        .and_then(|key| i32::try_from(key).ok())
+                        .ok_or_else(|| anyhow::anyhow!("Invalid push-to-talk key"))?,
+                )
+            };
+            super::host::configure_voice_key(HWND(queue.hwnd as _), key)?;
+            Ok(Value::Null)
+        })()),
         "startLiveDanmaku" => {
             Some(danmaku.start(&call.params, queue.clone(), app.client.clone(), runtime))
         }

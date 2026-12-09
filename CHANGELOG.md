@@ -2,6 +2,15 @@
 
 All notable changes to **SyncStage 3D (Family-Cinema)** are documented in this file.
 
+## [5.0.2] - 2026-12-09
+
+### Desktop Voice
+
+- Added voice settings for microphone selection, input gain, voice activity threshold, push-to-talk, and noise suppression.
+- Added a microphone test with centered playback and before/after clips from the same recording.
+- Uses RNNoise for deep noise suppression. Direct and RNNoise modes use the same microphone capture settings. If RNNoise fails, the app reports the fallback to browser noise suppression.
+- Ordinary and spatial voice share a single playback path per participant.
+
 ## [5.0.1] - 2026-12-09
 
 ### Major Architecture Upgrade (Size Reduced to ~20.9% of Electron Baseline)

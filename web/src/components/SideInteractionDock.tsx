@@ -50,6 +50,12 @@ interface SideInteractionDockProps {
   onChangeDanmakuOpacity: (v: number) => void;
   voiceConnected: boolean;
   micEnabled: boolean;
+  micArmed: boolean;
+  pttMode: boolean;
+  pttKey: string;
+  deafened: boolean;
+  onToggleDeafen: () => void;
+  onVoiceSettings: () => void;
   onToggleMic: () => void;
   denoiseMode: DenoiseMode;
   denoiseStatus: string;
@@ -89,6 +95,12 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onChangeDanmakuOpacity,
   voiceConnected,
   micEnabled,
+  micArmed,
+  pttMode,
+  pttKey,
+  deafened,
+  onToggleDeafen,
+  onVoiceSettings,
   onToggleMic,
   denoiseMode,
   denoiseStatus,
@@ -535,6 +547,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 <button
                   type="button"
                   onClick={onToggleMic}
+                  disabled={pttMode || deafened}
+                  aria-pressed={micArmed && !deafened}
                   className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 font-semibold transition ${
                     micEnabled
                       ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
@@ -542,7 +556,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   }`}
                 >
                   {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                  {micEnabled ? '麦克风已开' : '点击开麦 (或按 V)'}
+                  {deafened ? '麦克风已关闭' : micEnabled ? '正在发话' : pttMode
+                    ? `按住 ${pttKey} 说话` : micArmed ? '麦克风待命 · 点击关闭' : '点击开麦'}
                 </button>
 
                 <button
@@ -565,13 +580,22 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               </div>
 
               <div>
+                <div className="mb-3 grid grid-cols-2 gap-2">
+                  <button type="button" aria-pressed={deafened} onClick={onToggleDeafen}
+                    className={`rounded-lg py-2 ${deafened ? 'bg-amber-900 text-amber-100' : 'bg-zinc-800'}`}>
+                    {deafened ? '恢复通话' : '暂停通话'}
+                  </button>
+                  <button type="button" onClick={onVoiceSettings} className="rounded-lg bg-zinc-800 py-2">
+                    语音设置
+                  </button>
+                </div>
                 <label className="block text-zinc-400 mb-1">实时语音降噪引擎</label>
                 <select
                   value={denoiseMode}
                   onChange={(e) => onSwitchDenoise(e.target.value as DenoiseMode)}
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-zinc-100"
                 >
-                  <option value="rnnoise">✨ AI 深度降噪 (RNNoise WASM · 过滤键盘/风扇)</option>
+                  <option value="rnnoise">RNNoise 深度降噪</option>
                   <option value="browser">🎙️ 浏览器标准降噪</option>
                   <option value="off">🎵 原声直通</option>
                 </select>

@@ -44,6 +44,13 @@ async function ready(url, child) {
   throw Error('Fixture startup timed out');
 }
 async function main() {
+  let foregroundHelper;
+  if (process.env.SYNCSTAGE_TEST_FOREGROUND) {
+    foregroundHelper = path.join(temp, 'VoiceForeground.exe');
+    const compiler = path.join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+    const compilation = launch(compiler, ['/nologo', '/out:' + foregroundHelper, path.join(__dirname, 'VoiceForeground.cs')]);
+    assert.equal((await once(compilation, 'exit'))[0], 0, 'Compile the foreground tester');
+  }
   const exe = path.join(root, 'desktop/target/release/SyncStage3D.exe');
   const size = fs.statSync(exe).size;
   assert.ok(size <= 8 * 1024 * 1024);
@@ -135,6 +142,22 @@ async function main() {
     clip,
   ]);
   assert.equal((await once(ffmpeg, 'exit'))[0], 0);
+  // A noise filter can suppress a periodic test tone entirely. Use spoken
+  // phrases to test voice preservation without accessing a microphone.
+  const speech = launch('ffmpeg', [
+    '-loglevel', 'error', '-f', 'lavfi', '-i',
+    'flite=text=Family Cinema. One two three. The microphone is clear.:voice=slt',
+    '-ar', '48000', '-ac', '1', path.join(dist, 'test-voice.wav'),
+  ]);
+  assert.equal((await once(speech, 'exit'))[0], 0, 'FFmpeg must support the flite speech fixture');
+  const captureMode = process.env.SYNCSTAGE_TEST_CAPTURE;
+  const fakeCapture = path.join(temp, 'capture-voice.wav');
+  if (captureMode) {
+    assert.ok(['before', 'after'].includes(captureMode), 'Choose a before or after capture probe');
+    const quiet = launch('ffmpeg', ['-loglevel', 'error', '-i', path.join(dist, 'test-voice.wav'),
+      '-af', 'volume=0.08', '-c:a', 'pcm_s16le', fakeCapture]);
+    assert.equal((await once(quiet, 'exit'))[0], 0);
+  }
   server.on('request', (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/watch') {
@@ -149,6 +172,20 @@ async function main() {
       }
       const line = url.searchParams.get('log');
       if (line) console.log(line);
+      if (url.searchParams.has('foreground')) {
+        const processName = process.env.SYNCSTAGE_TEST_FOREGROUND;
+        if (!processName) { res.writeHead(409).end('Foreground test is disabled'); return; }
+        const child = spawn(foregroundHelper, [processName], { windowsHide: true });
+        children.push(child);
+        let output = '';
+        child.stdout.on('data', text => { output += text; });
+        child.stderr.on('data', text => { output += text; });
+        child.on('error', error => res.writeHead(500).end(error.message));
+        child.on('close', code => {
+          if (!res.writableEnded) res.writeHead(code ? 500 : 200).end(output.trim());
+        });
+        return;
+      }
       if (url.searchParams.has('error'))
         complete.reject(Error(url.searchParams.get('error')));
       if (url.searchParams.has('done')) complete.resolve();
@@ -211,6 +248,8 @@ async function main() {
     worker,
     report: fixture.replace('127.0.0.1', 'localhost') + '/' + capability,
     peerToken: await token.toJwt(),
+    captureMode,
+    foreground: Boolean(process.env.SYNCSTAGE_TEST_FOREGROUND),
     bili: process.env.SYNCSTAGE_TEST_BILI || '',
     live: process.env.SYNCSTAGE_TEST_BILI_LIVE || '',
   };
@@ -249,7 +288,8 @@ async function main() {
     TEMP: temp,
     TMP: temp,
     WEBVIEW2_USER_DATA_FOLDER: path.join(temp, 'profile'),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--mute-audio --remote-debugging-port=' + debugPort,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--mute-audio --remote-debugging-port=' + debugPort +
+      (captureMode ? ' --use-fake-device-for-media-stream --use-file-for-fake-audio-capture="' + fakeCapture + '"' : ''),
   });
   const timer = setTimeout(
     () => complete.reject(Error('WebView2 test timed out')),

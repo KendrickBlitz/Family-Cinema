@@ -5,6 +5,8 @@ import { HostApprovalBar } from './components/HostApprovalBar';
 import { UpdateButton, UpdateModal } from './components/UpdateModal';
 import { Theater3DStage } from './components/Theater3DStage';
 import { SideInteractionDock } from './components/SideInteractionDock';
+import { VoiceSettingsDialog } from './components/VoiceSettingsDialog';
+import { virtualKey } from './utils/voiceInput';
 import { ObsScreenShareModal } from './components/ObsScreenShareModal';
 import { SecondaryPipOverlay, SecondaryVideoCanvas, type PipPlacement } from './components/SecondaryPipOverlay';
 import { CameraCropModal } from './components/CameraCropModal';
@@ -599,7 +601,51 @@ export default function App() {
 
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
-  const pttActiveRef = useRef(false);
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+
+  useEffect(() => {
+    const mode = voice.settings.mode;
+    if (!auth?.token || !voice.connected || voice.deafened || showVoiceSettings || mode === 'activity') return;
+    const desktop = window.syncstageDesktop;
+    const key = voice.settings.key;
+    const canSpeak = () => !document.querySelector('dialog[open]') &&
+      !document.activeElement?.closest('input, textarea, select, [contenteditable=true]');
+    const change = (down: boolean) => {
+      if (!down || (!voiceRef.current.manual && (!document.hasFocus() || canSpeak()))) {
+        voiceRef.current.setPtt(down);
+      }
+    };
+    if (mode === 'ptt' && desktop?.configureVoiceKey && desktop.onVoiceKey) {
+      const code = virtualKey(key);
+      let active = true;
+      const unsubscribe = desktop.onVoiceKey((received, down) => {
+        if (active && received === code) change(down);
+      });
+      void desktop.configureVoiceKey(code).catch(() => {
+        if (active) showToast('无法启用游戏内按键说话，请重新选择快捷键');
+      });
+      return () => {
+        active = false;
+        unsubscribe();
+        change(false);
+        void desktop.configureVoiceKey?.(null).catch(() => {});
+      };
+    }
+    const keydown = (event: KeyboardEvent) => {
+      if (!event.repeat && event.code === key && canSpeak()) change(true);
+    };
+    const keyup = (event: KeyboardEvent) => { if (event.code === key) change(false); };
+    const blur = () => change(false);
+    window.addEventListener('keydown', keydown);
+    window.addEventListener('keyup', keyup);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('keydown', keydown);
+      window.removeEventListener('keyup', keyup);
+      window.removeEventListener('blur', blur);
+      blur();
+    };
+  }, [auth?.token, showToast, showVoiceSettings, voice.connected, voice.deafened, voice.settings.key, voice.settings.mode]);
 
   useEffect(() => {
     if (!auth?.token || !socket) return;
@@ -617,13 +663,6 @@ export default function App() {
       '5': 'fireworks',
     };
 
-    const releasePtt = () => {
-      if (pttActiveRef.current) {
-        pttActiveRef.current = false;
-        voiceRef.current.setMicActive(false);
-      }
-    };
-
     const onKeyDown = (e: KeyboardEvent) => {
       if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
       if (reactionKeys[e.key]) {
@@ -632,27 +671,11 @@ export default function App() {
         toggleFullscreen();
       } else if (e.key.toLowerCase() === 'f') {
         setCameraMode((prev) => (prev === 'focus' ? 'seat' : 'focus'));
-      } else if (e.key.toLowerCase() === 'v' && !voiceRef.current.micEnabled) {
-        pttActiveRef.current = true;
-        voiceRef.current.setMicActive(true);
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'v') {
-        releasePtt();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', releasePtt);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', releasePtt);
-      releasePtt();
-    };
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [auth?.token, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
@@ -733,13 +756,21 @@ export default function App() {
   const updateDialog = showUpdate && update && (
     <UpdateModal update={update} onClose={() => setShowUpdate(false)} />
   );
+  const voiceSettingsDialog = showVoiceSettings && (
+    <VoiceSettingsDialog voice={voice} sharing={voice.isScreenSharing} onClose={() => setShowVoiceSettings(false)} />
+  );
 
   if (!auth) {
     return (
       <>
         {updateDialog}
+        {voiceSettingsDialog}
         <div>
           <JoinLobbyModal onAuthenticated={setAuth} />
+          <button type="button" onClick={() => setShowVoiceSettings(true)}
+            className="fixed left-4 top-4 z-[51] rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100">
+            语音设置
+          </button>
           {updateButton && <div className="fixed right-4 top-4 z-[51]"><UpdateButton {...updateButton} /></div>}
           {toastBanner && (
             <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
@@ -925,6 +956,12 @@ export default function App() {
           voiceConnected={voice.connected}
           micEnabled={voice.micEnabled}
           onToggleMic={voice.toggleMic}
+          micArmed={voice.settings.mode === 'ptt' || voice.manual}
+          pttMode={voice.settings.mode === 'ptt'}
+          pttKey={voice.settings.key.replace(/^(Key|Digit)/, '')}
+          deafened={voice.deafened}
+          onToggleDeafen={voice.toggleDeafen}
+          onVoiceSettings={() => setShowVoiceSettings(true)}
           denoiseMode={voice.denoiseMode}
           denoiseStatus={voice.denoiseStatus}
           onSwitchDenoise={voice.switchDenoiseMode}
@@ -949,5 +986,5 @@ export default function App() {
       </div>
     </div>
   );
-  return <>{updateDialog}{room}</>;
+  return <>{updateDialog}{voiceSettingsDialog}{room}</>;
 }
