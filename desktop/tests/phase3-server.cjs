@@ -310,6 +310,11 @@ async function approve(origin, host, name, accepted, avatar = { accessory: 'cap'
   return payload;
 }
 
+function directStreamContract(url) {
+  return { platform: 'Direct Stream', title: 'a b.mp4', isLive: false, originalUrl: url,
+    options: [{ id: 'direct_0', label: '直链原画 (MP4)', url, protocol: 'mp4' }] };
+}
+
 async function mediaContract(origin, hostAuth, viewerAuth, host, movies) {
   const get = api(origin, hostAuth.token);
   const viewer = api(origin, viewerAuth.token);
@@ -363,8 +368,10 @@ async function mediaContract(origin, hostAuth, viewerAuth, host, movies) {
 
   const url = fixture + '/media/a%20b.mp4';
   const direct = await (await get('/api/stream/resolve', { method: 'POST', ...json({ url }) })).json();
-  assert.deepEqual(direct, { platform: 'Direct Stream', title: 'a b.mp4', isLive: false, originalUrl: url,
-    options: [{ id: 'direct_0', label: '直链原画 (MP4)', url, protocol: 'mp4' }] });
+  const directReferer = new URL(url).origin + '/';
+  const expected = directStreamContract(url);
+  assert.deepEqual(direct, { ...expected, platformKey: 'direct', roomId: null, referer: directReferer,
+    options: [{ ...expected.options[0], qualityLabel: 'Source', lineName: '主线', referer: directReferer }] });
   const generic = await (await get('/api/stream/resolve', { method: 'POST', ...json({ url: fixture + '/watch' }) })).json();
   assert.ok(generic.options.some(o => o.url === fixture + '/clip.mp4'));
   const proxy = target => '/api/stream/proxy?' + new URLSearchParams({ url: target, referer });
@@ -605,12 +612,12 @@ async function compareNode(results, movies) {
     assert.deepEqual((await (await authorized('/api/sounds')).json()).sounds, results.assets);
     assert.deepEqual(await (await authorized('/api/stream/resolve', { method: 'POST', ...json({
       url: results.direct.originalUrl,
-    }) })).json(), results.direct);
+    }) })).json(), directStreamContract(results.direct.originalUrl));
     const extracted = await (await authorized('/api/stream/resolve', { method: 'POST', ...json({
       url: results.generic.originalUrl,
     }) })).json();
-    // yt-dlp randomizes the browser version across separate invocations.
-    const stableExtraction = result => ({ ...result, options: result.options.map(option => ({
+    // The desktop adds catalog fields, and yt-dlp randomizes the browser version.
+    const stableExtraction = ({ platformKey, roomId, options, ...result }) => ({ ...result, options: options.map(({ qualityLabel, lineName, ...option }) => ({
       ...option, userAgent: option.userAgent?.replace(/Chrome\/\d+\.\d+\.\d+\.\d+/, 'Chrome/<version>'),
     })) });
     assert.deepEqual(stableExtraction(extracted), stableExtraction(results.generic));
