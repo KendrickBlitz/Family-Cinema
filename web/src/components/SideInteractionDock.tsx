@@ -9,7 +9,8 @@ import {
   Upload,
   Volume2,
   VolumeX,
-  Sparkles,
+  Flag,
+  ChevronRight,
   UserMinus,
   MonitorUp,
   Radio,
@@ -18,11 +19,12 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type { NativeDanmakuControls } from '../hooks/useLiveDanmaku';
+import type { FavoriteTeam } from '../utils/favoriteTeams';
+import { THEATER_REACTION_SHORTCUTS } from '../types';
 import type {
   AuthUser,
   ChatMessageItem,
   DenoiseMode,
-  FanAvatar,
   RoomStateSnapshot,
   SoundCategory,
   SoundItem,
@@ -35,6 +37,11 @@ import {
 } from '../utils/e2eeCrypto';
 
 interface SideInteractionDockProps {
+  collapsed: boolean;
+  currentTeam?: FavoriteTeam;
+  onOpenTeamPicker: () => void;
+  showAvatarNames: boolean;
+  onToggleAvatarNames: (show: boolean) => void;
   serverUrl: string;
   token: string;
   e2eePassphrase: string;
@@ -80,6 +87,11 @@ interface SideInteractionDockProps {
 }
 
 export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
+  collapsed,
+  currentTeam,
+  onOpenTeamPicker,
+  showAvatarNames,
+  onToggleAvatarNames,
   serverUrl,
   token,
   e2eePassphrase,
@@ -346,7 +358,6 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   const members = roomState?.members || [];
-  const myMember = members.find((m) => m.userId === user.userId);
   const filteredSounds =
     sfxFilter === 'all' ? sounds : sounds.filter((s) => s.category === sfxFilter);
 
@@ -355,7 +366,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   return (
-    <aside className="flex flex-col w-full md:w-88 lg:w-96 h-full border-l border-zinc-800/90 bg-zinc-950/95 z-30">
+    <aside id="room-side-panel" aria-label="房间侧栏" hidden={collapsed}
+      className={collapsed ? 'hidden' : 'absolute inset-y-0 right-0 z-30 flex h-full w-full max-w-sm shrink-0 flex-col border-l border-zinc-800/90 bg-zinc-950 md:relative md:w-88 lg:w-96'}>
       <div className="grid grid-cols-4 border-b border-zinc-800 text-xs font-medium">
         <button
           type="button"
@@ -790,6 +802,17 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
         {activeTab === 'sfx' && (
           <div className="space-y-3 text-xs">
+            <section aria-label="表情快捷键" className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5">
+              <h3 className="font-semibold text-zinc-200">表情快捷键</h3>
+              <div className="flex flex-wrap gap-1.5">
+                {THEATER_REACTION_SHORTCUTS.map(({ key, type, label }) => (
+                  <button key={key} type="button" aria-keyshortcuts={key} onClick={() => triggerReaction(type)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-zinc-200 hover:bg-zinc-800">
+                    <kbd className="text-zinc-400">{key}</kbd>{label}
+                  </button>
+                ))}
+              </div>
+            </section>
             {/* 道具 & 1~5 快捷键音效独立音量调节条（默认柔和 35%，支持一键静音） */}
             <div className="rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2.5 space-y-1.5">
               <div className="flex items-center justify-between">
@@ -844,6 +867,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     ['throw_popcorn', '🍿', '撒爆米花'],
                     ['throw_slipper', '🩴', '飞拖鞋'],
                     ['throw_confetti', '🎊', '喷礼花'],
+                    ['throw_house', '🏠', '发送房子'],
                   ] as Array<[TheaterReactionType, string, string]>
                 ).map(([type, emoji, label]) => (
                   <button
@@ -1047,6 +1071,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
         {activeTab === 'seats' && (
           <div className="space-y-4 text-xs">
+            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-zinc-200">
+              头上显示昵称
+              <input type="checkbox" checked={showAvatarNames} onChange={(e) => onToggleAvatarNames(e.target.checked)} />
+            </label>
             <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 text-center">
               <div className="mx-auto mb-3 w-4/5 rounded-full bg-gradient-to-r from-sky-500/30 via-white/70 to-purple-500/30 py-1 text-[11px] font-bold text-zinc-950">
                 16:9 放映厅主巨幕方向
@@ -1087,46 +1115,20 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               <p className="text-[11px] text-zinc-400 mt-3">
                 点击空位即可换座（开启 3D 空间立体声后，左右邻座听感会随你的座位实时变化）
               </p>
+              <p className="mt-1 text-[11px] text-zinc-400">F 贴屏 · Shift+F 全屏 · 座位视角可拖动转头</p>
             </div>
 
-            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2">
-              <span className="font-semibold text-zinc-200 flex items-center gap-1">
-                <Sparkles className="w-3.5 h-3.5 text-purple-400" /> 局内实时更换队服/头饰
+            <button type="button" aria-label="局内更换主队" aria-haspopup="dialog" onClick={onOpenTeamPicker}
+              className="flex w-full items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-3 text-left text-zinc-100 hover:border-zinc-600 hover:bg-zinc-800">
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-zinc-950">
+                {currentTeam ? <img src={currentTeam.logoUrl} alt="" width={24} height={24} /> : <Flag className="h-4 w-4 text-zinc-400" />}
               </span>
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">外套颜色</span>
-                <div className="flex gap-1.5">
-                  {['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'].map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() =>
-                        socket?.emit('theater:update_avatar', { jacketColor: c } as Partial<FanAvatar>)
-                      }
-                      style={{ backgroundColor: c }}
-                      className="w-5 h-5 rounded-full border border-white/40"
-                    />
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">头饰切换</span>
-                <select
-                  value={myMember?.avatar.accessory || 'none'}
-                  onChange={(e) =>
-                    socket?.emit('theater:update_avatar', {
-                      accessory: e.target.value as FanAvatar['accessory'],
-                    })
-                  }
-                  className="rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-zinc-200"
-                >
-                  <option value="none">无头饰</option>
-                  <option value="cap">棒球帽</option>
-                  <option value="glasses">墨镜</option>
-                  <option value="headband">发带</option>
-                </select>
-              </div>
-            </div>
+              <span className="min-w-0 flex-1">
+                <span className="block font-semibold">局内更换主队</span>
+                <span className="mt-1 block truncate text-zinc-400">{currentTeam?.name || '未设置主队'}</span>
+              </span>
+              <ChevronRight className="h-4 w-4 shrink-0 text-zinc-400" />
+            </button>
           </div>
         )}
       </div>

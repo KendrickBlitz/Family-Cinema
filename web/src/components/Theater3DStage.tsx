@@ -1,12 +1,15 @@
 import type { DecodedScreen } from '../utils/webcodecsScreen';
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
+import type { Socket } from 'socket.io-client';
+import { animateAvatar, createAvatarModels, updateAvatarAppearance, updateAvatarName, type AvatarReaction } from '../utils/theaterAvatar';
 import {
   DEFAULT_SCREEN_TRANSFORM,
   getSeatPosition3D,
   type ChatMessageItem,
   type RoomStateSnapshot,
   type TheaterCameraMode,
+  type TheaterLook,
   type TheaterMember,
   type TheaterReactionEvent,
   type TheaterReactionType,
@@ -19,8 +22,12 @@ interface Theater3DStageProps {
   roomState: RoomStateSnapshot | null;
   members: TheaterMember[];
   myUserId: string;
+  socket: Socket | null;
   activeSpeakers: string[];
   cameraMode: TheaterCameraMode;
+  houseLightsOn: boolean;
+  onToggleHouseLights: () => void;
+  showAvatarNames: boolean;
   latestReaction: TheaterReactionEvent | null;
   latestMessage: ChatMessageItem | null;
   nativeDanmaku: ChatMessageItem[];
@@ -73,11 +80,12 @@ const THROWABLE_PROP_CONFIG: Partial<
   throw_popcorn: { emoji: '🍿', splatColor: '#fef08a', count: 9, scale: 0.5, spin: 11 },
   throw_slipper: { emoji: '🩴', splatColor: '#38bdf8', count: 4, scale: 0.72, spin: 14 },
   throw_confetti: { emoji: '🎊', splatColor: '#c084fc', count: 8, scale: 0.58, spin: 8 },
+  throw_house: { emoji: '🏠', splatColor: '#fbbf88', count: 4, scale: 0.78, spin: 3 },
 };
 
 interface ThrownProjectile {
-  sprite: THREE.Sprite;
-  material: THREE.SpriteMaterial;
+  object: THREE.Object3D;
+  spriteMaterial?: THREE.SpriteMaterial;
   start: THREE.Vector3;
   end: THREE.Vector3;
   arcHeight: number;
@@ -85,6 +93,23 @@ interface ThrownProjectile {
   flightMs: number;
   spinSpeed: number;
   splatColor: string;
+}
+
+function createHouseProp() {
+  const house = new THREE.Group();
+  const addPart = (geometry: THREE.BufferGeometry, color: number, x: number, y: number, z: number) => {
+    const part = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color }));
+    part.position.set(x, y, z);
+    house.add(part);
+  };
+  const roof = new THREE.Shape().moveTo(-0.47, 0.13).lineTo(0.47, 0.13).lineTo(0, 0.48).closePath();
+  addPart(new THREE.ExtrudeGeometry(roof, { depth: 0.76, bevelEnabled: false }), 0xd84c3f, 0, 0, -0.38);
+  addPart(new THREE.BoxGeometry(0.8, 0.55, 0.62), 0xffdc9f, 0, -0.145, 0);
+  addPart(new THREE.BoxGeometry(0.15, 0.28, 0.025), 0x793b27, 0, -0.27, 0.32);
+  for (const x of [-0.24, 0.24]) {
+    addPart(new THREE.BoxGeometry(0.15, 0.14, 0.025), 0x32708c, x, -0.09, 0.32);
+  }
+  return house;
 }
 
 interface ParticleBurst {
@@ -101,8 +126,12 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   roomState,
   members,
   myUserId,
+  socket,
   activeSpeakers,
   cameraMode,
+  houseLightsOn,
+  onToggleHouseLights,
+  showAvatarNames,
   latestReaction,
   latestMessage,
   nativeDanmaku,
@@ -119,11 +148,13 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const stateRef = useRef({
     activeVideoRef, decodedScreenRef,
-    onPickSeat,
+    onPickSeat, socket,
     members,
     myUserId,
     activeSpeakers,
     cameraMode,
+    houseLightsOn,
+    showAvatarNames,
     renderPaused,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
@@ -133,11 +164,13 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   });
   stateRef.current = {
     activeVideoRef, decodedScreenRef,
-    onPickSeat,
+    onPickSeat, socket,
     members,
     myUserId,
     activeSpeakers,
     cameraMode,
+    houseLightsOn,
+    showAvatarNames,
     renderPaused,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
@@ -147,7 +180,9 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   };
 
   const lookOffsetRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
-  const reactionMapRef = useRef<Map<string, { type: TheaterReactionType; until: number }>>(new Map());
+  const lookTimerRef = useRef<number | null>(null);
+  const remoteLookRef = useRef(new Map<string, TheaterLook>());
+  const reactionMapRef = useRef(new Map<string, AvatarReaction>());
   const pendingReactionsRef = useRef<TheaterReactionEvent[]>([]);
   const pendingDanmakuRef = useRef<ChatMessageItem[]>([]);
 
@@ -155,7 +190,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     if (!latestReaction || stateRef.current.renderPaused) return;
     reactionMapRef.current.set(latestReaction.userId, {
       type: latestReaction.type,
-      until: Date.now() + 2800,
+      startedAt: Date.now(),
     });
     pendingReactionsRef.current.push(latestReaction);
   }, [latestReaction]);
@@ -170,10 +205,42 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     pendingDanmakuRef.current.push(...nativeDanmaku);
   }, [nativeDanmaku]);
 
-  // 切换视角时重置转头偏移
+  function queueLook() {
+    if (lookTimerRef.current !== null) return;
+    lookTimerRef.current = window.setTimeout(() => {
+      lookTimerRef.current = null;
+      const connection = stateRef.current.socket;
+      if (!connection?.connected) return;
+      const { yaw, pitch } = lookOffsetRef.current;
+      connection.emit('theater:look', { yaw, pitch });
+    }, 100);
+  }
+
   useEffect(() => {
-    lookOffsetRef.current.yaw = 0;
-    lookOffsetRef.current.pitch = 0;
+    const updateLook = (look: TheaterLook & { userId: string }) => {
+      if (!look?.userId || !Number.isFinite(look.yaw) || !Number.isFinite(look.pitch) || !Number.isFinite(look.updatedAt)) return;
+      const previous = remoteLookRef.current.get(look.userId);
+      if (!previous || look.updatedAt >= previous.updatedAt) remoteLookRef.current.set(look.userId, look);
+    };
+    socket?.on('theater:look', updateLook);
+    socket?.on('connect', queueLook);
+    if (socket?.connected) queueLook();
+    return () => {
+      socket?.off('theater:look', updateLook);
+      socket?.off('connect', queueLook);
+      remoteLookRef.current.clear();
+      if (lookTimerRef.current !== null) window.clearTimeout(lookTimerRef.current);
+      lookTimerRef.current = null;
+    };
+  }, [socket]);
+
+  useEffect(() => {
+    const look = lookOffsetRef.current;
+    if (look.yaw || look.pitch) {
+      look.yaw = 0;
+      look.pitch = 0;
+      queueLook();
+    }
   }, [cameraMode]);
 
   useEffect(() => {
@@ -191,6 +258,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       60
     );
     camera.position.set(0, 1.8, 1.2);
+    camera.lookAt(0, 3.0, -8.8);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     // 上限 1.5x 避免 4K/200% 缩放屏渲染 4 倍像素挤占 GPU 投屏硬件编码带宽
@@ -237,7 +305,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     ceiling.position.set(0, 7.2, -1.5);
     const frontWall = new THREE.Mesh(new THREE.PlaneGeometry(15, 8), wallMat);
     frontWall.position.set(0, 3.4, -9.2);
-    scene.add(leftWall, rightWall, ceiling, frontWall);
+    const rearWall = frontWall.clone();
+    rearWall.rotation.y = Math.PI;
+    rearWall.position.z = 6.45;
+    scene.add(leftWall, rightWall, ceiling, frontWall, rearWall);
 
     for (let z = -7.5; z <= 4.5; z += 1.6) {
       const ribL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 6.2, 0.45), acousticRibMat);
@@ -326,7 +397,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     rightBounce.position.set(5.6, 3.2, -5.5);
     const centerBounce = new THREE.PointLight('#e2e8f0', 2.4, 15, 1.5);
     centerBounce.position.set(0, 4.4, -4.5);
-    scene.add(ambientLight, leftBounce, rightBounce, centerBounce);
+    const houseLights = new THREE.HemisphereLight('#fff0dc', '#9896aa', 0);
+    scene.add(ambientLight, leftBounce, rightBounce, centerBounce, houseLights);
 
     // ==================== 4. 21 张阶梯 VIP 电影院软包座椅 (可点击换座) ====================
     const seatMeshes: THREE.Object3D[] = [];
@@ -358,102 +430,18 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       seatMeshes.push(cushion, backrest);
     }
 
-    // ==================== 5. 动态好友 3D 卡通角色池 ====================
     const avatarsRoot = new THREE.Group();
     scene.add(avatarsRoot);
-
-    interface AvatarRig {
-      group: THREE.Group;
-      head: THREE.Mesh;
-      torsoMat: THREE.MeshStandardMaterial;
-      stickMat: THREE.MeshBasicMaterial;
-      leftStick: THREE.Mesh;
-      rightStick: THREE.Mesh;
-      speakHalo: THREE.Mesh;
-      capMesh: THREE.Mesh;
-      glassesMesh: THREE.Mesh;
-    }
-    const avatarRigs = new Map<string, AvatarRig>();
-
-    function getOrCreateRig(member: TheaterMember): AvatarRig {
-      let rig = avatarRigs.get(member.userId);
-      if (!rig) {
-        const group = new THREE.Group();
-
-        const torsoMat = new THREE.MeshStandardMaterial({
-          color: member.avatar.jacketColor,
-          roughness: 0.65,
-        });
-        const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.27, 0.56, 14), torsoMat);
-        torso.position.set(0, 0.22, 0.05);
-
-        const headMat = new THREE.MeshStandardMaterial({ color: '#f3d2b3', roughness: 0.6 });
-        const head = new THREE.Mesh(new THREE.SphereGeometry(0.21, 16, 16), headMat);
-        head.position.set(0, 0.68, 0.05);
-
-        // 棒球帽与墨镜可选配件
-        const capMesh = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.22, 0.22, 0.12, 14),
-          new THREE.MeshStandardMaterial({ color: '#111827' })
-        );
-        capMesh.position.set(0, 0.82, 0.04);
-
-        const glassesMesh = new THREE.Mesh(
-          new THREE.BoxGeometry(0.32, 0.08, 0.06),
-          new THREE.MeshBasicMaterial({ color: '#09090b' })
-        );
-        glassesMesh.position.set(0, 0.7, -0.15);
-
-        // 双手发光应援棒
-        const stickMat = new THREE.MeshBasicMaterial({ color: member.avatar.glowstickColor });
-        const stickGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.36, 8);
-        const leftStick = new THREE.Mesh(stickGeo, stickMat);
-        leftStick.position.set(-0.34, 0.45, -0.12);
-        const rightStick = new THREE.Mesh(stickGeo, stickMat);
-        rightStick.position.set(0.34, 0.45, -0.12);
-
-        // 说话翡翠绿底座光环
-        const haloGeo = new THREE.RingGeometry(0.42, 0.5, 24);
-        const haloMat = new THREE.MeshBasicMaterial({
-          color: '#10b981',
-          side: THREE.DoubleSide,
-          transparent: true,
-          opacity: 0.85,
-        });
-        const speakHalo = new THREE.Mesh(haloGeo, haloMat);
-        speakHalo.rotation.x = -Math.PI / 2;
-        speakHalo.position.set(0, -0.17, 0.02);
-        speakHalo.visible = false;
-
-        group.add(torso, head, capMesh, glassesMesh, leftStick, rightStick, speakHalo);
-        avatarsRoot.add(group);
-
-        rig = {
-          group,
-          head,
-          torsoMat,
-          stickMat,
-          leftStick,
-          rightStick,
-          speakHalo,
-          capMesh,
-          glassesMesh,
-        };
-        avatarRigs.set(member.userId, rig);
-      }
-
-      rig.torsoMat.color.set(member.avatar.jacketColor);
-      rig.stickMat.color.set(member.avatar.glowstickColor);
-      rig.capMesh.visible = member.avatar.accessory === 'cap' || member.avatar.accessory === 'headband';
-      rig.glassesMesh.visible = member.avatar.accessory === 'glasses';
-      return rig;
-    }
+    const avatarModels = createAvatarModels();
+    const avatarRigs = new Map<string, ReturnType<typeof avatarModels.create>>();
+    let avatarMembers: TheaterMember[] | null = null;
 
     // ==================== 6. 3D 烟花、纯享投掷物抛物线与座位头顶发光气泡 ====================
     const activeBursts: ParticleBurst[] = [];
     const activeBillboards: FloatingReactionBillboard[] = [];
     const activeProjectiles: ThrownProjectile[] = [];
     const emojiTexCache = new Map<string, THREE.CanvasTexture>();
+    let houseProp: THREE.Group | undefined;
 
     function getEmojiTexture(emoji: string): THREE.CanvasTexture {
       const existing = emojiTexCache.get(emoji);
@@ -478,16 +466,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const cfg = THROWABLE_PROP_CONFIG[ev.type];
       if (!cfg) return;
       const originSeat = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 0.9, 0.5];
-      const tex = getEmojiTexture(cfg.emoji);
+      const tex = ev.type === 'throw_house' ? undefined : getEmojiTexture(cfg.emoji);
       const now = Date.now();
 
       for (let i = 0; i < cfg.count; i++) {
-        const material = new THREE.SpriteMaterial({
+        const spriteMaterial = tex && new THREE.SpriteMaterial({
           map: tex,
           transparent: true,
           depthWrite: false,
         });
-        const sprite = new THREE.Sprite(material);
+        const object = spriteMaterial ? new THREE.Sprite(spriteMaterial) : (houseProp ??= createHouseProp()).clone();
         const start = new THREE.Vector3(
           originSeat[0] + (Math.random() - 0.5) * 0.45,
           originSeat[1] + 0.95 + Math.random() * 0.25,
@@ -498,17 +486,18 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           1.2 + Math.random() * 3.7,
           -8.62
         );
-        sprite.position.copy(start);
-        sprite.scale.set(cfg.scale, cfg.scale, 1);
-        scene.add(sprite);
+        object.position.copy(start);
+        object.scale.setScalar(cfg.scale);
+        object.visible = false;
+        scene.add(object);
 
         activeProjectiles.push({
-          sprite,
-          material,
+          object,
+          spriteMaterial,
           start,
           end,
           arcHeight: 1.4 + Math.random() * 1.4,
-          bornAt: now + i * 55,
+          bornAt: now + 150 + i * 55,
           flightMs: 560 + Math.random() * 240,
           spinSpeed: (Math.random() > 0.5 ? 1 : -1) * cfg.spin,
           splatColor: cfg.splatColor,
@@ -629,6 +618,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let pointerDownPos = { x: 0, y: 0 };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
       lookOffsetRef.current.dragging = true;
       lookOffsetRef.current.lastX = e.clientX;
       lookOffsetRef.current.lastY = e.clientY;
@@ -643,9 +633,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       lookOffsetRef.current.lastY = e.clientY;
       lookOffsetRef.current.yaw = Math.max(-1.3, Math.min(1.3, lookOffsetRef.current.yaw - dx * 0.0045));
       lookOffsetRef.current.pitch = Math.max(-0.55, Math.min(0.6, lookOffsetRef.current.pitch - dy * 0.004));
+      queueLook();
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      if (!lookOffsetRef.current.dragging) return;
       lookOffsetRef.current.dragging = false;
       const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (moved > 6) return;
@@ -663,9 +655,12 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       }
     };
 
+    const cancelLookDrag = () => { lookOffsetRef.current.dragging = false; };
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', cancelLookDrag);
+    window.addEventListener('blur', cancelLookDrag);
 
     const onResize = () => {
       if (!container) return;
@@ -715,7 +710,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const targetCamPos = new THREE.Vector3();
     const targetLookAt = new THREE.Vector3();
-    const currentLookAt = new THREE.Vector3(0, 3.0, -8.8);
+    const targetCamBasis = new THREE.Matrix4();
+    const targetCamRotation = new THREE.Quaternion();
+    const baseDir = new THREE.Vector3();
+    const lookRotation = new THREE.Euler(0, 0, 0, 'YXZ');
     let lastFrameTime = performance.now();
     let animId = 0;
 
@@ -727,6 +725,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       lastFrameTime = nowPerf;
       const nowMs = Date.now();
       const cur = stateRef.current;
+      houseLights.intensity = THREE.MathUtils.damp(houseLights.intensity, cur.houseLightsOn ? 1.9 : 0, 7, dt);
 
       // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
       const surface = cur.decodedScreenRef?.current;
@@ -951,71 +950,50 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       leftCurtain.position.x += (leftTargetX - leftCurtain.position.x) * 0.06;
       rightCurtain.position.x += (rightTargetX - rightCurtain.position.x) * 0.06;
 
-      // 同步所有在座好友的 3D 角色与动作
-      const activeIds = new Set(cur.members.map((m) => m.userId));
-      for (const [uid, rig] of avatarRigs.entries()) {
-        if (!activeIds.has(uid)) {
+      if (avatarMembers !== cur.members) {
+        avatarMembers = cur.members;
+        const seated = new Set(cur.members.filter((member) => member.seatId).map((member) => member.userId));
+        for (const [userId, rig] of avatarRigs) {
+          if (seated.has(userId)) continue;
           avatarsRoot.remove(rig.group);
-          avatarRigs.delete(uid);
+          rig.dispose();
+          avatarRigs.delete(userId);
+          reactionMapRef.current.delete(userId);
+        }
+        for (const userId of remoteLookRef.current.keys()) {
+          if (!seated.has(userId)) remoteLookRef.current.delete(userId);
         }
       }
 
-      for (const m of cur.members) {
-        if (!m.seatId) continue;
-        const rig = getOrCreateRig(m);
-        const [sx, sy, sz] = getSeatPosition3D(m.seatId);
-        // 第一人称座位视角时隐藏自己的头部躯干防穿模遮挡视线
-        rig.group.visible = !(cur.cameraMode === 'seat' && m.userId === cur.myUserId);
-
-        const react = reactionMapRef.current.get(m.userId);
-        const isReacting = Boolean(react && react.until > nowMs);
-        const rType = isReacting ? react!.type : null;
-        const jumpY =
-          rType === 'cheer' || rType === 'fireworks'
-            ? Math.abs(Math.sin(nowPerf * 0.016)) * 0.38
-            : rType === 'clap'
-            ? Math.abs(Math.sin(nowPerf * 0.012)) * 0.16
-            : 0;
-
-        rig.group.position.set(sx, sy + jumpY, sz);
-        rig.group.rotation.x = rType === 'oooh' ? -0.25 : 0;
-        rig.group.rotation.y = rType === 'nooo' ? Math.sin(nowPerf * 0.03) * 0.35 : 0;
-
-        const speaking = cur.activeSpeakers.includes(m.userId);
-        rig.speakHalo.visible = speaking;
-        rig.head.rotation.x = speaking ? Math.sin(nowPerf * 0.018) * 0.12 : 0;
-
-        if (rType === 'cheer' || rType === 'fireworks') {
-          const wave = Math.sin(nowPerf * 0.025) * 0.95;
-          rig.leftStick.rotation.z = 0.5 + wave;
-          rig.rightStick.rotation.z = -0.5 - wave;
-          rig.leftStick.position.set(-0.34, 0.78, -0.12);
-          rig.rightStick.position.set(0.34, 0.78, -0.12);
-        } else if (rType === 'clap') {
-          const clapX = 0.12 + Math.abs(Math.sin(nowPerf * 0.028)) * 0.22;
-          rig.leftStick.rotation.z = -0.35;
-          rig.rightStick.rotation.z = 0.35;
-          rig.leftStick.position.set(-clapX, 0.56, -0.22);
-          rig.rightStick.position.set(clapX, 0.56, -0.22);
-        } else if (rType === 'oooh') {
-          rig.leftStick.rotation.z = 1.1;
-          rig.rightStick.rotation.z = -1.1;
-          rig.leftStick.position.set(-0.38, 0.72, -0.05);
-          rig.rightStick.position.set(0.38, 0.72, -0.05);
-        } else if (rType === 'nooo') {
-          rig.leftStick.rotation.z = 2.4;
-          rig.rightStick.rotation.z = -2.4;
-          rig.leftStick.position.set(-0.36, 0.32, -0.15);
-          rig.rightStick.position.set(0.36, 0.32, -0.15);
-        } else {
-          rig.leftStick.rotation.z = 0.15;
-          rig.rightStick.rotation.z = -0.15;
-          rig.leftStick.position.set(-0.34, 0.42, -0.12);
-          rig.rightStick.position.set(0.34, 0.42, -0.12);
+      for (const member of cur.members) {
+        if (!member.seatId) continue;
+        let rig = avatarRigs.get(member.userId);
+        if (!rig) {
+          rig = avatarModels.create();
+          avatarRigs.set(member.userId, rig);
+          avatarsRoot.add(rig.group);
         }
+        updateAvatarAppearance(rig, member.avatar);
+        const [x, y, z] = getSeatPosition3D(member.seatId);
+        const mine = member.userId === cur.myUserId;
+        rig.group.visible = !(mine && cur.cameraMode === 'seat');
+        updateAvatarName(rig, member.nickname, cur.showAvatarNames && rig.group.visible);
+        rig.group.position.set(x, y, z);
+        rig.group.rotation.y = Math.atan2(x, z + 8.8);
+        const screenPitch = Math.atan2(3.05 - (y + 0.68), Math.hypot(x, z + 8.8));
+        const liveLook = remoteLookRef.current.get(member.userId);
+        const latestLook = liveLook && liveLook.updatedAt >= (member.look?.updatedAt ?? 0) ? liveLook : member.look;
+        const look = mine ? lookOffsetRef.current : latestLook;
+        let reaction = reactionMapRef.current.get(member.userId);
+        if (reaction && nowMs - reaction.startedAt > 2800) {
+          reactionMapRef.current.delete(member.userId);
+          reaction = undefined;
+        }
+        animateAvatar(rig, dt, nowMs, look?.yaw ?? 0, look?.pitch ?? 0, screenPitch,
+          cur.activeSpeakers.includes(member.userId), reaction);
       }
 
-      // 消费新触发的 1~5 快捷键与 6 款纯享投掷道具（3D 抛物线飞向银幕 + 撞屏飞溅）
+      // 消费新触发的快捷键和投掷道具，播放飞行与撞击效果。
       while (pendingReactionsRef.current.length > 0) {
         const ev = pendingReactionsRef.current.shift()!;
         const originSeat = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 1.0, 0];
@@ -1069,18 +1047,23 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         const p = activeProjectiles[i];
         const age = nowMs - p.bornAt;
         if (age < 0) {
-          p.sprite.visible = false;
+          p.object.visible = false;
           continue;
         }
-        p.sprite.visible = true;
+        p.object.visible = true;
         const t = Math.min(1, age / p.flightMs);
-        p.sprite.position.lerpVectors(p.start, p.end, t);
-        p.sprite.position.y += 4 * p.arcHeight * t * (1 - t);
-        p.material.rotation += p.spinSpeed * dt;
+        p.object.position.lerpVectors(p.start, p.end, t);
+        p.object.position.y += 4 * p.arcHeight * t * (1 - t);
+        if (p.spriteMaterial) {
+          p.spriteMaterial.rotation += p.spinSpeed * dt;
+        } else {
+          p.object.rotation.y += p.spinSpeed * dt;
+          p.object.rotation.z = Math.sin(t * Math.PI) * 0.3;
+        }
         if (t >= 1) {
           spawnBurst(p.end.clone(), p.splatColor, 18, false);
-          scene.remove(p.sprite);
-          p.material.dispose();
+          scene.remove(p.object);
+          p.spriteMaterial?.dispose();
           activeProjectiles.splice(i, 1);
         }
       }
@@ -1125,7 +1108,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         (b.points.material as THREE.PointsMaterial).opacity = 1 - age / b.ttlMs;
       }
 
-      // 相机三模式丝滑插值过渡
+      // 插值相机位姿。观众席正面与观影方向相反，旋转不会穿过零方向。
       const me = cur.members.find((m) => m.userId === cur.myUserId);
       const mySeatPos = me?.seatId ? getSeatPosition3D(me.seatId) : [0, 0.58, 0.35];
 
@@ -1135,21 +1118,32 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       } else if (cur.cameraMode === 'overview') {
         targetCamPos.set(6.4, 4.9, 5.2);
         targetLookAt.set(0, 2.0, -4.5);
+      } else if (cur.cameraMode === 'audience') {
+        targetCamPos.set(0, 2.26, -8.22);
+        targetLookAt.set(0, 1.18, 0.35);
       } else {
         targetCamPos.set(mySeatPos[0], mySeatPos[1] + 0.86, mySeatPos[2] + 0.08);
-        const baseDir = new THREE.Vector3(
+        baseDir.set(
           0 - mySeatPos[0],
           3.05 - (mySeatPos[1] + 0.86),
           -8.8 - mySeatPos[2]
         ).normalize();
-        const euler = new THREE.Euler(lookOffsetRef.current.pitch, lookOffsetRef.current.yaw, 0, 'YXZ');
-        baseDir.applyEuler(euler);
+        const { pitch, yaw } = lookOffsetRef.current;
+        baseDir.applyEuler(lookRotation.set(pitch, yaw, 0));
         targetLookAt.copy(targetCamPos).add(baseDir.multiplyScalar(8));
       }
 
-      camera.position.lerp(targetCamPos, 0.1);
-      currentLookAt.lerp(targetLookAt, 0.12);
-      camera.lookAt(currentLookAt);
+      const targetFov = cur.cameraMode === 'audience'
+        ? THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * Math.atan2(4.8, 6.2 * camera.aspect)), 56, 100)
+        : 56;
+      if (Math.abs(camera.fov - targetFov) > 0.01) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 9, dt);
+        camera.updateProjectionMatrix();
+      }
+      targetCamBasis.lookAt(targetCamPos, targetLookAt, camera.up);
+      targetCamRotation.setFromRotationMatrix(targetCamBasis);
+      camera.position.lerp(targetCamPos, 1 - Math.exp(-6.3 * dt));
+      camera.quaternion.slerp(targetCamRotation, 1 - Math.exp(-7.7 * dt));
 
       renderer.render(scene, camera);
     };
@@ -1173,10 +1167,19 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', cancelLookDrag);
+      window.removeEventListener('blur', cancelLookDrag);
       window.removeEventListener('resize', onResize);
+      for (const rig of avatarRigs.values()) rig.dispose();
+      avatarModels.dispose();
       for (const p of activeProjectiles) {
-        p.material.dispose();
+        p.spriteMaterial?.dispose();
       }
+      houseProp?.traverse((node) => {
+        if (!(node instanceof THREE.Mesh)) return;
+        node.geometry.dispose();
+        node.material.dispose();
+      });
       for (const tex of emojiTexCache.values()) {
         tex.dispose();
       }
@@ -1209,6 +1212,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           >
             {cameraMode === 'focus' ? '切回座位视角 (F)' : '满屏贴屏观影 (F)'}
           </button>
+          <button type="button" aria-pressed={cameraMode === 'audience'}
+            onClick={() => onChangeCameraMode(cameraMode === 'audience' ? 'seat' : 'audience')}
+            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700">
+            {cameraMode === 'audience' ? '座位视角' : '观众席正面'}
+          </button>
+          <button type="button" aria-pressed={houseLightsOn} onClick={onToggleHouseLights}
+            title={houseLightsOn ? '全房关灯' : '全房开灯'}
+            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700 aria-pressed:bg-amber-700">
+            {houseLightsOn ? '关灯' : '开灯'}
+          </button>
           <button
             type="button"
             onClick={onToggleFullscreen}
@@ -1219,16 +1232,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         </div>
       )}
 
-      {/* 底部快捷 1~5 影院氛围反应提示浮条 */}
-      <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full bg-zinc-950/80 border border-zinc-800/90 px-4 py-1.5 text-[11px] text-zinc-300 backdrop-blur">
-        <span>快捷键 (带音效):</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-amber-300">1 欢呼</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300">2 卧槽</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-emerald-300">3 666鼓掌</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-rose-300">4 飞番茄啪啪</span>
-        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-purple-300">5 绝杀烟花</span>
-        <span className="hidden md:inline text-zinc-500">| F 贴屏 · Shift+F 全屏 · 拖动转头</span>
-      </div>
     </div>
   );
 };

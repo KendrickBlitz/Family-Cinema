@@ -70,6 +70,7 @@ pub struct Session {
     pub socket: Option<Sid>,
     pub disconnected_at: Option<u64>,
     pub seat: Option<f64>,
+    pub look: Option<TheaterLook>,
     pub drift: f64,
     pub last_event: [u64; 3],
 }
@@ -106,6 +107,16 @@ pub struct Member {
     pub user: User,
     pub seat_id: Option<f64>,
     pub drift_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<TheaterLook>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TheaterLook {
+    pub yaw: f64,
+    pub pitch: f64,
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -146,6 +157,7 @@ pub struct RoomSnapshot {
     pub playback_rate: f64,
     pub target_live_latency_sec: f64,
     pub curtain_open: bool,
+    pub house_lights_on: bool,
     pub props_muted: bool,
     pub bgm_track: Value,
     pub server_now: u64,

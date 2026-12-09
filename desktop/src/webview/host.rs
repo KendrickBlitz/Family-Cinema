@@ -535,7 +535,7 @@ pub fn run(
     intercept_media(&view, app.clone())?;
     let script = include_str!("../../resources/preload.js").replace(
         "__SYNCSTAGE_SETTINGS__",
-        &json!({"origin":app.origin,"token":app.token,"mediaBase":app.media_base()}).to_string(),
+        &json!({"origin":app.origin,"token":app.token,"mediaBase":app.media_base(),"appVersion":env!("CARGO_PKG_VERSION")}).to_string(),
     );
     let script_view = view.clone();
     AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(

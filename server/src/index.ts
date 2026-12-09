@@ -894,6 +894,12 @@ async function main() {
       }
     });
 
+    socket.on('theater:look', (payload: { yaw: number; pitch: number }) => {
+      if (session.activeSocketId !== socket.id) return;
+      const look = roomStore.updateLook(session.userId, payload?.yaw, payload?.pitch);
+      if (look) socket.broadcast.emit('theater:look', { userId: session.userId, ...look });
+    });
+
     socket.on('theater:react', (payload: { type: TheaterReactionType }) => {
       const allowed: TheaterReactionType[] = [
         'cheer',
@@ -907,6 +913,7 @@ async function main() {
         'throw_popcorn',
         'throw_slipper',
         'throw_confetti',
+        'throw_house',
       ];
       if (!allowed.includes(payload?.type)) return;
       const snap = snapshotNow();
@@ -1029,6 +1036,12 @@ async function main() {
         startedAt: Date.now(),
       });
       io.emit('room:state', snapshotNow());
+    });
+
+    socket.on('theater:set_lights', (payload: { on: boolean }) => {
+      if (session.activeSocketId === socket.id && typeof payload?.on === 'boolean' && roomStore.setHouseLights(payload.on)) {
+        io.emit('room:state', snapshotNow());
+      }
     });
 
     socket.on('room:mute_props', (payload: { muted: boolean }) => {

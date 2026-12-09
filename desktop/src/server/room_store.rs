@@ -69,6 +69,7 @@ impl RoomStore {
                 playback_rate: 1.,
                 target_live_latency_sec: 8.,
                 curtain_open: true,
+                house_lights_on: false,
                 props_muted: false,
                 bgm_track: Value::Null,
                 server_now: 0,
@@ -132,6 +133,7 @@ impl RoomStore {
             socket: None,
             disconnected_at: None,
             seat: None,
+            look: None,
             drift: 0.,
             last_event: [0; 3],
             user: User {
@@ -234,6 +236,25 @@ impl RoomStore {
         };
         s.seat = Some(seat);
         true
+    }
+
+    pub fn update_look(&mut self, user: &str, socket: Sid, p: &Value) -> Option<TheaterLook> {
+        let yaw = p["yaw"].as_f64()?;
+        let pitch = p["pitch"].as_f64()?;
+        let time = now();
+        let s = self.sessions.iter_mut().find(|s| {
+            s.user.user_id == user && s.socket == Some(socket) && s.seat.is_some()
+        })?;
+        if s.look.is_some_and(|look| time.saturating_sub(look.updated_at) < 65) {
+            return None;
+        }
+        let look = TheaterLook {
+            yaw: yaw.clamp(-1.3, 1.3),
+            pitch: pitch.clamp(-0.55, 0.6),
+            updated_at: time,
+        };
+        s.look = Some(look);
+        Some(look)
     }
 
     pub fn update_avatar(&mut self, user: &str, patch: &Value) -> bool {
@@ -403,6 +424,16 @@ impl RoomStore {
         state.curtain_open = p["curtainOpen"].as_bool().unwrap_or(state.curtain_open);
     }
 
+    pub fn set_house_lights(&mut self, session: &str, socket: Sid, on: bool) -> bool {
+        if self.state.house_lights_on == on
+            || !self.sessions.iter().any(|s| s.session_id == session && s.socket == Some(socket))
+        {
+            return false;
+        }
+        self.state.house_lights_on = on;
+        true
+    }
+
     pub fn snapshot(&mut self, stats: (f64, usize)) -> RoomSnapshot {
         let time = now();
         self.prune(time);
@@ -417,6 +448,7 @@ impl RoomStore {
                 user: s.user.clone(),
                 seat_id: s.seat,
                 drift_ms: s.drift,
+                look: s.look,
             })
             .collect();
         state

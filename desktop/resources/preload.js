@@ -1,5 +1,5 @@
 (() => {
-  const { origin, token, mediaBase } = __SYNCSTAGE_SETTINGS__;
+  const { origin, token, mediaBase, appVersion } = __SYNCSTAGE_SETTINGS__;
   if (window !== window.top || location.origin !== origin || !['/', '/index.html'].includes(location.pathname)) return;
 
   const native = window.chrome.webview;
@@ -214,6 +214,7 @@
 
   Object.defineProperty(window, 'syncstageDesktop', { value: Object.freeze({
     isDesktop: true,
+    appVersion,
     windowsDisplayCapture: true,
     configureVoiceKey: key => invoke('configureVoiceKey', { key }),
     onVoiceKey: callback => subscribe('voiceKey', event => callback(event.key, event.down)),

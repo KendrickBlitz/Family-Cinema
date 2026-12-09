@@ -12,7 +12,8 @@ export type TheaterReactionType =
   | 'throw_rose'
   | 'throw_popcorn'
   | 'throw_slipper'
-  | 'throw_confetti';
+  | 'throw_confetti'
+  | 'throw_house';
 export type SoundCategory = 'meme' | 'cheer' | 'boo' | 'custom' | 'bgm';
 export type ScreenAspectMode = 'contain' | 'cover' | 'stretch' | '16:9' | '21:9' | '4:3';
 
@@ -35,6 +36,7 @@ export interface SecondaryPipConfig {
 }
 
 export interface FanAvatar {
+  teamId?: string | null;
   jacketColor: string;
   hairStyle: number;
   accessory: 'none' | 'cap' | 'glasses' | 'headband';
@@ -65,6 +67,12 @@ export interface ApprovedSession {
   disconnectedAt: number | null;
 }
 
+export interface TheaterLook {
+  yaw: number;
+  pitch: number;
+  updatedAt: number;
+}
+
 export interface TheaterMember {
   userId: string;
   nickname: string;
@@ -74,6 +82,7 @@ export interface TheaterMember {
   seatId: number | null;
   driftMs: number;
   avatar: FanAvatar;
+  look?: TheaterLook;
 }
 
 export interface SecondaryAudioStream {
@@ -119,6 +128,7 @@ export interface RoomStateSnapshot {
   playbackRate: number;
   targetLiveLatencySec: number;
   curtainOpen: boolean;
+  houseLightsOn: boolean;
   propsMuted: boolean;
   bgmTrack: {
     soundId: string;

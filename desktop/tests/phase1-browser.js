@@ -52,13 +52,18 @@
   }
   localStorage.setItem('syncstage_url_lan', f.room);
   localStorage.setItem('syncstage_active_slot', 'lan');
-  let chatPacket, mediaPacket;
+  let chatPacket, mediaPacket, playerPacket, lookPacket, lightsPacket, avatarPacket, roomSocketReady;
   const send = WebSocket.prototype.send;
   WebSocket.prototype.send = function (value) {
     if (typeof value === 'string' && value.startsWith('42[')) {
       const [event, data] = JSON.parse(value.slice(2));
+      if (event === 'sync:ping') roomSocketReady = true;
       if (event === 'chat:send') chatPacket = data;
       if (event === 'room:set_stream') mediaPacket = data;
+      if (event === 'player:control') playerPacket = data;
+      if (event === 'theater:look') lookPacket = data;
+      if (event === 'theater:set_lights') lightsPacket = data;
+      if (event === 'theater:update_avatar') avatarPacket = data;
     }
     return send.call(this, value);
   };
@@ -179,8 +184,21 @@
       'checkForUpdate', 'downloadAndInstallUpdate', 'onUpdateProgress',
       'configureVoiceKey', 'onVoiceKey',
     ];
-    check(api.windowsDisplayCapture && Object.keys(api).length === methods.length + 2 &&
+    check(api.windowsDisplayCapture && /^\d+\.\d+\.\d+$/.test(api.appVersion) && Object.keys(api).length === methods.length + 3 &&
       methods.every(name => typeof api[name] === 'function'), 'Desktop API shape');
+    const version = await until(() => document.querySelector(`[aria-label="当前版本 ${api.appVersion}"]`), 'Lobby version from the desktop host');
+    const badge = version.getBoundingClientRect();
+    check(version.textContent.trim() === 'v' + api.appVersion && badge.width > 0 && badge.height > 0 &&
+      innerWidth - badge.right >= 0 && innerWidth - badge.right <= 24 && innerHeight - badge.bottom >= 0 && innerHeight - badge.bottom <= 24,
+      'Version badge is in the bottom-right corner of the lobby');
+    version.style.pointerEvents = 'auto';
+    try {
+      check(version.contains(document.elementFromPoint(badge.left + badge.width / 2, badge.top + badge.height / 2)),
+        'Lobby overlay does not cover the version badge');
+    } finally {
+      version.style.removeProperty('pointer-events');
+    }
+    await log('PASS lobby version is visible at the bottom right');
     const [sources, prep, start, stop, status, embeddedStart, embeddedStop] = await Promise.all([
       api.listCaptureSources(), api.prepareCapture({sourceId:null, audioMode:'none'}),
       api.startWasapiCapture({mode:'window',sourceId:null}), api.stopWasapiCapture(),
@@ -263,16 +281,17 @@
   }
 
   async function join() {
-    (await until(() => button('房主口令开房'), 'lobby')).click();
-    await sleep(100);
-    fill(input('房主昵称'), 'Phase 1 host');
-    fill(input('本机开服将自动填入'), f.password);
-    fill(input('与好友约定') || input('选填'), key);
-    (
-      await until(() => button('以房主身份开启放映厅'), 'reachable room')
-    ).click();
+    (await until(() => button('创建房间'), 'lobby')).click();
+    document.querySelector('.lobby-choices label:last-child input').click();
+    const form = await until(() => document.querySelector('form[aria-label="创建房间"] #lobby-address')?.form, 'Cloud host form');
+    fill(form.querySelector('#lobby-address'), f.room);
+    fill(form.querySelector('#lobby-nickname'), 'Phase 1 host');
+    fill(form.querySelector('#lobby-password'), f.password);
+    fill(form.querySelector('#lobby-passphrase'), key);
+    await until(() => form.querySelector('[data-health="ok"]'), 'Reachable cloud server');
+    form.querySelector('button[type="submit"]').click();
     const el = await until(
-      () => document.querySelector('main canvas'),
+      () => document.querySelector('main:not(.lobby-home__content) canvas'),
       '3D theater'
     );
     const main = el.closest('main');
@@ -283,6 +302,7 @@
       '3D renderer'
     );
     const chat = await until(() => input('加密聊天'), 'encrypted chat');
+    await until(() => roomSocketReady, 'authenticated room socket');
     fill(chat, 'phase1-danmaku');
     chat.form.requestSubmit();
     await until(
@@ -297,6 +317,233 @@
     await log(
       'PASS external room, WebGL theater, encrypted chat and danmaku round trip'
     );
+  }
+
+  async function testLobbyControls() {
+    const host = await until(() => document.querySelector('form[aria-label="创建房间"]'), 'Default host form');
+    check(host.querySelectorAll('button[type="submit"]').length === 1 && !host.querySelector('#lobby-address'),
+      'Local create has one main action and no server address field');
+    check(document.querySelector('.lobby-ascii-wordmark') && !document.querySelector('.lobby-footer'),
+      'The default lobby uses the SyncStage wordmark without a team footer');
+    const voiceEntries = [...document.querySelectorAll('.lobby-home button')].filter(button => button.textContent.includes('语音设置'));
+    check(voiceEntries.length === 1 && voiceEntries[0].matches('.lobby-screen__voice'), 'Only the voice settings card opens the lobby voice settings');
+    document.querySelector('button[aria-label="设置"]').click();
+    const settings = await until(() => document.querySelector('dialog[aria-labelledby="lobby-settings-title"][open]'), 'Settings dialog');
+    check(settings.textContent.includes('外观') && settings.textContent.includes('检查更新'), 'Appearance and update settings are reachable');
+    settings.querySelector('button[aria-label="关闭设置"]').click();
+
+    button('加入房间').click();
+    const guest = await until(() => document.querySelector('form[aria-label="加入房间"]'), 'Join form');
+    fill(guest.querySelector('#lobby-address'), f.room + '/#e2ee=' + encodeURIComponent(key));
+    fill(guest.querySelector('#lobby-nickname'), 'Phase 1 guest');
+    const request = guest.querySelector('button[type="submit"]');
+    await until(() => guest.querySelector('[data-health="ok"]'), 'Reachable guest server');
+    check(guest.querySelector('#lobby-address').value === f.room + '/' && guest.querySelector('#lobby-passphrase').value === key,
+      'Invitation address and secret are separated');
+    request.click();
+    const cancel = await until(() => guest.textContent.includes('正在等待房主同意') && button('取消请求'), 'Guest reaches the approval queue');
+    cancel.click();
+    await until(() => guest.textContent.includes('已取消请求'), 'Guest cancels the request');
+    check(guest.querySelector('#lobby-nickname').value === 'Phase 1 guest', 'Guest draft survives cancellation');
+    button('创建房间').click();
+    await log('PASS lobby actions, appearance and update entries, pasted invite, guest queue and cancellation');
+  }
+
+  async function selectFavoriteTeam() {
+    const picker = await until(() => document.querySelector('button[aria-label="选择主队"]'), 'Favorite team in the lobby');
+    check(picker.getBoundingClientRect().left > window.innerWidth / 2, 'Favorite team picker is on the right');
+    picker.click();
+    const dialog = await until(() => document.querySelector('dialog[aria-labelledby="favorite-team-title"][open]'), 'Favorite team dialog');
+    check(dialog.querySelectorAll('button[aria-pressed]').length === 27, 'HLTV top 25 plus TYLOO and Lynn Vision');
+    await until(() => [...dialog.querySelectorAll('img')].every(img => img.naturalWidth > 0), 'The 27 bundled logo images load');
+    fill(dialog.querySelector('input[type=search]'), 'Tyloo');
+    const team = await until(() => {
+      const options = dialog.querySelectorAll('button[aria-pressed]');
+      return options.length === 1 && options[0].textContent.trim() === 'TYLOO' && options[0];
+    }, 'Search filters the team list to TYLOO');
+    team.click();
+    await until(() => !dialog.isConnected && picker.textContent.includes('TYLOO'), 'Selected team is displayed in the lobby');
+    check(localStorage.getItem('syncstage_favorite_team') === 'tyloo', 'Selected team is persisted');
+    await until(() => document.querySelector('.lobby-team-theme[data-themed="true"] pre')?.textContent.trim(),
+      'The selected team logo is rendered as ASCII in the lobby');
+    check(!document.querySelector('.lobby-ascii-wordmark'), 'A selected team replaces the default ASCII wordmark');
+
+    const nativeFetch = window.fetch;
+    let sent, accepted;
+    window.fetch = async (url, init) => {
+      const response = await nativeFetch(url, init);
+      if (typeof url === 'string' && url.endsWith('/api/auth/host')) {
+        sent = JSON.parse(init.body).avatar;
+        accepted = (await response.clone().json()).user?.avatar;
+      }
+      return response;
+    };
+    try {
+      await join();
+      for (const avatar of [sent, accepted]) {
+        check(avatar?.teamId === 'tyloo' && avatar.accessory === 'cap' && avatar.jacketColor === '#9e252d' && avatar.glowstickColor === '#f04136',
+          'Team ID, jersey, cap and glowsticks survive host authentication');
+      }
+      await log('PASS 27 offline team logos, selection, persistence and favorite team on the room avatar');
+    } finally {
+      window.fetch = nativeFetch;
+    }
+  }
+
+  async function changeRoomTeam() {
+    const panel = document.querySelector('#room-side-panel');
+    [...panel.querySelectorAll('button')].find(el => el.textContent.trim() === '选座').click();
+    const picker = await until(() => panel.querySelector('button[aria-label="局内更换主队"]'), 'Room team picker in seats tab');
+    check(picker.textContent.includes('TYLOO'), 'Sidebar shows the actual room team');
+    picker.click();
+    let dialog = await until(() => document.querySelector('dialog[aria-labelledby="favorite-team-title"][open]'), 'Room team dialog');
+    check(dialog.querySelector('button[aria-pressed="true"]')?.textContent.includes('TYLOO'), 'Current room team is preselected');
+    button('不设置主队').click();
+    await until(() => picker.textContent.includes('未设置主队'), 'Removing the team updates the room avatar');
+    check(avatarPacket?.teamId === null && avatarPacket.jacketColor === '#3b82f6' && avatarPacket.glowstickColor === '#22d3ee' && avatarPacket.accessory === 'none',
+      'Removing the team restores the casual outfit');
+
+    picker.click();
+    dialog = await until(() => document.querySelector('dialog[aria-labelledby="favorite-team-title"][open]'), 'Reopen the room team dialog');
+    [...dialog.querySelectorAll('button[aria-pressed]')].find(el => el.textContent.trim() === 'Lynn Vision').click();
+    await until(() => picker.textContent.includes('Lynn Vision'), 'The newly selected team is reflected by the room');
+    check(avatarPacket?.teamId === 'lynn-vision' && avatarPacket.jacketColor === '#453220' && avatarPacket.glowstickColor === '#e1a942' && avatarPacket.accessory === 'cap',
+      'The jersey, cap and glowsticks change in the same room event');
+    check(localStorage.getItem('syncstage_favorite_team') === 'lynn-vision', 'Changing teams in a room updates the remembered preference');
+    await log('PASS room team switching, synchronized outfit and restoration of the casual avatar');
+  }
+
+  async function roomUi() {
+    const panel = document.querySelector('#room-side-panel');
+    const stage = document.querySelector('main');
+    const originalWidth = stage.clientWidth;
+    const toggle = document.querySelector('button[aria-controls="room-side-panel"]');
+    check(toggle.getAttribute('aria-expanded') === 'true' && !panel.hidden, 'Sidebar starts open');
+    toggle.click();
+    await until(() => panel.hidden && toggle.getAttribute('aria-expanded') === 'false', 'Sidebar collapsed');
+    if (innerWidth >= 768) check(stage.clientWidth > originalWidth, 'Collapsed sidebar gives space back to the stage');
+    toggle.click();
+    await until(() => !panel.hidden && toggle.getAttribute('aria-expanded') === 'true', 'Sidebar reopened');
+
+    const knockButton = button('敲门审核');
+    knockButton.click();
+    const review = await until(() => document.querySelector('#room-knock-review'), 'Knock review');
+    const rect = review.getBoundingClientRect();
+    const y = Math.max(rect.top + 2, panel.getBoundingClientRect().top + 2);
+    check(rect.right <= innerWidth && y < rect.bottom && review.contains(document.elementFromPoint(rect.right - 12, y)),
+      'Knock review paints above the open sidebar');
+    knockButton.click();
+
+    const writeText = navigator.clipboard.writeText;
+    let invite;
+    navigator.clipboard.writeText = async (text) => { invite = text; };
+    try {
+      button('分享链接').click();
+      await until(() => invite, 'Copied invite in the test clipboard');
+      check(new URL(invite).hash === '#e2ee=' + key, 'Share link carries the encrypted room key');
+    } finally {
+      navigator.clipboard.writeText = writeText;
+    }
+
+    const share = [...document.querySelectorAll('header button')].find(el => el.textContent.trim() === '投屏');
+    check(share, 'Screen share button label');
+    share.click();
+    const heading = await until(() => [...document.querySelectorAll('h2')].find(el => el.textContent.includes('投屏导播台')), 'Screen sharing dialog');
+    check(!heading.textContent.includes('OBS'), 'Screen sharing dialog title');
+    [...heading.closest('.max-w-3xl').querySelectorAll('button')].find(el => el.textContent.trim() === '关闭').click();
+    check(!document.body.innerText.split('\n').some(line => line.trim() === 'v' + window.syncstageDesktop.appVersion),
+      'The desktop version is not displayed in the theater');
+
+    button('道具音效').click();
+    (await until(() => button('发送房子'), 'House prop')).click();
+    await until(() => document.body.innerText.includes('发送了小房子'), 'House prop server broadcast');
+    await log('PASS sidebar toggle, knock layer, share link, screen share label, desktop version and house reaction');
+  }
+
+  async function testAvatarLook() {
+    const stage = document.querySelector('main canvas');
+    const rect = stage.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const drag = (dx, dy) => {
+      stage.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: centerX, clientY: centerY, bubbles: true }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX: centerX + dx, clientY: centerY + dy }));
+      window.dispatchEvent(new PointerEvent('pointerup', { clientX: centerX + dx, clientY: centerY + dy }));
+    };
+    drag(-100, -80);
+    await until(() => lookPacket?.yaw > 0.4 && lookPacket.pitch > 0.30, 'Turning left and looking up sends both axes');
+    drag(200, 160);
+    await until(() => lookPacket?.yaw < -0.4 && lookPacket.pitch < -0.30, 'Turning right and looking down sends both axes');
+    button('贴屏 (F)').click();
+    await until(() => lookPacket?.yaw === 0 && lookPacket.pitch === 0, 'Changing camera mode recenters the avatar');
+    button('座位视角').click();
+    await log('PASS avatar look sends horizontal and vertical motion and resets on camera change');
+  }
+
+  async function testAudienceView() {
+    const stage = document.querySelector('main');
+    const shortcuts = document.querySelector('#room-side-panel [aria-label="表情快捷键"]');
+    check(shortcuts?.querySelectorAll('button[aria-keyshortcuts]').length === 5 && !stage.querySelector('kbd'),
+      'All five shortcuts live inside the props tab');
+    const gl = stage.querySelector('canvas').getContext('webgl2');
+    const brightness = async () => {
+      const w = Math.floor(gl.drawingBufferWidth * 0.5);
+      const h = Math.floor(gl.drawingBufferHeight * 0.33);
+      const data = new Uint8Array(w * h * 4);
+      for (let i = 0; i < 12; i++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        gl.readPixels(Math.floor(gl.drawingBufferWidth * 0.25), Math.floor(gl.drawingBufferHeight * 0.18),
+          w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        if (data[3] === 0) continue;
+        let sum = 0;
+        for (let j = 0; j < data.length; j += 4) sum += data[j] + data[j + 1] + data[j + 2];
+        return sum / (w * h * 3);
+      }
+      throw Error('No readable rendered stage pixels');
+    };
+    await sleep(800);
+    const normal = await brightness();
+    const audience = button('观众席正面');
+    audience.click();
+    await until(() => audience.getAttribute('aria-pressed') === 'true', 'Front audience view selected');
+    await sleep(850);
+    const dark = await brightness();
+    check(Math.abs(dark - normal) > 1, 'Audience mode changes the 3D camera frame');
+    button('开灯').click();
+    const lightOff = await until(() => button('关灯'), 'House lights turned on');
+    check(lightsPacket?.on === true, 'Turning on house lights sends a room event');
+    await sleep(850);
+    const bright = await brightness();
+    check(bright > dark + 12, 'House lights visibly brighten the audience');
+    lightOff.click();
+    await until(() => button('开灯'), 'House lights turned off');
+    check(lightsPacket?.on === false, 'Turning off house lights sends a room event');
+    await sleep(850);
+    const restored = await brightness();
+    check(Math.abs(restored - dark) < 6, 'Turning the house lights off restores the audience lighting');
+
+    const seatTab = [...document.querySelectorAll('#room-side-panel button')].find(el => el.textContent.trim() === '选座');
+    seatTab.click();
+    const names = await until(() => [...document.querySelectorAll('#room-side-panel label')]
+      .find(el => el.textContent.trim() === '头上显示昵称')?.querySelector('input'), 'Nickname checkbox in the seats tab');
+    check(!names.checked, 'Nickname labels are off by default');
+    const fill = CanvasRenderingContext2D.prototype.fillText;
+    let nameRendered = false;
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+      if (text === 'Phase 1 host') nameRendered = true;
+      return fill.call(this, text, ...args);
+    };
+    try {
+      names.click();
+      await until(() => names.checked && nameRendered, 'Audience avatar nickname texture rendered');
+      check(localStorage.getItem('syncstage_avatar_names') === 'true', 'Nickname visibility is saved on this client');
+      names.click();
+      await until(() => !names.checked, 'Nickname labels can be hidden');
+    } finally {
+      CanvasRenderingContext2D.prototype.fillText = fill;
+    }
+    button('座位视角').click();
+    await log(`PASS audience view, props shortcuts, optional nicknames and server-synchronized lights (${dark.toFixed(1)} → ${bright.toFixed(1)} → ${restored.toFixed(1)})`);
   }
 
   async function playback(bili) {
@@ -325,6 +572,7 @@
     } else {
       fill(field, f.fixture + '/clip.mp4');
       fill(input('留空则不注入'), f.upstreamReferer);
+      fill(input('留空关闭副路'), f.fixture + '/clip.mp4?ui-secondary=1');
     }
     button('全员加密切换并同步').click();
     await until(
@@ -357,6 +605,20 @@
         ? 'PASS Bilibili native resolve, CDN playback and synchronized DASH audio'
         : 'PASS encrypted media envelope and direct playback'
     );
+  }
+
+  async function stopPlayback() {
+    const [primary, , secondary] = document.querySelectorAll('main video');
+    await until(() => secondary.src.includes('ui-secondary=1'), 'Secondary source attached');
+    button('多源加密选流').click();
+    (await until(() => button('停止播放'), 'Stop playback in media picker')).click();
+    await until(() => !primary.hasAttribute('src') && !secondary.hasAttribute('src') && primary.paused && secondary.paused,
+      'Both media sources are unloaded when stopped');
+    check(playerPacket?.isPlaying === false && playerPacket.mediaTime === 0 && playerPacket.curtainOpen === false,
+      'Stop resets playback and closes the curtain for the room');
+    check(mediaPacket?.streamUrl === '' && mediaPacket.encryptedMediaEnvelope.startsWith('e2ee:v1:'),
+      'Stop uses the encrypted room protocol');
+    await log('PASS playback stop clears both encrypted sources');
   }
 
   async function voice() {
@@ -708,6 +970,9 @@
     }
     const reload = sessionStorage.getItem('fixture-check-denoise-reload');
     if (reload) {
+      await until(() => document.querySelector('button[aria-label="选择主队"]')?.textContent.includes('Lynn Vision'), 'The room team survives a renderer reload');
+      await until(() => document.querySelector('.lobby-team-theme[data-themed="true"] pre')?.textContent.trim(),
+        'The saved team background returns after reload');
       (await until(() => button('语音设置'), 'lobby voice settings after reload')).click();
       const saved = await until(() => [...document.querySelectorAll('dialog[open] select')]
         .find(select => select.querySelector('option[value=rnnoise]')), 'saved denoise control');
@@ -738,8 +1003,14 @@
       return;
     }
     await relay();
-    await join();
+    await testLobbyControls();
+    await selectFavoriteTeam();
+    await changeRoomTeam();
+    await roomUi();
+    await testAvatarLook();
+    await testAudienceView();
     await playback();
+    await stopPlayback();
     await voice();
     await noiseComparison();
     if (f.bili) await playback(f.bili);

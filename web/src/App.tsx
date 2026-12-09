@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { JoinLobbyModal } from './components/JoinLobbyModal';
+import { FavoriteTeamDialog } from './components/FavoriteTeamDialog';
 import { HostApprovalBar } from './components/HostApprovalBar';
-import { UpdateButton, UpdateModal } from './components/UpdateModal';
+import { UpdateModal } from './components/UpdateModal';
 import { Theater3DStage } from './components/Theater3DStage';
 import { SideInteractionDock } from './components/SideInteractionDock';
 import { VoiceSettingsDialog } from './components/VoiceSettingsDialog';
@@ -16,6 +17,7 @@ import { useRoomStreamSelection } from './hooks/useRoomStreamSelection';
 import { useSyncPlayer } from './hooks/useSyncPlayer';
 import { useVoiceAndScreen } from './hooks/useVoiceAndScreen';
 import { runVisualAutoAlign } from './utils/autoAlign';
+import { applyFavoriteTeam, findFavoriteTeam, loadFavoriteTeam, rememberFavoriteTeam } from './utils/favoriteTeams';
 import {
   base64ToArrayBuffer,
   decryptBinaryBuffer,
@@ -23,6 +25,7 @@ import {
 } from './utils/e2eeCrypto';
 import {
   DEFAULT_SCREEN_TRANSFORM,
+  THEATER_REACTION_SHORTCUTS,
   type SecondaryPipConfig,
   type StageLayoutMode,
   type AuthSessionBundle,
@@ -41,6 +44,8 @@ import {
 
 export default function App() {
   const [auth, setAuth] = useState<AuthSessionBundle | null>(null);
+  const [favoriteTeam, setFavoriteTeam] = useState(loadFavoriteTeam);
+  const [showFavoriteTeam, setShowFavoriteTeam] = useState(false);
   const [socket, setSocket] = useState<Socket | null>(null);
   const [rawRoomState, setRawRoomState] = useState<RoomStateSnapshot | null>(null);
   const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
@@ -57,6 +62,15 @@ export default function App() {
   const updateCheck = useRef<Promise<DesktopUpdateCheck> | null>(null);
 
   const [cameraMode, setCameraMode] = useState<TheaterCameraMode>('seat');
+  const [showAvatarNames, setShowAvatarNames] = useState(() => {
+    try { return localStorage.getItem('syncstage_avatar_names') === 'true'; }
+    catch { return false; }
+  });
+  const toggleAvatarNames = (show: boolean) => {
+    setShowAvatarNames(show);
+    try { localStorage.setItem('syncstage_avatar_names', String(show)); } catch {}
+  };
+  const [sidePanelOpen, setSidePanelOpen] = useState(true);
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
   const [danmakuOpacity, setDanmakuOpacity] = useState(0.9);
   const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
@@ -136,6 +150,19 @@ export default function App() {
       setToastBanner((prev) => (prev === msg ? null : prev));
     }, 3400);
   }, []);
+
+  const houseLightsOn = rawRoomState?.houseLightsOn === true;
+  const toggleHouseLights = () => {
+    if (!socket?.connected || !rawRoomState) {
+      showToast('房间尚未连接，请稍后再试');
+      return;
+    }
+    if (typeof rawRoomState.houseLightsOn !== 'boolean') {
+      showToast('当前房间服务需要升级才能同步灯光');
+      return;
+    }
+    socket.emit('theater:set_lights', { on: !houseLightsOn });
+  };
 
   const checkForUpdate = useCallback(async (manual = false) => {
     const check = window.syncstageDesktop?.checkForUpdate;
@@ -444,7 +471,7 @@ export default function App() {
 
     sock.on('theater:reaction', (ev: TheaterReactionEvent) => {
       setLatestReaction(ev);
-      // 1~5 快捷键与 6 款纯享投掷道具均采用 0.7~1.1 秒简短纯拟声音效（零 BGM、不拖沓）
+      // 快捷键和投掷道具使用简短音效。
       const sfxMap: Record<TheaterReactionType, { file: string; label: string }> = {
         cheer: { file: '/uploads/sounds/sfx_key_cheer.mp3', label: '🎉 欢呼!' },
         oooh: { file: '/uploads/sounds/sfx_key_oooh.mp3', label: '😱 卧槽?!' },
@@ -457,6 +484,7 @@ export default function App() {
         throw_popcorn: { file: '/uploads/sounds/sfx_throw_popcorn.mp3', label: '🍿 撒出了爆米花' },
         throw_slipper: { file: '/uploads/sounds/sfx_throw_slipper.mp3', label: '🩴 甩出了拖鞋' },
         throw_confetti: { file: '/uploads/sounds/sfx_throw_confetti.mp3', label: '🎊 喷出了彩纸礼花' },
+        throw_house: { file: '/uploads/sounds/sfx_throw_slipper.mp3', label: '🏠 发送了小房子' },
       };
       const meta = sfxMap[ev.type];
       if (meta && sfxVolRef.current > 0) {
@@ -655,18 +683,11 @@ export default function App() {
       return tag === 'input' || tag === 'textarea' || tag === 'select';
     };
 
-    const reactionKeys: Record<string, TheaterReactionType> = {
-      '1': 'cheer',
-      '2': 'oooh',
-      '3': 'clap',
-      '4': 'nooo',
-      '5': 'fireworks',
-    };
-
     const onKeyDown = (e: KeyboardEvent) => {
       if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
-      if (reactionKeys[e.key]) {
-        socket.emit('theater:react', { type: reactionKeys[e.key] });
+      const shortcut = THEATER_REACTION_SHORTCUTS.find(({ key }) => key === e.key);
+      if (shortcut) {
+        socket.emit('theater:react', { type: shortcut.type });
       } else if (e.key.toLowerCase() === 'f' && e.shiftKey) {
         toggleFullscreen();
       } else if (e.key.toLowerCase() === 'f') {
@@ -759,19 +780,34 @@ export default function App() {
   const voiceSettingsDialog = showVoiceSettings && (
     <VoiceSettingsDialog voice={voice} sharing={voice.isScreenSharing} onClose={() => setShowVoiceSettings(false)} />
   );
+  const myRoomAvatar = roomState?.members.find(member => member.userId === auth?.user.userId)?.avatar ?? auth?.user.avatar;
+  const currentTeam = auth ? findFavoriteTeam(myRoomAvatar?.teamId) : favoriteTeam;
+  const favoriteTeamDialog = showFavoriteTeam && (
+    <FavoriteTeamDialog selected={currentTeam} fromLobby={!auth} onClose={() => setShowFavoriteTeam(false)} onSelect={(team) => {
+      setShowFavoriteTeam(false);
+      if (auth) {
+        if (!socket?.connected) {
+          showToast('房间连接已断开，请重连后更换主队');
+          return;
+        }
+        const { teamId, jacketColor, glowstickColor, accessory } = applyFavoriteTeam(auth.casualAvatar, team);
+        socket.emit('theater:update_avatar', { teamId: teamId ?? null, jacketColor, glowstickColor, accessory });
+      }
+      setFavoriteTeam(team);
+      rememberFavoriteTeam(team);
+    }} />
+  );
 
   if (!auth) {
+    const appVersion = window.syncstageDesktop?.appVersion;
     return (
       <>
         {updateDialog}
         {voiceSettingsDialog}
+        {favoriteTeamDialog}
         <div>
-          <JoinLobbyModal onAuthenticated={setAuth} />
-          <button type="button" onClick={() => setShowVoiceSettings(true)}
-            className="fixed left-4 top-4 z-[51] rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100">
-            语音设置
-          </button>
-          {updateButton && <div className="fixed right-4 top-4 z-[51]"><UpdateButton {...updateButton} /></div>}
+          <JoinLobbyModal onAuthenticated={setAuth} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
+            onOpenVoice={() => setShowVoiceSettings(true)} onOpenTeam={() => setShowFavoriteTeam(true)} />
           {toastBanner && (
             <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
               {toastBanner}
@@ -813,6 +849,7 @@ export default function App() {
         onSyncNow={() => syncPlayer.syncNow(true)}
         resolvedStreams={roomStreams.resolved}
         onApplyMedia={roomStreams.apply}
+        onStopPlayback={roomStreams.stop}
         onSwitchQuality={(slot, id) => { void roomStreams.select(slot, id); }}
         onRecoverStream={() => { roomStreams.resetFallback(); syncPlayer.recoverStream(); }}
         layoutMode={layoutMode}
@@ -824,11 +861,15 @@ export default function App() {
         onJumpLiveSelf={() => syncPlayer.jumpToLiveEdge(true)}
         cameraMode={cameraMode}
         onChangeCameraMode={setCameraMode}
+        houseLightsOn={houseLightsOn}
+        onToggleHouseLights={toggleHouseLights}
         isFullscreen={isFullscreen}
         onToggleFullscreen={toggleFullscreen}
         isScreenSharing={voice.isScreenSharing}
         screenCaptureInfo={voice.screenCaptureInfo}
         onOpenScreenShareModal={() => setShowObsModal(true)}
+        sidePanelOpen={sidePanelOpen}
+        onToggleSidePanel={() => setSidePanelOpen((open) => !open)}
         onAdjustSecondaryOffset={handleAdjustSecondaryOffset}
         onAutoAlign={handleAutoAlign}
         autoAlignProgress={autoAlignProgress}
@@ -891,8 +932,12 @@ export default function App() {
               roomState={roomState}
               members={roomState?.members || []}
               myUserId={auth.user.userId}
+              socket={socket}
               activeSpeakers={voice.activeSpeakers}
               cameraMode={cameraMode}
+              houseLightsOn={houseLightsOn}
+              onToggleHouseLights={toggleHouseLights}
+              showAvatarNames={showAvatarNames}
               latestReaction={latestReaction}
               latestMessage={latestMessage}
               nativeDanmaku={liveDanmaku.released}
@@ -940,6 +985,11 @@ export default function App() {
         </main>
 
         <SideInteractionDock
+          collapsed={!sidePanelOpen}
+          currentTeam={currentTeam}
+          onOpenTeamPicker={() => setShowFavoriteTeam(true)}
+          showAvatarNames={showAvatarNames}
+          onToggleAvatarNames={toggleAvatarNames}
           serverUrl={auth.serverUrl}
           token={auth.token}
           e2eePassphrase={e2eePassphrase}
@@ -986,5 +1036,5 @@ export default function App() {
       </div>
     </div>
   );
-  return <>{updateDialog}{voiceSettingsDialog}{room}</>;
+  return <>{updateDialog}{voiceSettingsDialog}{favoriteTeamDialog}{room}</>;
 }

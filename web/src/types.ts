@@ -4,7 +4,7 @@ export type PlatformKey = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'youtube' |
 export type StageLayoutMode = 'theater_pip' | 'split_lr' | 'split_tb';
 export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
 export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
-export type TheaterCameraMode = 'seat' | 'focus' | 'overview';
+export type TheaterCameraMode = 'seat' | 'focus' | 'overview' | 'audience';
 export type TheaterReactionType =
   | 'cheer'
   | 'oooh'
@@ -16,7 +16,16 @@ export type TheaterReactionType =
   | 'throw_rose'
   | 'throw_popcorn'
   | 'throw_slipper'
-  | 'throw_confetti';
+  | 'throw_confetti'
+  | 'throw_house';
+
+export const THEATER_REACTION_SHORTCUTS = [
+  { key: '1', type: 'cheer', label: '欢呼' },
+  { key: '2', type: 'oooh', label: '惊呼' },
+  { key: '3', type: 'clap', label: '鼓掌' },
+  { key: '4', type: 'nooo', label: '飞番茄' },
+  { key: '5', type: 'fireworks', label: '烟花' },
+] as const satisfies ReadonlyArray<{ key: string; type: TheaterReactionType; label: string }>;
 export type SoundCategory = 'meme' | 'cheer' | 'boo' | 'custom' | 'bgm';
 export type DenoiseMode = 'rnnoise' | 'browser' | 'off';
 export type ScreenAspectMode = 'contain' | 'cover' | 'stretch' | '16:9' | '21:9' | '4:3';
@@ -151,6 +160,7 @@ export interface PlatformLoginResult {
 }
 
 export interface FanAvatar {
+  teamId?: string | null;
   jacketColor: string;
   hairStyle: number;
   accessory: 'none' | 'cap' | 'glasses' | 'headband';
@@ -173,6 +183,7 @@ export interface AuthSessionBundle {
   user: AuthUser;
   livekitUrl: string;
   livekitToken: string;
+  casualAvatar: FanAvatar;
   // 仅驻留本地内存、绝不发往服务器的零知识端到端密钥暗语
   e2eePassphrase: string;
 }
@@ -188,6 +199,12 @@ export interface KnockRequestItem {
   requestedAt: number;
 }
 
+export interface TheaterLook {
+  yaw: number;
+  pitch: number;
+  updatedAt: number;
+}
+
 export interface TheaterMember {
   userId: string;
   nickname: string;
@@ -197,6 +214,7 @@ export interface TheaterMember {
   seatId: number | null;
   driftMs: number;
   avatar: FanAvatar;
+  look?: TheaterLook;
 }
 
 export interface SecondaryAudioStream {
@@ -272,6 +290,7 @@ export interface RoomStateSnapshot {
   playbackRate: number;
   targetLiveLatencySec: number;
   curtainOpen: boolean;
+  houseLightsOn?: boolean;
   propsMuted: boolean;
   bgmTrack: {
     soundId: string;

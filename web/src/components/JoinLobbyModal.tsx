@@ -1,1144 +1,622 @@
-import { normalizeServerAddress } from '../utils/serverAddress';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
-  Server,
-  ShieldCheck,
-  DoorOpen,
-  KeyRound,
-  Loader2,
-  CheckCircle2,
-  XCircle,
-  Wifi,
-  Home,
-  Cloud,
-  Lock,
-  Dices,
-  Rocket,
-  Square,
-  FolderOpen,
-  Copy,
-  RefreshCw,
-  BookOpen,
-  ChevronDown,
-  ChevronUp,
-  Check,
+  ArrowRight, ChevronDown, Cloud, Dices, DoorOpen, Film, Home, Loader2, Lock,
+  Mic, Plus, RefreshCw, Settings2, Wifi,
 } from 'lucide-react';
+import { LobbyConnectionDetails, LobbyDeployGuide } from './LobbyConnectionDetails';
+import { LobbyAsciiWordmark } from './LobbyAsciiWordmark';
+import { LobbySettings, savedAvatarColor } from './LobbySettings';
+import { FavoriteTeamPullCord, LobbyTeamBackdrop } from './LobbyTeamTheme';
+import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 import type { AuthSessionBundle, FanAvatar } from '../types';
 import { computeE2eeFingerprint, generateRandomPassphrase } from '../utils/e2eeCrypto';
+import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
+import { normalizeServerAddress } from '../utils/serverAddress';
+import './LobbyHome.css';
 
 interface JoinLobbyModalProps {
   onAuthenticated: (bundle: AuthSessionBundle) => void;
+  favoriteTeam?: FavoriteTeam;
+  onOpenTeam: () => void;
+  onOpenVoice: () => void;
+  appVersion?: string;
+  update?: UpdateButtonProps;
 }
 
 type EndpointSlot = 'lan' | 'home_wan' | 'cloud';
+type RoomTask = 'host' | 'guest';
+type Health = { status: 'ok'; e2eeRequired?: boolean; hostOnline?: boolean };
 
-const PRESET_JACKETS = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
-const PRESET_STICKS = ['#22d3ee', '#a855f7', '#facc15', '#4ade80', '#fb7185'];
+const connections = [
+  { id: 'lan', label: '同一网络', icon: Wifi, description: '适合同一个 Wi-Fi 或局域网里的朋友。' },
+  { id: 'home_wan', label: '家庭公网', icon: Home, description: '让异地好友连接你的电脑，需要公网地址与端口转发。' },
+  { id: 'cloud', label: '云服务器', icon: Cloud, description: '通过已经部署的服务器和管理口令，以房主身份进入。' },
+] as const;
 
-const LEGACY_PLACEHOLDERS = new Set([
+const legacyPlaceholders = new Set([
   'https://192.168.1.50:8443',
   'https://home.example.com:8443',
   'https://cinema.example.com',
 ]);
 
-function extractHashE2eeKey(): string {
-  if (typeof window === 'undefined') return '';
-  const hash = window.location.hash || '';
-  const m = /e2ee=([^&]+)/.exec(hash);
-  if (m && m[1]) {
-    const decoded = decodeURIComponent(m[1]);
-    // 提取到内存后立即擦除地址栏锚点，防止截屏外泄（且 # 锚点永不通过 HTTP 发送给服务器）
-    window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    return decoded;
-  }
-  return '';
-}
-
-function isDesktopApp(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.syncstageDesktop?.startLocalServer);
-}
-
-function getInitialSlotUrls(): Record<EndpointSlot, string> {
-  const isHttp = typeof window !== 'undefined' && window.location.protocol.startsWith('http');
-  const defaultLocal = isHttp && !window.syncstageDesktop?.isDesktop
-    ? window.location.port === '5173'
-      ? 'http://localhost:3001'
-      : window.location.origin
-    : 'http://127.0.0.1:3001';
-
-  const savedLan = localStorage.getItem('syncstage_url_lan') || '';
-  const savedHome = localStorage.getItem('syncstage_url_home_wan') || '';
-  const savedCloud = localStorage.getItem('syncstage_url_cloud') || '';
-
-  return {
-    lan: savedLan && !LEGACY_PLACEHOLDERS.has(savedLan) ? savedLan : defaultLocal,
-    home_wan: savedHome && !LEGACY_PLACEHOLDERS.has(savedHome) ? savedHome : '',
-    cloud: savedCloud && !LEGACY_PLACEHOLDERS.has(savedCloud) ? savedCloud : '',
+function initialUrls(): Record<EndpointSlot, string> {
+  const browser = location.protocol.startsWith('http') && !window.syncstageDesktop?.isDesktop;
+  const defaults = {
+    lan: browser ? (location.port === '5173' ? 'http://localhost:3001' : location.origin) : 'http://127.0.0.1:3001',
+    home_wan: '',
+    cloud: '',
   };
-}
-
-function getInitialSlot(): EndpointSlot {
-  const saved = localStorage.getItem('syncstage_active_slot') as EndpointSlot | null;
-  if (saved === 'lan' || saved === 'home_wan' || saved === 'cloud') {
-    const urls = getInitialSlotUrls();
-    if (urls[saved]) return saved;
+  for (const { id } of connections) {
+    const stored = localStorage.getItem('syncstage_url_' + id);
+    if (stored && !legacyPlaceholders.has(stored)) defaults[id] = stored;
   }
-  return 'lan';
+  return defaults;
 }
 
-export const JoinLobbyModal: React.FC<JoinLobbyModalProps> = ({ onAuthenticated }) => {
-  const desktopMode = isDesktopApp();
+function initialSlot(task: RoomTask): EndpointSlot {
+  const saved = localStorage.getItem('syncstage_active_slot_' + task) ?? localStorage.getItem('syncstage_active_slot');
+  return saved === 'home_wan' || saved === 'cloud' ? saved : 'lan';
+}
 
-  const [slot, setSlot] = useState<EndpointSlot>(getInitialSlot);
-  const [slotUrls, setSlotUrls] = useState<Record<EndpointSlot, string>>(getInitialSlotUrls);
+function initialPassphrase() {
+  return new URLSearchParams(location.hash.slice(1)).get('e2ee') || '';
+}
+
+async function readHealth(url: string, signal = AbortSignal.timeout(6000)): Promise<Health> {
+  const response = await fetch(url + '/api/health', { signal });
+  if (!response.ok) throw new Error('房间服务未连通');
+  const data = await response.json();
+  if (data.status !== 'ok' || data.service !== 'SyncStage-3D') throw new Error('该地址没有运行 SyncStage 房间服务');
+  return data;
+}
+
+function ConnectionChoices({ slot, onChange, title }: {
+  slot: EndpointSlot;
+  onChange: (slot: EndpointSlot) => void;
+  title: string;
+}) {
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-2 text-sm font-medium">{title}</legend>
+      <div className="lobby-choices">
+        {connections.map(({ id, label, icon: Icon }) => (
+          <label key={id} className="lobby-choice">
+            <input type="radio" name={title} checked={slot === id} onChange={() => onChange(id)} />
+            <span><Icon size={16} aria-hidden="true" /> {label}</span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update }: JoinLobbyModalProps) {
+  const desktop = window.syncstageDesktop;
+  const desktopMode = Boolean(desktop?.startLocalServer);
+  const openFirewallPorts = desktop?.openFirewallPorts;
+  const pickMoviesFolder = desktop?.pickMoviesFolder;
+  const stopLocalServer = desktop?.stopLocalServer;
+  const [task, setTask] = useState<RoomTask>(() => desktopMode && !initialPassphrase() ? 'host' : 'guest');
+  const [hostSlot, setHostSlot] = useState<EndpointSlot>(() => initialSlot('host'));
+  const [guestSlot, setGuestSlot] = useState<EndpointSlot>(() => initialSlot('guest'));
+  const [urls, setUrls] = useState(initialUrls);
+  const [existingServer, setExistingServer] = useState(false);
+  const [manualLocalUrl, setManualLocalUrl] = useState('');
+  const [nickname, setNickname] = useState(() => localStorage.getItem('syncstage_nick') || '');
+  const [note, setNote] = useState('');
+  const [hostPassword, setHostPassword] = useState('');
+  const [passphrase, setPassphrase] = useState(initialPassphrase);
+  const [keyFingerprint, setKeyFingerprint] = useState('');
+  const [secretOpen, setSecretOpen] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [avatar, setAvatar] = useState<FanAvatar>(() => ({
+    jacketColor: savedAvatarColor('jacketColor'), hairStyle: 0, accessory: 'none',
+    glowstickColor: savedAvatarColor('glowstickColor'), badgeText: '',
+  }));
+
   const [healthTick, setHealthTick] = useState(0);
+  const [health, setHealth] = useState<{ url: string; tick: number; data?: Health } | null>(null);
+  const [localServer, setLocalServer] = useState<LocalServerStatus | null>(null);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [checkingConnection, setCheckingConnection] = useState(false);
+  const [hostLogin, setHostLogin] = useState(false);
+  const [customPublicHost, setCustomPublicHost] = useState('');
+  const [guestStatus, setGuestStatus] = useState<'connecting' | 'waiting' | null>(null);
+  const [guestHostOnline, setGuestHostOnline] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const request = useRef<Socket | null>(null);
+  const details = useRef<HTMLDetailsElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const wordmarkAnchor = useRef<HTMLDivElement>(null);
 
-  const [serverReachable, setServerReachable] = useState<'idle' | 'checking' | 'ok' | 'fail'>('checking');
-  const [hostOnline, setHostOnline] = useState<boolean>(false);
-  const [detectedLan, setDetectedLan] = useState<boolean>(false);
-  const [serverRequiresE2ee, setServerRequiresE2ee] = useState<boolean>(false);
-
-  const [e2eePassphrase, setE2eePassphrase] = useState<string>(() => extractHashE2eeKey());
-  const [keyFingerprint, setKeyFingerprint] = useState<string>('');
-
-  const [tab, setTab] = useState<'guest' | 'host'>(() => (desktopMode ? 'host' : 'guest'));
-  const [nickname, setNickname] = useState<string>(() => localStorage.getItem('syncstage_nick') || '');
-  const [note, setNote] = useState<string>('');
-  const [hostPassword, setHostPassword] = useState<string>('');
-
-  const [avatar, setAvatar] = useState<FanAvatar>({
-    jacketColor: '#3b82f6',
-    hairStyle: 0,
-    accessory: 'none',
-    glowstickColor: '#22d3ee',
-    badgeText: '',
-  });
-
-  const [waitingKnockId, setWaitingKnockId] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState<boolean>(false);
-  const [lobbySocket, setLobbySocket] = useState<Socket | null>(null);
-
-  // Desktop embedded local server state
-  const [localSrv, setLocalSrv] = useState<LocalServerStatus | null>(null);
-  const [localBusy, setLocalBusy] = useState<boolean>(false);
-  const [customPublicHost, setCustomPublicHost] = useState<string>('');
-  const [firewallMsg, setFirewallMsg] = useState<string | null>(null);
-  const [copiedText, setCopiedText] = useState<string | null>(null);
-
-  // Cloud / deployment guide panel
-  const [showDeployGuide, setShowDeployGuide] = useState<boolean>(false);
-  const [cloudGuideHost, setCloudGuideHost] = useState<string>('');
-  const [cloudGuideDomain, setCloudGuideDomain] = useState<string>('');
-
-  const serverUrl = slotUrls[slot];
+  const slot = task === 'host' ? hostSlot : guestSlot;
+  const localCreate = task === 'host' && desktopMode && slot !== 'cloud' && !existingServer;
+  const connecting = localBusy || hostLogin || checkingConnection || Boolean(guestStatus);
+  const serverUrl = task === 'host' && slot === 'lan' && existingServer && manualLocalUrl ? manualLocalUrl : urls[slot];
   const normalizedServer = normalizeServerAddress(serverUrl, slot);
-  const mustHaveE2ee = slot === 'cloud' || serverRequiresE2ee;
+  const checkedHealth = health?.url === normalizedServer && health.tick === healthTick ? health : null;
+  const requiresPassphrase = slot === 'cloud'
+    || Boolean(localCreate ? localServer?.deployMode === 'cloud' : checkedHealth?.data?.e2eeRequired);
 
-  const markCopied = (tag: string, text: string) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopiedText(tag);
-      window.setTimeout(() => setCopiedText((prev) => (prev === tag ? null : prev)), 2200);
-    });
-  };
-
-  // Load desktop local server status on mount
-  const refreshLocalServerStatus = useCallback(async () => {
-    if (!window.syncstageDesktop?.getLocalServerStatus) return null;
-    try {
-      const st = await window.syncstageDesktop.getLocalServerStatus();
-      setLocalSrv(st);
-      if (st.customPublicHost) {
-        setCustomPublicHost((prev) => prev || st.customPublicHost || '');
-      }
-      if (st.running) {
-        setSlotUrls((prev) => {
-          const next = {
-            ...prev,
-            lan: st.localUrl,
-            ...(st.publicUrl ? { home_wan: st.publicUrl } : {}),
-          };
-          localStorage.setItem('syncstage_url_lan', st.localUrl);
-          if (st.publicUrl) localStorage.setItem('syncstage_url_home_wan', st.publicUrl);
-          return next;
-        });
-        if (!st.external && st.hostPassword) {
-          setHostPassword((prev) => prev || st.hostPassword);
-        }
-        setHealthTick((t) => t + 1);
-      }
-      return st;
-    } catch {
-      return null;
+  useEffect(() => {
+    if (new URLSearchParams(location.hash.slice(1)).has('e2ee')) {
+      history.replaceState(null, '', location.pathname + location.search);
     }
   }, []);
 
   useEffect(() => {
-    refreshLocalServerStatus();
-  }, [refreshLocalServerStatus]);
+    let active = true;
+    desktop?.getLocalServerStatus?.().then(status => {
+      if (!active) return;
+      setLocalServer(status);
+      if (status.customPublicHost) setCustomPublicHost(previous => previous || status.customPublicHost || '');
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [desktop]);
 
   useEffect(() => {
-    let cancelled = false;
-    if (!e2eePassphrase.trim()) {
-      setKeyFingerprint('');
-      return;
+    let active = true;
+    setKeyFingerprint('');
+    if (passphrase.trim()) {
+      computeE2eeFingerprint(passphrase.trim()).then(fingerprint => {
+        if (active) setKeyFingerprint(fingerprint);
+      }).catch(() => {});
     }
-    computeE2eeFingerprint(e2eePassphrase.trim()).then((fp) => {
-      if (!cancelled) setKeyFingerprint(fp);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [e2eePassphrase]);
-
-  const updateCurrentUrl = (val: string) => {
-    const hashAt = val.indexOf('#');
-    if (hashAt >= 0) {
-      const key = new URLSearchParams(val.slice(hashAt + 1)).get('e2ee');
-      if (key) setE2eePassphrase(key);
-      val = val.slice(0, hashAt);
-    }
-    setSlotUrls((prev) => {
-      const next = { ...prev, [slot]: val };
-      localStorage.setItem(`syncstage_url_${slot}`, val);
-      return next;
-    });
-  };
-
-  const switchSlot = (nextSlot: EndpointSlot) => {
-    if (waitingKnockId) return;
-    setSlot(nextSlot);
-    localStorage.setItem('syncstage_active_slot', nextSlot);
-    setErrorMsg(null);
-  };
+    return () => { active = false; };
+  }, [passphrase]);
 
   useEffect(() => {
-    if (!normalizedServer) {
-      setServerReachable('idle');
-      setHostOnline(false);
-      setServerRequiresE2ee(slot === 'cloud');
-      return;
-    }
-    let cancelled = false;
+    if (localCreate || !normalizedServer) return;
     const controller = new AbortController();
-    setServerReachable('checking');
-
-    const timer = window.setTimeout(() => {
-      fetch(`${normalizedServer}/api/health`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })
-        .then((r) => r.json())
-        .then((data) => {
-          if (cancelled) return;
-          if (data?.status === 'ok' && data?.service === 'SyncStage-3D') {
-            setServerReachable('ok');
-            setHostOnline(Boolean(data.hostOnline));
-            setDetectedLan(Boolean(data.clientIsLan));
-            setServerRequiresE2ee(Boolean(data.e2eeRequired));
-          } else {
-            setServerReachable('fail');
-          }
-        })
-        .catch(() => {
-          if (!cancelled) setServerReachable('fail');
-        });
+    const timer = window.setTimeout(async () => {
+      let data: Health | undefined;
+      try {
+        data = await readHealth(normalizedServer, AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]));
+      } catch {}
+      if (!controller.signal.aborted) setHealth({ url: normalizedServer, tick: healthTick, data });
     }, 300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [normalizedServer, healthTick, localCreate]);
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [normalizedServer, slot, healthTick]);
+  useEffect(() => () => {
+    const socket = request.current;
+    request.current = null;
+    socket?.disconnect();
+  }, []);
 
-  useEffect(() => {
-    return () => {
-      lobbySocket?.disconnect();
-    };
-  }, [lobbySocket]);
+  function clearMessage() {
+    setError('');
+    setNotice('');
+  }
 
-  const performHostAuth = async (targetUrl: string, pwd: string, nick: string, e2eeKey: string) => {
-    const cleanUrl = targetUrl.trim().replace(/\/+$/, '');
-    const resp = await fetch(`${cleanUrl}/api/auth/host`, {
+  function switchTask(next: RoomTask) {
+    if (connecting || next === task) return;
+    setTask(next);
+    clearMessage();
+  }
+
+  function switchSlot(next: EndpointSlot) {
+    if (task === 'host') {
+      setHostSlot(next);
+      setExistingServer(false);
+      setManualLocalUrl('');
+    } else {
+      setGuestSlot(next);
+    }
+    localStorage.setItem('syncstage_active_slot_' + task, next);
+    clearMessage();
+  }
+
+  function updateUrl(value: string) {
+    const hash = value.indexOf('#');
+    if (hash >= 0) {
+      const key = new URLSearchParams(value.slice(hash + 1)).get('e2ee');
+      if (key) setPassphrase(key);
+      value = value.slice(0, hash);
+    }
+    setManualLocalUrl('');
+    setUrls(previous => ({ ...previous, [slot]: value }));
+    localStorage.setItem('syncstage_url_' + slot, value);
+    clearMessage();
+  }
+
+  function showError(message: string, field?: string) {
+    setError(message);
+    if (field === 'lobby-passphrase') setSecretOpen(true);
+    if (field) {
+      window.requestAnimationFrame(() => form.current?.querySelector<HTMLElement>('#' + field)?.focus());
+    }
+  }
+
+  function validatePassphrase(required: boolean) {
+    if (required && passphrase.trim().length < 6) {
+      setSecretOpen(true);
+      showError('请填写至少 6 位的端到端加密暗语。', 'lobby-passphrase');
+      return false;
+    }
+    return true;
+  }
+
+  function casualAvatar(nick: string): FanAvatar {
+    return { ...avatar, badgeText: avatar.badgeText.trim() || nick.slice(0, 8) };
+  }
+
+  async function authenticateHost(url: string, password: string, nick: string) {
+    const casual = casualAvatar(nick);
+    const response = await fetch(url + '/api/auth/host', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        nickname: nick,
-        hostPassword: pwd,
-        avatar: {
-          ...avatar,
-          badgeText: avatar.badgeText.trim() || nick.slice(0, 8),
-        },
-      }),
+      body: JSON.stringify({ nickname: nick, hostPassword: password, avatar: applyFavoriteTeam(casual, favoriteTeam) }),
+      signal: AbortSignal.timeout(10000),
     });
-    const data = await resp.json();
-    if (!resp.ok) {
-      throw new Error(data?.error || '房主登录失败');
-    }
-    onAuthenticated({
-      ...data,
-      serverUrl: cleanUrl,
-      e2eePassphrase: e2eeKey,
-    });
-  };
+    const data = await response.json();
+    if (!response.ok) throw new Error(data?.error || '房主登录失败');
+    localStorage.setItem('syncstage_nick', nick);
+    onAuthenticated({ ...data, serverUrl: url, e2eePassphrase: passphrase.trim(), casualAvatar: casual });
+  }
 
-  // 一键在本机启动内置服务器（支持局域网模式 & 家庭公网 IP 一键开服模式）
-  const handleOneClickLocalHost = async (autoEnter: boolean, publicMode = false) => {
-    if (!window.syncstageDesktop?.startLocalServer) return;
-    setErrorMsg(null);
-    setFirewallMsg(null);
+  function revealConnectionDetails() {
+    window.requestAnimationFrame(() => { if (details.current) details.current.open = true; });
+  }
+
+  function useLocalAddress(status: LocalServerStatus) {
+    setTask('host');
+    setHostSlot('lan');
+    setExistingServer(true);
+    setManualLocalUrl(status.localUrl);
+    if (!status.external) setHostPassword(status.hostPassword);
+    clearMessage();
+  }
+
+  async function startLocalServer({ enterRoom, nick = '', publicMode = hostSlot === 'home_wan' }: {
+    enterRoom: boolean;
+    nick?: string;
+    publicMode?: boolean;
+  }) {
+    if (!desktop?.startLocalServer || connecting) return;
+    if (enterRoom && !validatePassphrase(requiresPassphrase)) return;
+    clearMessage();
+    setLocalBusy(true);
+    setStarting(true);
+    try {
+      const status = await desktop.startLocalServer({
+        publicMode, customPublicHost: publicMode ? customPublicHost.trim() : '',
+      });
+      setLocalServer(status);
+      if (!status.running) {
+        showError(status.lastError || '本机服务启动失败，请检查监听端口。');
+        return;
+      }
+      if (publicMode && status.external) {
+        showError('本机端口由另一份服务占用。可以进入已有服务，或停止它后重试公网开服。');
+        revealConnectionDetails();
+        return;
+      }
+      if (publicMode && (!status.publicUrl || status.upnpReport?.isCgnatSuspected
+        || status.upnpReport?.failedPorts.includes('TCP ' + status.port))) {
+        setNotice('本机服务已启动。请在连接详情核对公网地址与端口映射，也可以先进入本机服务。');
+        revealConnectionDetails();
+        return;
+      }
+      if (!enterRoom) {
+        setNotice(publicMode ? '本机服务已启动，请在异网核验公网地址。' : '本机服务已启动。');
+        revealConnectionDetails();
+        return;
+      }
+      setStarting(false);
+      setHostLogin(true);
+      const healthData = await readHealth(status.localUrl);
+      if (!validatePassphrase(Boolean(healthData.e2eeRequired))) return;
+      const password = status.external ? (hostPassword.trim() || status.hostPassword) : status.hostPassword;
+      if (!password) {
+        useLocalAddress(status);
+        showError('请输入已有服务的房主管理口令。', 'lobby-password');
+        return;
+      }
+      await authenticateHost(status.localUrl, password, nick);
+    } catch (cause) {
+      showError(cause instanceof Error ? cause.message : '本机开服失败。');
+    } finally {
+      setStarting(false);
+      setLocalBusy(false);
+      setHostLogin(false);
+    }
+  }
+
+  async function runLocalAction(action: () => Promise<void>) {
+    if (connecting) return;
+    clearMessage();
     setLocalBusy(true);
     try {
-      const st = await window.syncstageDesktop.startLocalServer({
-        publicMode,
-        customPublicHost: publicMode ? customPublicHost.trim() : '',
-      });
-      setLocalSrv(st);
-      if (!st.running) {
-        setErrorMsg(st.lastError || '本机服务器启动失败，请检查 3001 端口是否被占用');
-        return;
-      }
-
-      setSlot('lan');
-      localStorage.setItem('syncstage_active_slot', 'lan');
-      setSlotUrls((prev) => {
-        const next = {
-          ...prev,
-          lan: st.localUrl,
-          ...(st.publicUrl ? { home_wan: st.publicUrl } : {}),
-        };
-        localStorage.setItem('syncstage_url_lan', st.localUrl);
-        if (st.publicUrl) localStorage.setItem('syncstage_url_home_wan', st.publicUrl);
-        return next;
-      });
-      setTab('host');
-      if (!st.external && st.hostPassword) {
-        setHostPassword(st.hostPassword);
-      }
-      setServerReachable('ok');
-      setDetectedLan(true);
-      setServerRequiresE2ee(false);
-      setHealthTick((t) => t + 1);
-
-      if (publicMode && st.external) {
-        setErrorMsg('本机端口由另一份放映厅服务占用。请在那份服务中配置公网，或停止它后用本程序开服。');
-        return;
-      }
-      if (publicMode && (!st.publicUrl || st.upnpReport?.isCgnatSuspected ||
-          st.upnpReport?.failedPorts.includes(`TCP ${st.port}`))) {
-        setErrorMsg(`本机服务已启动。请先核对上方公网地址，并用异网设备访问 /api/health。若已手动转发 TCP ${st.port}，可在下方以房主身份进入。`);
-        return;
-      }
-      if (autoEnter) {
-        const effectiveNick = nickname.trim() || '房主';
-        setNickname(effectiveNick);
-        localStorage.setItem('syncstage_nick', effectiveNick);
-        const effectivePwd = st.external ? hostPassword.trim() || st.hostPassword : st.hostPassword;
-        if (!effectivePwd) {
-          setErrorMsg('检测到外部已有服务在运行，请在下方输入对应的房主管理口令后点击开房');
-          return;
-        }
-        await performHostAuth(st.localUrl, effectivePwd, effectiveNick, e2eePassphrase.trim());
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '本机开服失败');
+      await action();
+    } catch (cause) {
+      showError(cause instanceof Error ? cause.message : '操作失败，请重试。');
     } finally {
       setLocalBusy(false);
     }
-  };
+  }
 
-  const handleOpenFirewall = async () => {
-    if (!window.syncstageDesktop?.openFirewallPorts) return;
-    setFirewallMsg('正在请求管理员权限添加 Windows 防火墙放行规则...');
-    const res = await window.syncstageDesktop.openFirewallPorts();
-    if (res.ok) {
-      setFirewallMsg('✅ 已放行 Windows 防火墙 TCP 3001/7880/7881 与 UDP 7882/3478 端口！');
-    } else {
-      setFirewallMsg(`⚠️ 防火墙未放行：${res.error || '请手动允许应用通过防火墙'}`);
-    }
-  };
+  function finishGuest(socket: Socket) {
+    if (request.current !== socket) return false;
+    request.current = null;
+    socket.disconnect();
+    setGuestStatus(null);
+    return true;
+  }
 
-  const handleStopLocalServer = async () => {
-    if (!window.syncstageDesktop?.stopLocalServer) return;
-    setLocalBusy(true);
-    try {
-      const st = await window.syncstageDesktop.stopLocalServer();
-      setLocalSrv(st);
-      setHealthTick((t) => t + 1);
-    } finally {
-      setLocalBusy(false);
-    }
-  };
+  function startGuestRequest(nick: string) {
+    const socket = io(normalizedServer + '/lobby', {
+      // A cancellable lobby request must not share the room's Socket.IO manager.
+      transports: ['websocket', 'polling'], forceNew: true, autoConnect: false, reconnection: false, timeout: 8000,
+    });
+    const casual = casualAvatar(nick);
+    const secret = passphrase.trim();
+    request.current = socket;
+    setGuestStatus('connecting');
+    localStorage.setItem('syncstage_nick', nick);
 
-  const handlePickMoviesFolder = async () => {
-    if (!window.syncstageDesktop?.pickMoviesFolder) return;
-    setLocalBusy(true);
-    try {
-      const res = await window.syncstageDesktop.pickMoviesFolder();
-      if (res?.status) {
-        setLocalSrv(res.status);
-        setHealthTick((t) => t + 1);
+    socket.once('connect', () => {
+      if (request.current === socket) socket.emit('lobby:knock', {
+        nickname: nick, note: note.trim(), avatar: applyFavoriteTeam(casual, favoriteTeam),
+      });
+    });
+    socket.on('lobby:status', (data: { hostOnline?: boolean }) => {
+      if (request.current === socket) setGuestHostOnline(Boolean(data.hostOnline));
+    });
+    socket.on('lobby:waiting', (data: { hostOnline?: boolean }) => {
+      if (request.current !== socket) return;
+      setGuestHostOnline(Boolean(data.hostOnline));
+      setGuestStatus('waiting');
+    });
+    socket.once('lobby:approved', (bundle: Omit<AuthSessionBundle, 'serverUrl' | 'e2eePassphrase' | 'casualAvatar'>) => {
+      if (finishGuest(socket)) onAuthenticated({ ...bundle, serverUrl: normalizedServer, e2eePassphrase: secret, casualAvatar: casual });
+    });
+    socket.once('lobby:rejected', (data: { reason?: string }) => {
+      if (finishGuest(socket)) showError(data?.reason || '房主暂未同意加入。');
+    });
+    socket.once('lobby:error', (data: { message?: string }) => {
+      if (finishGuest(socket)) showError(data?.message || '发送入场请求失败。');
+    });
+    socket.once('connect_error', (cause: Error) => {
+      if (finishGuest(socket)) showError(cause.message === 'timeout' ? '连接等候室超时，请重试。' : '无法连接等候室，请检查房间地址。');
+    });
+    socket.once('disconnect', () => {
+      if (finishGuest(socket)) showError('等候室连接已断开，请重新请求加入。');
+    });
+    socket.connect();
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (connecting) return;
+    clearMessage();
+    const nick = nickname.trim() || (localCreate ? '房主' : '');
+    if (!nick) return showError('请输入你的昵称。', 'lobby-nickname');
+    if (localCreate) return startLocalServer({ enterRoom: true, nick });
+    if (!normalizedServer) return showError('请填写有效的房间地址。', 'lobby-address');
+    if (!validatePassphrase(requiresPassphrase)) return;
+    if (task === 'host' && !hostPassword.trim()) return showError('请输入房主管理口令。', 'lobby-password');
+    let healthData = checkedHealth?.data;
+    if (!healthData) {
+      setCheckingConnection(true);
+      try {
+        healthData = await readHealth(normalizedServer);
+        setHealth({ url: normalizedServer, tick: healthTick, data: healthData });
+      } catch {
+        setHealth({ url: normalizedServer, tick: healthTick });
+        return showError('房间服务未连通。请检查地址或让房主确认服务已启动。', 'lobby-address');
+      } finally {
+        setCheckingConnection(false);
       }
-    } finally {
-      setLocalBusy(false);
     }
-  };
-
-  const handleGuestKnock = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!normalizedServer) {
-      setErrorMsg('请先填写房主发给你的服务器地址（例如 http://192.168.x.x:3001 或云域名）');
-      return;
-    }
-    const cleanNick = nickname.trim();
-    const cleanE2ee = e2eePassphrase.trim();
-    if (!cleanNick) {
-      setErrorMsg('请输入你的昵称');
-      return;
-    }
-    if (mustHaveE2ee && cleanE2ee.length < 6) {
-      setErrorMsg('云服务器零知识模式下必须填写至少 6 位的端到端加密暗语（请向房主索取，该暗语永不发往云服务器）');
-      return;
-    }
-    setErrorMsg(null);
-    localStorage.setItem('syncstage_nick', cleanNick);
-
-    lobbySocket?.disconnect();
-    const sock = io(`${normalizedServer}/lobby`, {
-      transports: ['websocket', 'polling'],
-    });
-    setLobbySocket(sock);
-    setSubmitting(true);
-
-    const finalAvatar: FanAvatar = {
-      ...avatar,
-      badgeText: avatar.badgeText.trim() || cleanNick.slice(0, 8),
-    };
-
-    sock.on('connect', () => {
-      sock.emit('lobby:knock', {
-        nickname: cleanNick,
-        note: note.trim(),
-        avatar: finalAvatar,
-      });
-    });
-
-    sock.on('lobby:status', (d: { hostOnline: boolean }) => {
-      setHostOnline(Boolean(d?.hostOnline));
-    });
-
-    sock.on('lobby:waiting', (d: { knockId: string; hostOnline: boolean }) => {
-      setSubmitting(false);
-      setWaitingKnockId(d.knockId);
-      setHostOnline(Boolean(d.hostOnline));
-      setStatusMsg('已敲门！正在等候室等待房主实时审核放行...');
-    });
-
-    sock.on('lobby:approved', (bundle: Omit<AuthSessionBundle, 'serverUrl' | 'e2eePassphrase'>) => {
-      sock.disconnect();
-      onAuthenticated({
-        ...bundle,
-        serverUrl: normalizedServer,
-        e2eePassphrase: cleanE2ee,
-      });
-    });
-
-    sock.on('lobby:rejected', (d: { reason?: string }) => {
-      setWaitingKnockId(null);
-      setSubmitting(false);
-      setStatusMsg(null);
-      setErrorMsg(d?.reason || '房主拒绝了本次入场请求');
-      sock.disconnect();
-    });
-
-    sock.on('connect_error', () => {
-      setSubmitting(false);
-      setWaitingKnockId(null);
-      setErrorMsg('无法连接到目标服务器，请检查地址是否正确或确认房主已开服');
-    });
-  };
-
-  const handleHostLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!normalizedServer) {
-      setErrorMsg(
-        desktopMode
-          ? '请先点击上方「一键本机开服」，或填入你部署好的云服务器地址'
-          : '请填写服务器地址'
-      );
-      return;
-    }
-    const cleanNick = nickname.trim();
-    const cleanE2ee = e2eePassphrase.trim();
-    if (!cleanNick || !hostPassword) {
-      setErrorMsg('请输入房主昵称与服务器管理口令');
-      return;
-    }
-    if (mustHaveE2ee && cleanE2ee.length < 6) {
-      setErrorMsg('云服务器零知识模式下必须设置至少 6 位的端到端加密暗语（或点击右侧骰子一键生成随机密钥）');
-      return;
-    }
-    setErrorMsg(null);
-    setSubmitting(true);
-    localStorage.setItem('syncstage_nick', cleanNick);
-
+    if (!validatePassphrase(Boolean(healthData.e2eeRequired))) return;
+    if (task === 'guest') return startGuestRequest(nick);
+    setHostLogin(true);
     try {
-      await performHostAuth(normalizedServer, hostPassword, cleanNick, cleanE2ee);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '无法连接目标服务器，请检查服务器 URL');
-      setSubmitting(false);
+      await authenticateHost(normalizedServer, hostPassword.trim(), nick);
+    } catch (cause) {
+      showError(cause instanceof Error ? cause.message : '无法以房主身份进入房间。', 'lobby-password');
+    } finally {
+      setHostLogin(false);
     }
-  };
+  }
 
-  const cloudDeployScript = [
-    '# 1) 在你的 Linux 云服务器（已装 Docker）中进入项目目录并初始化',
-    'chmod +x scripts/init.sh scripts/verify.sh && ./scripts/init.sh',
-    '# 2) 切换为云服务器零知识 E2EE 模式',
-    `sed -i 's|^DEPLOY_MODE=.*|DEPLOY_MODE=cloud|' .env`,
-    `sed -i 's|^CLOUD_FORCE_E2EE=.*|CLOUD_FORCE_E2EE=true|' .env`,
-    `sed -i 's|^HTTPS_PORT=.*|HTTPS_PORT=443|' .env`,
-    cloudGuideDomain.trim()
-      ? `sed -i 's|^DOMAIN=.*|DOMAIN=${cloudGuideDomain.trim()}|' .env`
-      : `# 如有域名请将 DOMAIN 改为你的域名，无域名可直接用公网 IP`,
-    cloudGuideHost.trim()
-      ? `sed -i 's|^PUBLIC_IP=.*|PUBLIC_IP=${cloudGuideHost.trim()}|' .env`
-      : `# PUBLIC_IP 已在 init.sh 中自动探测，如需手动覆盖可编辑 .env`,
-    '# 3) 刷新配置并启动全部容器（Caddy + LiveKit + SyncStage）',
-    './scripts/init.sh && docker compose up -d --build && ./scripts/verify.sh',
-  ].join('\n');
+  const openSecret = requiresPassphrase || secretOpen;
+  const openSettings = () => setShowSettings(true);
+  const hostNeedsPassword = task === 'host' && (!localCreate || (slot === 'lan' && localServer?.external));
+  const submitLabel = task === 'guest' ? '请求加入' : localCreate ? '创建并进入房间' : '以房主身份进入';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/95 p-4 overflow-y-auto">
-      <div className="w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900/95 p-5 shadow-2xl my-auto">
-        <div className="flex items-center justify-between mb-3">
-          <div>
-            <h1 className="text-xl font-bold text-white tracking-tight">SyncStage 3D · 零知识私人放映厅</h1>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              本机一键开服 · 局域网千兆直连 · 本地电影库放映 · 云服务器 E2EE 大包间
-            </p>
-          </div>
-          <ShieldCheck className="w-7 h-7 text-emerald-400 shrink-0" />
+    <div className="lobby-home" data-themed={Boolean(favoriteTeam)}>
+      <LobbyTeamBackdrop team={favoriteTeam} />
+      {!favoriteTeam && <LobbyAsciiWordmark anchor={wordmarkAnchor} />}
+      <header className="lobby-header">
+        <span className="lobby-brand"><Film size={20} aria-hidden="true" /><span>SyncStage 3D</span></span>
+        <div className="lobby-header__actions">
+          {update?.version && <span className="lobby-update-notice"><UpdateButton {...update} /></span>}
+          <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={openSettings}>
+            <Settings2 size={17} aria-hidden="true" /><span>设置</span>
+          </button>
+          <FavoriteTeamPullCord team={favoriteTeam} onOpen={onOpenTeam} />
         </div>
+      </header>
 
-        {/* 桌面端专属：内置本机服务器一键开服区 */}
-        {desktopMode && (
-          <div className="mb-3 rounded-xl border border-sky-500/40 bg-gradient-to-br from-sky-950/60 via-zinc-950/90 to-emerald-950/40 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Rocket className="w-4 h-4 text-sky-400 shrink-0" />
-                <span className="text-xs font-semibold text-white">
-                  本机 Windows 一键开服（无需 Docker / 无需手填地址）
-                </span>
-              </div>
-              {localSrv?.running ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 border border-emerald-500/50 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  运行中
-                </span>
+      <main className="lobby-home__content">
+        <div className="lobby-intro">
+          <h1>一起看，也一起聊<span>。</span></h1>
+          <p>和朋友同步放映、分享屏幕，边看边聊。</p>
+        </div>
+        <div className="lobby-columns">
+          <section className="lobby-panel" aria-label="房间操作">
+            <div className="lobby-task-switch" role="group" aria-label="房间操作方式">
+              <button type="button" aria-pressed={task === 'host'} disabled={connecting} onClick={() => switchTask('host')}><Plus size={17} /> 创建房间</button>
+              <button type="button" aria-pressed={task === 'guest'} disabled={connecting} onClick={() => switchTask('guest')}><DoorOpen size={17} /> 加入房间</button>
+            </div>
+            <form key={task} ref={form} onSubmit={submit} className="lobby-form" aria-label={task === 'host' ? '创建房间' : '加入房间'}>
+              <fieldset disabled={connecting} className="lobby-form-fields">
+                {task === 'host' && <>
+                  <label className="lobby-field" htmlFor="lobby-nickname">你的昵称
+                    <input id="lobby-nickname" autoComplete="nickname" value={nickname} maxLength={20} onChange={event => setNickname(event.target.value)} placeholder={localCreate ? '房主' : '输入你的昵称'} />
+                  </label>
+                  <div>
+                    <ConnectionChoices slot={slot} onChange={switchSlot} title="连接方式" />
+                    <p className="lobby-muted mt-2">{connections.find(connection => connection.id === slot)?.description}</p>
+                  </div>
+                </>}
+
+                {!localCreate && <div className="lobby-address">
+                  <label className="lobby-field" htmlFor="lobby-address">{task === 'guest' ? '房间地址' : '服务器地址'}
+                    <input id="lobby-address" value={serverUrl} onChange={event => updateUrl(event.target.value)}
+                      placeholder={task === 'guest' ? '粘贴房间地址或邀请链接' : '填写已有服务器的地址'} autoComplete="off" spellCheck={false} />
+                  </label>
+                  <div className="lobby-health">
+                    <span role="status" data-health={checkedHealth?.data ? 'ok' : checkedHealth ? 'fail' : 'idle'}>
+                      {!normalizedServer ? '等待填写地址' : !checkedHealth ? '正在检查连接…' : checkedHealth.data
+                        ? (task === 'guest' && !checkedHealth.data.hostOnline ? '服务可连接 · 房主暂未在线' : '房间服务可连接') : '房间服务未连通'}
+                    </span>
+                    <button type="button" className="lobby-icon-button" aria-label="重新检查连接" title="重新检查连接"
+                      disabled={!normalizedServer} onClick={() => { clearMessage(); setHealthTick(value => value + 1); }}><RefreshCw size={15} /></button>
+                  </div>
+                </div>}
+
+                {task === 'guest' && (
+                  <label className="lobby-field" htmlFor="lobby-nickname">你的昵称
+                    <input id="lobby-nickname" autoComplete="nickname" value={nickname} maxLength={20} onChange={event => setNickname(event.target.value)} placeholder="输入你的昵称" />
+                  </label>
+                )}
+                {hostNeedsPassword && <label className="lobby-field" htmlFor="lobby-password">房主管理口令
+                  <input id="lobby-password" type="password" autoComplete="off" value={hostPassword}
+                    onChange={event => setHostPassword(event.target.value)} placeholder="输入服务器的管理口令" />
+                </label>}
+
+                <div className="lobby-disclosure">
+                  <div className="lobby-encryption">
+                    <Lock size={16} aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <strong>端到端加密</strong>
+                      <span className="lobby-muted ml-2">{passphrase.trim() ? '已设置暗语' : requiresPassphrase ? '需要暗语' : '未设置暗语'}</span>
+                    </div>
+                    {!requiresPassphrase && <button type="button" className="lobby-button" aria-expanded={openSecret}
+                      aria-controls="lobby-secret-options" onClick={() => setSecretOpen(value => !value)}>{openSecret ? '收起' : '设置暗语'}</button>}
+                  </div>
+                  <div id="lobby-secret-options" hidden={!openSecret}>
+                    <div className="lobby-disclosure__body">
+                      <label className="lobby-field" htmlFor="lobby-passphrase">加密暗语 <small>{requiresPassphrase ? '必填，至少 6 位' : '可选'}</small>
+                        <span className="lobby-secret-input">
+                          <input id="lobby-passphrase" type="password" value={passphrase} onChange={event => setPassphrase(event.target.value)}
+                            autoComplete="off" placeholder={task === 'guest' ? '输入房主提供的暗语' : '输入和朋友约定的暗语'} />
+                          {task === 'host' && <button className="lobby-button" type="button" onClick={() => setPassphrase(generateRandomPassphrase())}><Dices size={16} /> 随机</button>}
+                        </span>
+                      </label>
+                      <p className="lobby-muted">暗语与房主管理口令分开，请与朋友保持一致。{keyFingerprint ? ' 指纹 #' + keyFingerprint : ''}</p>
+                    </div>
+                  </div>
+                </div>
+
+                {task === 'host' && slot === 'cloud' && <LobbyDeployGuide />}
+                {(task === 'guest' || (desktopMode && slot !== 'cloud') || !desktopMode) && (
+                  <details className="lobby-disclosure">
+                    <summary>{task === 'guest' ? '更多加入选项' : '高级网络设置'} <ChevronDown size={15} /></summary>
+                    <div className="lobby-disclosure__body">
+                      {task === 'guest' && <>
+                        <label className="lobby-field" htmlFor="lobby-note">敲门备注 <small>可选</small>
+                          <input id="lobby-note" value={note} maxLength={50} onChange={event => setNote(event.target.value)} placeholder="仅房主审核时可见" />
+                        </label>
+                        <ConnectionChoices slot={slot} onChange={switchSlot} title="地址类型" />
+                      </>}
+                      {task === 'host' && desktopMode && slot !== 'cloud' && (
+                        <label className="flex min-h-10 items-center gap-2 text-sm">
+                          <input type="checkbox" checked={existingServer} onChange={event => {
+                            setExistingServer(event.target.checked); setManualLocalUrl(''); clearMessage();
+                          }} /> 使用已有服务器
+                        </label>
+                      )}
+                      {localCreate && slot === 'home_wan' && <>
+                        <label className="lobby-field" htmlFor="lobby-ddns">自定义域名 <small>可选</small>
+                          <input id="lobby-ddns" value={customPublicHost} onChange={event => setCustomPublicHost(event.target.value)} placeholder="留空时自动探测公网 IPv4" />
+                        </label>
+                        <button type="button" className="lobby-button" onClick={() => void startLocalServer({ enterRoom: false })}>只启动服务</button>
+                      </>}
+                      {!(task === 'host' && slot === 'cloud') && <LobbyDeployGuide />}
+                    </div>
+                  </details>
+                )}
+
+                {task === 'host' && localServer?.running && (
+                  <details ref={details} className="lobby-disclosure">
+                    <summary>连接详情 <span className="lobby-online">本机服务运行中</span><ChevronDown size={15} /></summary>
+                    <LobbyConnectionDetails status={localServer} busy={connecting}
+                      onUseLocalAddress={() => useLocalAddress(localServer)}
+                      onSwitchToLan={localServer.publicMode && !localServer.external ? () => {
+                        switchSlot('lan');
+                        setExistingServer(false);
+                        void startLocalServer({ enterRoom: false, publicMode: false });
+                      } : undefined}
+                      onOpenFirewall={openFirewallPorts && (() => void runLocalAction(async () => {
+                        const response = await openFirewallPorts();
+                        if (!response.ok) throw new Error(response.error || 'Windows 防火墙规则未添加。');
+                        setNotice('Windows 防火墙放行规则已添加。');
+                      }))}
+                      onPickMovies={pickMoviesFolder && (() => void runLocalAction(async () => {
+                        const response = await pickMoviesFolder();
+                        if (response?.status) setLocalServer(response.status);
+                      }))}
+                      onStop={!localServer.external && stopLocalServer ? () => void runLocalAction(async () => {
+                        const status = await stopLocalServer();
+                        setLocalServer(status);
+                        setHealthTick(value => value + 1);
+                        setNotice(status.running ? '本机服务仍在运行。' : '本机服务已停止。');
+                      }) : undefined} />
+                  </details>
+                )}
+              </fieldset>
+
+              {error && <p className="lobby-message lobby-message--error" role="alert">{error}</p>}
+              {notice && <p className="lobby-message" role="status">{notice}</p>}
+              {guestStatus ? (
+                <div className="lobby-waiting" role="status">
+                  <div><Loader2 size={16} className="lobby-spin" aria-hidden="true" />
+                    {guestStatus === 'connecting' ? '正在连接等候室…' : '正在等待房主同意…'}</div>
+                  {guestStatus === 'waiting' && !guestHostOnline && <p className="lobby-muted">房主暂未在线。</p>}
+                  <button type="button" className="lobby-button" onClick={() => {
+                    if (request.current && finishGuest(request.current)) setNotice('已取消请求。');
+                  }}>取消请求</button>
+                </div>
               ) : (
-                <span className="text-[11px] text-zinc-400">未启动</span>
-              )}
-            </div>
-
-            {!localSrv?.running ? (
-              <div className="space-y-2">
-                <p className="text-[11px] text-zinc-300 leading-relaxed">
-                  把当前电脑当服务器：支持<strong>局域网一键开服</strong>与<strong>家庭公网 IP 一键开服</strong>（自动探测公网 IP、自动尝试路由器 UPnP 映射端口、自动配置 LiveKit 公网双向中继）。
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={localBusy}
-                    onClick={() => handleOneClickLocalHost(true, false)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-600 to-emerald-600 hover:from-sky-500 hover:to-emerald-500 disabled:opacity-60 py-2.5 px-3 text-xs font-semibold text-white shadow-lg transition"
-                  >
-                    {localBusy ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> 启动中...
-                      </>
-                    ) : (
-                      <>
-                        <Rocket className="w-4 h-4" /> 一键局域网开服并进房
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={localBusy}
-                    onClick={() => handleOneClickLocalHost(true, true)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 disabled:opacity-60 py-2.5 px-3 text-xs font-semibold text-white shadow-lg transition"
-                  >
-                    {localBusy ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> 探测公网 & UPnP...
-                      </>
-                    ) : (
-                      <>
-                        <Home className="w-4 h-4" /> 一键家庭公网开服并进房
-                      </>
-                    )}
-                  </button>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={customPublicHost}
-                    onChange={(e) => setCustomPublicHost(e.target.value)}
-                    placeholder="可选：填写家宽 DDNS 域名（留空则自动探测家庭公网 IPv4）"
-                    className="flex-1 rounded-lg bg-zinc-950/90 border border-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-200 focus:border-amber-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={localBusy}
-                    onClick={() => handleOneClickLocalHost(false, true)}
-                    className="shrink-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 border border-zinc-700 transition"
-                  >
-                    仅开公网服查看地址
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2 text-[11px]">
-                {localSrv.publicMode && (
-                  <div className="rounded-lg bg-amber-950/50 border border-amber-500/60 p-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-amber-200">
-                        🌐 家庭公网模式已就绪 · 发给外网好友的加入地址
-                      </span>
-                      <button
-                        type="button"
-                        disabled={localBusy}
-                        onClick={() => handleOneClickLocalHost(false, false)}
-                        className="rounded bg-zinc-900 hover:bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 border border-zinc-700"
-                      >
-                        切回局域网模式
-                      </button>
-                    </div>
-                    {localSrv.publicUrl ? (
-                      <div className="flex items-center justify-between gap-1.5 rounded bg-zinc-950/90 border border-amber-700/50 px-2 py-1">
-                        <code className="text-amber-300 font-mono truncate">{localSrv.publicUrl}</code>
-                        <button
-                          type="button"
-                          onClick={() => markCopied('pub', localSrv.publicUrl!)}
-                          className="shrink-0 inline-flex items-center gap-1 rounded bg-amber-600 hover:bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                        >
-                          {copiedText === 'pub' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                          {copiedText === 'pub' ? '已复制公网地址' : '复制公网地址'}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="text-rose-300">未探测到公网 IPv4，请检查网络连接或手动填写公网 IP/DDNS 后重开</div>
-                    )}
-
-                    {localSrv.upnpReport && (
-                      <div
-                        className={`rounded px-2 py-1 text-[10px] leading-relaxed ${
-                          localSrv.upnpReport.isCgnatSuspected
-                            ? 'bg-rose-950/70 text-rose-200 border border-rose-700/60'
-                            : localSrv.upnpReport.failedPorts.length === 0
-                            ? 'bg-emerald-950/70 text-emerald-200 border border-emerald-700/50'
-                            : 'bg-zinc-950/80 text-zinc-300 border border-zinc-800'
-                        }`}
-                      >
-                        <div>{localSrv.upnpReport.note}</div>
-                        {localSrv.upnpReport.failedPorts.length > 0 && (
-                          <div className="mt-1 text-zinc-400">
-                            路由器手动端口转发目标内网 IP：<code className="text-zinc-200">{localSrv.lanIp}</code> · 端口：
-                            <code className="text-amber-200">TCP {localSrv.port}, 7880, 7881</code> +{' '}
-                            <code className="text-sky-300">UDP 7882, 3478</code>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
-                      <span className="text-[10px] text-zinc-300">
-                        💡 <strong>外网好友也能直接投屏</strong>：好友无需公网 IP/端口映射，用 <strong>SyncStage3D 桌面端</strong> 进房、房主点「批准+可投屏」即可双向 60fps 投屏！
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleOpenFirewall}
-                        className="shrink-0 rounded bg-sky-700 hover:bg-sky-600 px-2 py-0.5 text-[10px] font-medium text-white"
-                      >
-                        🛡️ 一键放行 Windows 防火墙
-                      </button>
-                    </div>
-                    {firewallMsg && <div className="text-[10px] text-sky-200">{firewallMsg}</div>}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div className="rounded-lg bg-zinc-950/80 border border-zinc-800 p-2">
-                    <div className="text-zinc-400 mb-0.5">同 Wi-Fi / 局域网好友加入地址</div>
-                    <div className="flex items-center justify-between gap-1.5">
-                      <code className="text-emerald-300 font-mono truncate">{localSrv.lanUrl}</code>
-                      <button
-                        type="button"
-                        onClick={() => markCopied('lan', localSrv.lanUrl)}
-                        className="shrink-0 inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-200"
-                      >
-                        {copiedText === 'lan' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                        {copiedText === 'lan' ? '已复制' : '复制'}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-zinc-950/80 border border-zinc-800 p-2">
-                    <div className="text-zinc-400 mb-0.5">本机房主口令 (已自动填入)</div>
-                    <div className="flex items-center justify-between gap-1.5">
-                      <code className="text-amber-300 font-mono truncate">{localSrv.hostPassword}</code>
-                      <button
-                        type="button"
-                        onClick={() => markCopied('pwd', localSrv.hostPassword)}
-                        className="shrink-0 inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-200"
-                      >
-                        {copiedText === 'pwd' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                        {copiedText === 'pwd' ? '已复制' : '复制'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {!localSrv.publicMode && !localSrv.external && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-950/30 border border-amber-800/50 px-2.5 py-1.5">
-                    <span className="text-[10px] text-amber-200/90">
-                      需要外网朋友直连？一键切换为家庭公网 IP 开服（自动 UPnP 映射 + 好友双向投屏）
-                    </span>
-                    <button
-                      type="button"
-                      disabled={localBusy}
-                      onClick={() => handleOneClickLocalHost(false, true)}
-                      className="shrink-0 rounded bg-amber-600 hover:bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                    >
-                      切到家庭公网模式
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-950/60 border border-zinc-800/80 px-2.5 py-1.5">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1 text-zinc-300">
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="truncate" title={localSrv.moviesDir}>
-                      电影库目录：{localSrv.moviesDir}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={localBusy}
-                      onClick={handlePickMoviesFolder}
-                      className="rounded bg-zinc-800 hover:bg-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200"
-                    >
-                      更换目录
-                    </button>
-                    {!localSrv.external && (
-                      <button
-                        type="button"
-                        disabled={localBusy}
-                        onClick={handleStopLocalServer}
-                        className="inline-flex items-center gap-1 rounded bg-rose-900/70 hover:bg-rose-800 px-2 py-0.5 text-[11px] text-rose-100"
-                      >
-                        <Square className="w-2.5 h-2.5 fill-current" /> 停止服务
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                  <span>
-                    {localSrv.livekitRunning
-                      ? `✅ ${localSrv.livekitNote || 'LiveKit 语音与 1080p60 桌面投屏引擎运行中 (端口 7880/7881/7882)'}`
-                      : `ℹ️ ${localSrv.livekitNote || 'LiveKit 未启动（同步放映与弹幕不受影响）'}`}
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 三栖节点切换（连接本机 / 家宽 / 云服务器） */}
-        <div className="mb-3 rounded-xl bg-zinc-950/90 border border-zinc-800 p-3 space-y-2">
-          <div className="grid grid-cols-3 gap-1.5 text-xs">
-            <button
-              type="button"
-              onClick={() => switchSlot('lan')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-1.5 font-medium border transition ${
-                slot === 'lan'
-                  ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
-                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Wifi className="w-3.5 h-3.5" /> 本机/局域网
-            </button>
-            <button
-              type="button"
-              onClick={() => switchSlot('home_wan')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-1.5 font-medium border transition ${
-                slot === 'home_wan'
-                  ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Home className="w-3.5 h-3.5" /> 家宽公网直连
-            </button>
-            <button
-              type="button"
-              onClick={() => switchSlot('cloud')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-1.5 font-medium border transition ${
-                slot === 'cloud'
-                  ? 'bg-sky-600/25 border-sky-500 text-sky-200'
-                  : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              <Cloud className="w-3.5 h-3.5" /> 云服务器节点
-            </button>
-          </div>
-
-          <label className="flex items-center justify-between text-xs font-medium text-zinc-400">
-            <span className="flex items-center gap-1.5">
-              <Server className="w-3.5 h-3.5 text-sky-400" />
-              {slot === 'lan'
-                ? '本机或局域网房主地址'
-                : slot === 'home_wan'
-                ? '家庭公网 / NAS 地址'
-                : '自建云服务器地址'}
-            </span>
-            <div className="flex items-center gap-1.5">
-              {serverReachable === 'idle' && (
-                <span className="text-zinc-500">请填写地址或一键开服</span>
-              )}
-              {serverReachable === 'checking' && (
-                <span className="text-zinc-500 flex items-center gap-1">
-                  <Loader2 className="w-3 h-3 animate-spin" /> 探测中
-                </span>
-              )}
-              {serverReachable === 'ok' && (
-                <span className="text-emerald-400 flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {detectedLan ? '🏠 内网直通' : '🌐 公网可达'} ({hostOnline ? '房主在线' : '待开房'})
-                </span>
-              )}
-              {serverReachable === 'fail' && (
-                <span className="text-rose-400 flex items-center gap-1">
-                  <XCircle className="w-3.5 h-3.5" />
-                  {slot === 'home_wan' ? '房间服务未响应，请核对地址、TCP 端口转发及防火墙' : '房间服务未连通'}
-                </span>
-              )}
-              {normalizedServer && (
-                <button
-                  type="button"
-                  onClick={() => setHealthTick((t) => t + 1)}
-                  title="重新探测服务器连接"
-                  className="rounded p-0.5 text-zinc-400 hover:text-white hover:bg-zinc-800"
-                >
-                  <RefreshCw className="w-3 h-3" />
+                <button type="submit" className="lobby-submit" disabled={connecting}>
+                  {(starting || hostLogin || checkingConnection) && <Loader2 size={17} className="lobby-spin" aria-hidden="true" />}
+                  {starting ? '正在启动房间…' : checkingConnection ? '正在检查连接…' : hostLogin ? '正在验证房主身份…' : submitLabel}
+                  {!connecting && <ArrowRight size={17} aria-hidden="true" />}
                 </button>
               )}
-            </div>
-          </label>
-          <input
-            type="text"
-            value={serverUrl}
-            onChange={(e) => updateCurrentUrl(e.target.value)}
-            disabled={Boolean(waitingKnockId)}
-            placeholder={
-              slot === 'lan'
-                ? 'http://127.0.0.1:3001 或 http://192.168.x.x:3001'
-                : slot === 'home_wan'
-                ? 'http://房主家庭公网IP:3001 或 https://家宽域名:8443'
-                : 'https://你的云服务器域名 或 https://云服务器公网IP'
-            }
-            className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
-          />
+            </form>
+          </section>
 
-          {/* 折叠式部署要求与云服务器一键命令向导 */}
-          <button
-            type="button"
-            onClick={() => setShowDeployGuide((v) => !v)}
-            className="w-full flex items-center justify-between text-[11px] text-sky-300/90 hover:text-sky-200 pt-1"
-          >
-            <span className="inline-flex items-center gap-1">
-              <BookOpen className="w-3.5 h-3.5" />
-              不清楚怎么部署服务器？点此查看「本机开服 vs 云服务器部署要求与一键命令」
-            </span>
-            {showDeployGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
-
-          {showDeployGuide && (
-            <div className="rounded-lg bg-zinc-900/90 border border-zinc-800 p-2.5 text-[11px] text-zinc-300 space-y-2">
-              <div>
-                <div className="font-semibold text-emerald-300 mb-0.5">
-                  方案 A：开房者 Windows 电脑本机开服（零成本）
-                </div>
-                <p className="text-zinc-400 leading-relaxed">
-                  直接点最上方「🚀 一键本机开服并直接进房」即可启动，无需买服务器。家里/同 Wi-Fi 好友填你的 <code className="text-zinc-200">http://192.168.x.x:3001</code> 即可加入；外网好友可配合 Tailscale / ZeroTier 异地组网或路由器转发端口（TCP 3001/7881 + UDP 7882）直连。
-                </p>
+          <aside className={`lobby-screen${favoriteTeam ? '' : ' lobby-screen--wordmark'}`}>
+            {favoriteTeam ? (
+              <div className="lobby-screen__art" aria-hidden="true">
+                <div className="lobby-screen__beam" />
+                <div className="lobby-screen__frame"><Film size={38} strokeWidth={1.15} /></div>
+                <div className="lobby-screen__seats"><i /><i /><i /><i /><i /></div>
               </div>
-              <div className="border-t border-zinc-800 pt-2 space-y-1.5">
-                <div className="font-semibold text-sky-300">
-                  方案 B：租用云服务器部署（多人外网大包间 + 零知识 E2EE）
-                </div>
-                <ul className="list-disc pl-4 text-zinc-400 space-y-0.5">
-                  <li>配置要求：Linux VPS（Ubuntu/Debian，2 核 2G 起，带宽建议 ≥ 5Mbps，已装 Docker）。</li>
-                  <li>云安全组/防火墙需放行：<code className="text-zinc-200">TCP 80, 443, 7881</code> 与 <code className="text-zinc-200">UDP 7882, 3478</code>。</li>
-                </ul>
-                <div className="grid grid-cols-2 gap-1.5 pt-1">
-                  <input
-                    type="text"
-                    value={cloudGuideHost}
-                    onChange={(e) => setCloudGuideHost(e.target.value)}
-                    placeholder="云服务器公网 IP (可选)"
-                    className="rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-[11px] text-white"
-                  />
-                  <input
-                    type="text"
-                    value={cloudGuideDomain}
-                    onChange={(e) => setCloudGuideDomain(e.target.value)}
-                    placeholder="绑定域名 (可选，如 tv.xxx.com)"
-                    className="rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-[11px] text-white"
-                  />
-                </div>
-                <pre className="rounded bg-zinc-950 border border-zinc-800 p-2 text-[10px] font-mono text-zinc-300 overflow-x-auto whitespace-pre-wrap">
-                  {cloudDeployScript}
-                </pre>
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => markCopied('cloudCmd', cloudDeployScript)}
-                    className="inline-flex items-center gap-1 rounded bg-sky-700 hover:bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white"
-                  >
-                    {copiedText === 'cloudCmd' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedText === 'cloudCmd' ? '已复制云服务器部署命令' : '复制云服务器部署命令'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* 零知识端到端加密密钥栏（绝不发往云服务器） */}
-        <div className="mb-3 rounded-xl border border-emerald-800/70 bg-emerald-950/25 p-3 space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 font-semibold text-emerald-300">
-              <Lock className="w-3.5 h-3.5" />
-              零知识端到端加密暗语 {mustHaveE2ee ? '(云端强制开启)' : '(本机/内网可选)'}
-            </span>
-            {keyFingerprint && (
-              <span className="rounded bg-emerald-900/70 px-1.5 py-0.5 text-[10px] font-mono text-emerald-200">
-                指纹 #{keyFingerprint}
-              </span>
-            )}
-          </div>
-          <div className="flex gap-1.5">
-            <input
-              type="password"
-              disabled={Boolean(waitingKnockId)}
-              value={e2eePassphrase}
-              onChange={(e) => setE2eePassphrase(e.target.value)}
-              placeholder={
-                mustHaveE2ee
-                  ? '必填：与好友约定的本场暗语（永不上传云服务器）'
-                  : '选填：留空可直接免密进房，填写则开启全链路端到端加密'
-              }
-              className="flex-1 rounded-lg bg-zinc-950 border border-emerald-700/60 px-3 py-1.5 text-xs text-white focus:border-emerald-400 focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={Boolean(waitingKnockId)}
-              onClick={() => setE2eePassphrase(generateRandomPassphrase())}
-              title="随机生成 128-bit 高强度本场密钥（进房后可一键复制含 #e2ee 锚点的免密邀请链接）"
-              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white"
-            >
-              <Dices className="w-3.5 h-3.5" /> 随机
+            ) : <div className="lobby-screen__wordmark" ref={wordmarkAnchor} aria-hidden="true" />}
+            <button type="button" className="lobby-screen__voice" aria-label="打开麦克风和语音设置" aria-haspopup="dialog" onClick={onOpenVoice}>
+              <span className="lobby-screen__voice-icon"><Mic size={19} /></span>
+              <span><strong>语音设置</strong><small>选择麦克风，调整语音</small></span>
+              <ArrowRight size={17} />
             </button>
-          </div>
+          </aside>
         </div>
-
-        {/* 身份切换 */}
-        <div className="grid grid-cols-2 gap-2 rounded-xl bg-zinc-950 p-1 mb-3">
-          <button
-            type="button"
-            onClick={() => {
-              setTab('guest');
-              setErrorMsg(null);
-            }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
-              tab === 'guest' ? 'bg-sky-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <DoorOpen className="w-4 h-4" />
-            访客敲门入场（即时审核）
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('host');
-              setWaitingKnockId(null);
-              lobbySocket?.disconnect();
-              setErrorMsg(null);
-            }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-medium transition ${
-              tab === 'host' ? 'bg-amber-600 text-white shadow' : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <KeyRound className="w-4 h-4" />
-            房主口令开房
-          </button>
-        </div>
-
-        {/* 3D 小人形象 */}
-        <div className="mb-3 rounded-xl border border-zinc-800 bg-zinc-950/50 p-2.5">
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
-            <div>
-              <span className="text-zinc-400 block mb-1">队服配色</span>
-              <div className="flex gap-1.5">
-                {PRESET_JACKETS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setAvatar((a) => ({ ...a, jacketColor: c }))}
-                    style={{ backgroundColor: c }}
-                    className={`w-5 h-5 rounded-full border-2 ${
-                      avatar.jacketColor === c ? 'border-white scale-110' : 'border-transparent opacity-75'
-                    }`}
-                  />
-                ))}
-              </div>
-            </div>
-            <div>
-              <span className="text-zinc-400 block mb-1">应援棒颜色</span>
-              <div className="flex gap-1.5">
-                {PRESET_STICKS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setAvatar((a) => ({ ...a, glowstickColor: c }))}
-                    style={{ backgroundColor: c }}
-                    className={`w-5 h-5 rounded-full border-2 ${
-                      avatar.glowstickColor === c ? 'border-white scale-110' : 'border-transparent opacity-75'
-                    }`}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {tab === 'guest' ? (
-          <form onSubmit={handleGuestKnock} className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">你的昵称</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={20}
-                  disabled={Boolean(waitingKnockId)}
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  placeholder="例如：阿泽"
-                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-1.5 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">敲门备注</label>
-                <input
-                  type="text"
-                  maxLength={50}
-                  disabled={Boolean(waitingKnockId)}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  placeholder="房主审核可见"
-                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-1.5 text-sm text-white"
-                />
-              </div>
-            </div>
-
-            {errorMsg && (
-              <div className="rounded-lg bg-rose-950/70 border border-rose-800 px-3 py-2 text-xs text-rose-200">
-                {errorMsg}
-              </div>
-            )}
-
-            {waitingKnockId ? (
-              <div className="rounded-xl bg-sky-950/60 border border-sky-700/70 p-3 text-center space-y-1.5">
-                <Loader2 className="w-5 h-5 text-sky-400 animate-spin mx-auto" />
-                <p className="text-xs font-medium text-sky-200">{statusMsg}</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    lobbySocket?.disconnect();
-                    setWaitingKnockId(null);
-                    setStatusMsg(null);
-                  }}
-                  className="text-xs text-zinc-400 underline hover:text-white"
-                >
-                  取消敲门
-                </button>
-              </div>
-            ) : (
-              <button
-                type="submit"
-                disabled={submitting || serverReachable !== 'ok'}
-                className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 py-2.5 text-sm font-semibold text-white transition"
-              >
-                {submitting
-                  ? '正在连接等候室...'
-                  : serverReachable !== 'ok'
-                  ? '请先连接可用的服务器地址'
-                  : '敲门申请进入放映厅'}
-              </button>
-            )}
-          </form>
-        ) : (
-          <form onSubmit={handleHostLogin} className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">房主昵称</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={20}
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  placeholder="房主昵称"
-                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-1.5 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">管理口令 (HOST_PASSWORD)</label>
-                <input
-                  type="password"
-                  required
-                  value={hostPassword}
-                  onChange={(e) => setHostPassword(e.target.value)}
-                  placeholder="本机开服将自动填入"
-                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-1.5 text-sm text-white"
-                />
-              </div>
-            </div>
-
-            {errorMsg && (
-              <div className="rounded-lg bg-rose-950/70 border border-rose-800 px-3 py-2 text-xs text-rose-200">
-                {errorMsg}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting || serverReachable !== 'ok'}
-              className="w-full rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 py-2.5 text-sm font-semibold text-white transition"
-            >
-              {submitting
-                ? '验证中...'
-                : serverReachable !== 'ok'
-                ? desktopMode && slot === 'lan'
-                  ? '请先点击上方「🚀 一键本机开服」'
-                  : '请先填入已部署且连通的服务器地址'
-                : '以房主身份开启放映厅'}
-            </button>
-          </form>
-        )}
-      </div>
+      </main>
+      {appVersion && <span aria-label={'当前版本 ' + appVersion} className="lobby-version">v{appVersion}</span>}
+      {showSettings && <LobbySettings avatar={avatar} team={favoriteTeam} appVersion={appVersion} update={update}
+        onClose={() => setShowSettings(false)} onSelectTeam={onOpenTeam} onAvatar={(field, color) => {
+          setAvatar(previous => ({ ...previous, [field]: color }));
+          try { localStorage.setItem('syncstage_lobby_' + field, color); } catch {}
+        }} />}
     </div>
   );
-};
+}

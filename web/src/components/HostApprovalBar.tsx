@@ -26,6 +26,12 @@ import {
   PictureInPicture2,
   Expand,
   Shrink,
+  PanelRightClose,
+  PanelRightOpen,
+  Square,
+  Users,
+  Lightbulb,
+  LightbulbOff,
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
@@ -68,6 +74,7 @@ interface HostApprovalBarProps {
   onSyncNow: () => void;
   resolvedStreams: ResolvedStreams;
   onApplyMedia: (clear: EncryptedMediaClearPayload, mode: StreamMode, latency: number, catalog: ResolvedStreams) => Promise<boolean>;
+  onStopPlayback: () => Promise<boolean>;
   onSwitchQuality: (slot: StreamSlot, optionId: string) => void;
   onRecoverStream: () => void;
   layoutMode: StageLayoutMode;
@@ -79,6 +86,8 @@ interface HostApprovalBarProps {
   onJumpLiveSelf: () => void;
   cameraMode: TheaterCameraMode;
   onChangeCameraMode: (mode: TheaterCameraMode) => void;
+  houseLightsOn: boolean;
+  onToggleHouseLights: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
   isScreenSharing: boolean;
@@ -91,6 +100,8 @@ interface HostApprovalBarProps {
     codec?: string;
   } | null;
   onOpenScreenShareModal: () => void;
+  sidePanelOpen: boolean;
+  onToggleSidePanel: () => void;
   onAdjustSecondaryOffset: (nextOffset: number) => Promise<void>;
   onAutoAlign: () => Promise<void>;
   autoAlignProgress: number | null;
@@ -132,6 +143,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onSyncNow,
   resolvedStreams,
   onApplyMedia,
+  onStopPlayback,
   onSwitchQuality,
   onRecoverStream,
   layoutMode,
@@ -143,11 +155,15 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onJumpLiveSelf,
   cameraMode,
   onChangeCameraMode,
+  houseLightsOn,
+  onToggleHouseLights,
   isFullscreen,
   onToggleFullscreen,
   isScreenSharing,
   screenCaptureInfo,
   onOpenScreenShareModal,
+  sidePanelOpen,
+  onToggleSidePanel,
   onAdjustSecondaryOffset,
   onAutoAlign,
   autoAlignProgress,
@@ -231,7 +247,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     prevKnockCount.current = knocks.length;
   }, [knocks.length, user.role]);
 
-  const copyE2eeInviteLink = async () => {
+  const copyInviteLink = async () => {
     let base = serverUrl;
     if (
       /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(base) &&
@@ -253,13 +269,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     const link = e2eePassphrase
       ? `${base}/#e2ee=${encodeURIComponent(e2eePassphrase)}`
       : base;
-    navigator.clipboard.writeText(link).then(() => {
-      onNotify(
-        e2eePassphrase
-          ? `🔒 已复制零知识邀请链接 (${base})，#e2ee 密钥仅在好友本地解析`
-          : `📋 已复制放映厅地址: ${base}`
-      );
-    });
+    try {
+      await navigator.clipboard.writeText(link);
+      onNotify('已复制分享链接');
+    } catch {
+      onNotify('复制分享链接失败，请重试');
+    }
   };
 
   const resolvePlatformUrl = async (rawUrl: string, platform: PlatformSelection, cookie?: string): Promise<ResolvedStreamResult> => {
@@ -484,6 +499,21 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const limitMbps = roomState?.homeUploadLimitMbps || 30;
   const overUploadWarn = wanEgressMbps > limitMbps * 0.85;
   const isCloudNode = roomState?.deployMode === 'cloud';
+  const canStopPlayback = roomState?.sourceMode === 'nas_movie' || (
+    roomState?.sourceMode === 'direct_stream' && Boolean(roomState.streamUrl || roomState.secondaryStream?.streamUrl)
+  );
+
+  const stopPlayback = async () => {
+    setApplyingMedia(true);
+    try {
+      if (await onStopPlayback()) {
+        onNotify('已停止全员播放');
+        setShowMediaModal(false);
+      }
+    } finally {
+      setApplyingMedia(false);
+    }
+  };
 
   const isVodOrNas =
     roomState?.sourceMode === 'nas_movie' ||
@@ -542,33 +572,21 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
   return (
     <>
-      <header className="relative z-30 flex flex-col border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
+      <header className="relative z-40 flex flex-col border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2 w-full">
         {/* 左侧：信号源、E2EE 盲中继护盾与带宽状态 */}
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {e2eePassphrase ? (
-            <button
-              type="button"
-              onClick={copyE2eeInviteLink}
-              title="点击复制含 #e2ee 本地密钥锚点的邀请链接"
-              className="inline-flex items-center gap-1 rounded-full bg-emerald-950/80 hover:bg-emerald-900/80 border border-emerald-600/70 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition"
-            >
-              <Lock className="w-3 h-3" />
-              <span>E2EE 零知识{e2eeMediaActive ? '已锁' : '待命'}</span>
-              {fingerprint && <span className="font-mono opacity-80">#{fingerprint}</span>}
-              <Share2 className="w-3 h-3 ml-0.5" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={copyE2eeInviteLink}
-              title="点击复制局域网放映厅加入地址"
-              className="inline-flex items-center gap-1 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-300 transition"
-            >
-              <span>内网直通</span>
-              <Share2 className="w-3 h-3 ml-0.5 text-zinc-400" />
-            </button>
-          )}
+          <button type="button" onClick={copyInviteLink}
+            title={e2eePassphrase
+              ? `复制加密邀请链接 · E2EE ${e2eeMediaActive ? '已锁' : '待命'}${fingerprint ? ` · #${fingerprint}` : ''}`
+              : '复制房间邀请链接'}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
+              e2eePassphrase ? 'border-emerald-600/70 bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/80'
+                : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'}`}>
+            {e2eePassphrase && <Lock className="w-3 h-3" />}
+            <span>分享链接</span>
+            <Share2 className="w-3 h-3 ml-0.5" />
+          </button>
 
           {updateButton && <UpdateButton {...updateButton} />}
 
@@ -736,8 +754,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
         </div>
 
-        {/* 中部：三视角切换 */}
-        <div className="flex items-center gap-1 rounded-xl bg-zinc-900/90 border border-zinc-800 p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-zinc-900/90 border border-zinc-800 p-1">
           <button
             type="button"
             onClick={() => onChangeCameraMode('seat')}
@@ -765,6 +782,16 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           >
             <Armchair className="w-3.5 h-3.5" /> 选座
           </button>
+          <button type="button" onClick={() => onChangeCameraMode('audience')} aria-pressed={cameraMode === 'audience'}
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:text-white aria-pressed:bg-sky-600 aria-pressed:text-white">
+            <Users className="h-3.5 w-3.5" /> 观众席正面
+          </button>
+          <button type="button" onClick={onToggleHouseLights} aria-pressed={houseLightsOn}
+            title={houseLightsOn ? '全房关灯' : '全房开灯'}
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:text-white aria-pressed:bg-amber-800 aria-pressed:text-white">
+            {houseLightsOn ? <LightbulbOff className="h-3.5 w-3.5" /> : <Lightbulb className="h-3.5 w-3.5" />}
+            {houseLightsOn ? '关灯' : '开灯'}
+          </button>
           <button
             type="button"
             onClick={onToggleFullscreen}
@@ -778,13 +805,15 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           </button>
         </div>
 
-        {/* 右侧：敲门审批 + OBS 投屏导播台 + Fy1Sync 选流/NAS + 退出 */}
+        {/* 右侧：敲门审核、投屏、选流与侧栏 */}
         <div className="flex items-center gap-2">
           {isHost && (
-            <div className="relative">
+            <>
               <button
                 type="button"
                 onClick={() => setShowKnocks((v) => !v)}
+                aria-expanded={showKnocks}
+                aria-controls="room-knock-review"
                 className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border transition ${
                   knocks.length > 0
                     ? 'bg-amber-600 border-amber-400 text-white animate-pulse'
@@ -796,7 +825,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               </button>
 
               {showKnocks && (
-                <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl z-50">
+                <div id="room-knock-review" className="absolute right-4 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-bold text-white">等候室入场即时审核</span>
                     <button
@@ -810,7 +839,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   {knocks.length === 0 ? (
                     <p className="text-xs text-zinc-500 py-4 text-center">当前无人敲门等候</p>
                   ) : (
-                    <div className="space-y-2 max-h-72 overflow-y-auto">
+                    <div className="max-h-[min(18rem,45vh)] space-y-2 overflow-y-auto">
                       {knocks.map((k) => (
                         <div
                           key={k.knockId}
@@ -869,7 +898,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   )}
                 </div>
               )}
-            </div>
+            </>
           )}
 
           {canShare && (
@@ -885,7 +914,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               <MonitorUp className="w-3.5 h-3.5" />
               {isScreenSharing
                 ? `投屏导播 (${screenCaptureInfo?.height || 1080}p${screenCaptureInfo?.fps || 60}${screenCaptureInfo?.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
-                : 'OBS 投屏'}
+                : '投屏'}
             </button>
           )}
 
@@ -899,6 +928,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               {isCloudNode ? '多源加密选流' : '选流 / 本地影库'}
             </button>
           )}
+
+          <button type="button" onClick={onToggleSidePanel} aria-controls="room-side-panel" aria-expanded={sidePanelOpen}
+            aria-label={sidePanelOpen ? '收起侧栏' : '展开侧栏'} title={sidePanelOpen ? '收起侧栏' : '展开侧栏'}
+            className="inline-flex items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800">
+            {sidePanelOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
+          </button>
 
           <button
             type="button"
@@ -1211,7 +1246,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       {showMediaModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
           <div className="w-full max-w-2xl rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl space-y-4 my-auto">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex gap-2 rounded-xl bg-zinc-950 p-1">
                 <button
                   type="button"
@@ -1238,13 +1273,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </button>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setShowMediaModal(false)}
-                className="text-zinc-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-3">
+                {canStopPlayback && (
+                  <button type="button" onClick={stopPlayback} disabled={applyingMedia}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-600 disabled:opacity-50">
+                    <Square className="w-3.5 h-3.5 fill-current" /> 停止播放
+                  </button>
+                )}
+                <button type="button" onClick={() => setShowMediaModal(false)} aria-label="关闭选流"
+                  className="text-zinc-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {modalTab === 'external' ? (

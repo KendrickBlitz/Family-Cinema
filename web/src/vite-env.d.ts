@@ -62,6 +62,7 @@ interface DesktopUpdateProgress {
 interface Window {
   syncstageDesktop?: {
     isDesktop?: boolean;
+    appVersion?: string;
     windowsDisplayCapture?: boolean;
     configureVoiceKey?: (key: number | null) => Promise<void>;
     onVoiceKey?: (callback: (key: number, down: boolean) => void) => () => void;

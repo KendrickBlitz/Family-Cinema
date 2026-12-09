@@ -251,7 +251,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
           <div>
             <h2 className="text-base font-bold text-white flex items-center gap-2">
               <Monitor className="w-4 h-4 text-purple-400" />
-              OBS 级投屏导播台（选窗 / 选屏 / 比例裁剪 / 混音推流）
+              投屏导播台（选窗 / 选屏 / 比例裁剪 / 混音推流）
             </h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
               {isScreenSharing && screenCaptureInfo

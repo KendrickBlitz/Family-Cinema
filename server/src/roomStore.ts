@@ -11,6 +11,7 @@ import type {
   ScreenTransformConfig,
   SecondaryAudioStream,
   StreamMode,
+  TheaterLook,
   TheaterMember,
 } from './types.js';
 
@@ -45,7 +46,7 @@ export class TheaterRoomStore {
 
   private knockQueue = new Map<string, KnockRequestItem>();
   private sessions = new Map<string, ApprovedSession>();
-  private memberRuntime = new Map<string, { seatId: number | null; driftMs: number }>();
+  private memberRuntime = new Map<string, { seatId: number | null; driftMs: number; look?: TheaterLook }>();
   private driftDirty = false;
 
   private state: Omit<
@@ -76,6 +77,7 @@ export class TheaterRoomStore {
     playbackRate: 1.0,
     targetLiveLatencySec: 8,
     curtainOpen: true,
+    houseLightsOn: false,
     propsMuted: false,
     bgmTrack: null,
   };
@@ -296,6 +298,16 @@ export class TheaterRoomStore {
     return true;
   }
 
+  updateLook(userId: string, yaw: number, pitch: number): TheaterLook | undefined {
+    const runtime = this.memberRuntime.get(userId);
+    const now = Date.now();
+    if (!runtime?.seatId || !Number.isFinite(yaw) || !Number.isFinite(pitch) ||
+        (runtime.look && now - runtime.look.updatedAt < 65)) return;
+    const look = { yaw: Math.max(-1.3, Math.min(1.3, yaw)), pitch: Math.max(-0.55, Math.min(0.6, pitch)), updatedAt: now };
+    runtime.look = look;
+    return look;
+  }
+
   updateAvatar(userId: string, patch: Partial<FanAvatar>): boolean {
     for (const s of this.sessions.values()) {
       if (s.userId === userId) {
@@ -486,6 +498,12 @@ export class TheaterRoomStore {
     };
   }
 
+  setHouseLights(on: boolean): boolean {
+    if (this.state.houseLightsOn === on) return false;
+    this.state.houseLightsOn = on;
+    return true;
+  }
+
   setPropsMuted(muted: boolean) {
     this.state.propsMuted = muted;
   }
@@ -509,6 +527,7 @@ export class TheaterRoomStore {
           seatId: rt?.seatId ?? null,
           driftMs: rt?.driftMs ?? 0,
           avatar: s.avatar,
+          look: rt?.look,
         });
       }
     }

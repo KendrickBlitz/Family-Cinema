@@ -1,0 +1,168 @@
+{
+  "ranking": "https://www.hltv.org/ranking/teams/2026/december/7",
+  "date": "2026-12-07",
+  "teams": [
+    {
+      "id": "furia",
+      "name": "FURIA",
+      "rank": 1,
+      "url": "https://img-cdn.hltv.org/teamlogo/mvNQc4csFGtxXk5guAh8m1.svg?ixlib=java-2.1.0&s=11e5056829ad5d6c06c5961bbe76d20c"
+    },
+    {
+      "id": "mouz",
+      "name": "MOUZ",
+      "rank": 2,
+      "url": "https://img-cdn.hltv.org/teamlogo/IejtXpquZnE8KqYPB1LNKw.svg?ixlib=java-2.1.0&s=7fd33b8def053fbfd8fdbb58e3bdcd3c"
+    },
+    {
+      "id": "spirit",
+      "name": "Spirit",
+      "rank": 3,
+      "url": "https://img-cdn.hltv.org/teamlogo/ywdn4tmAvXfllLeV2SkkvF.png?ixlib=java-2.1.0&w=50&s=9c70c7fbb048348f70f686acd2369c58"
+    },
+    {
+      "id": "vitality",
+      "name": "Vitality",
+      "rank": 4,
+      "url": "https://img-cdn.hltv.org/teamlogo/yeXBldn9w8LZCgdElAenPs.png?ixlib=java-2.1.0&w=50&s=15eaba0b75250065d20162d2cb05e3e6"
+    },
+    {
+      "id": "falcons",
+      "name": "Falcons",
+      "rank": 5,
+      "url": "https://img-cdn.hltv.org/teamlogo/4eJSkDQINNM6Tbs4WvLzkN.png?ixlib=java-2.1.0&w=50&s=d8c857ea47046f61eca695beab0d12ef"
+    },
+    {
+      "id": "aurora",
+      "name": "Aurora",
+      "rank": 6,
+      "url": "https://img-cdn.hltv.org/teamlogo/yJzPNOeXlyiniNxanYJCrv.png?ixlib=java-2.1.0&w=50&s=2c08f70c2f2f8c2024a438ddcf19bbf1"
+    },
+    {
+      "id": "betboom",
+      "name": "BETBOOM",
+      "rank": 7,
+      "url": "https://img-cdn.hltv.org/teamlogo/G4ZrdB0-q41USPd_z27IQA.png?ixlib=java-2.1.0&w=50&s=9c15ddf70f9c66399d4a47e0d8e93511"
+    },
+    {
+      "id": "navi",
+      "name": "Natus Vincere",
+      "rank": 8,
+      "url": "https://img-cdn.hltv.org/teamlogo/9iMirAi7ArBLNU8p3kqUTZ.svg?ixlib=java-2.1.0&s=4dd8635be16122656093ae9884675d0c"
+    },
+    {
+      "id": "fut",
+      "name": "FUT",
+      "rank": 9,
+      "url": "https://img-cdn.hltv.org/teamlogo/Os71GAOy8KDuQFc0M8HE6O.png?ixlib=java-2.1.0&w=50&s=86f2bded6bcb7c690a42a62250ed69e7"
+    },
+    {
+      "id": "mongolz",
+      "name": "The MongolZ",
+      "rank": 10,
+      "url": "https://img-cdn.hltv.org/teamlogo/bRk2sh_tSTO6fq1GLhgcal.png?ixlib=java-2.1.0&w=50&s=8b08e53858eb817852ae74b30a30151d"
+    },
+    {
+      "id": "nemiga",
+      "name": "Nemiga",
+      "rank": 11,
+      "url": "https://img-cdn.hltv.org/teamlogo/6ZPCm5r3XyGByXkFGiRnLh.png?ixlib=java-2.1.0&w=50&s=daa0328ebd0143763544b564610721e9"
+    },
+    {
+      "id": "g2",
+      "name": "G2",
+      "rank": 12,
+      "url": "https://img-cdn.hltv.org/teamlogo/zFLwAELOD15BjJSDMMNBWQ.png?ixlib=java-2.1.0&w=50&s=affb583e6716d8ee904826992255cc4b"
+    },
+    {
+      "id": "1win",
+      "name": "1win",
+      "rank": 13,
+      "url": "https://img-cdn.hltv.org/teamlogo/zbmzI2IMFNwHUvTO4EHaTZ.png?ixlib=java-2.1.0&w=50&s=fd29838f5b22b76075de4c80c2e04c0b"
+    },
+    {
+      "id": "parivision",
+      "name": "PARIVISION",
+      "rank": 14,
+      "url": "https://img-cdn.hltv.org/teamlogo/MFcDe-M8wfGOUU6x4sRELR.png?ixlib=java-2.1.0&w=50&s=1d91076a58b354d8c3eaeda3162c292e"
+    },
+    {
+      "id": "legacy",
+      "name": "Legacy",
+      "rank": 15,
+      "url": "https://img-cdn.hltv.org/teamlogo/RWbHH6RA8uGwJurGeLFvSr.png?ixlib=java-2.1.0&w=50&s=3d251032e156cab2f6df8c630ca29745"
+    },
+    {
+      "id": "liquid",
+      "name": "Liquid",
+      "rank": 16,
+      "url": "https://img-cdn.hltv.org/teamlogo/JMeLLbWKCIEJrmfPaqOz4O.svg?ixlib=java-2.1.0&s=c02caf90234d3a3ebac074c84ba1ea62"
+    },
+    {
+      "id": "nip",
+      "name": "Ninjas in Pyjamas",
+      "rank": 17,
+      "url": "https://img-cdn.hltv.org/teamlogo/mbY2YeFKUAbL9NyO6ab7-c.png?ixlib=java-2.1.0&w=50&s=33901dc1e88dc81e479574095806fcb9"
+    },
+    {
+      "id": "mibr",
+      "name": "MIBR",
+      "rank": 18,
+      "url": "https://img-cdn.hltv.org/teamlogo/m_JQ624LNFHWiUY-25uuaE.png?ixlib=java-2.1.0&w=50&s=80a1e479dd1b15b974d3e2d5588763af"
+    },
+    {
+      "id": "9z",
+      "name": "9z",
+      "rank": 19,
+      "url": "https://img-cdn.hltv.org/teamlogo/ih4DgTvRI4y8l9DKevo2G8.png?ixlib=java-2.1.0&w=50&s=1348941de4a36a47d1e3bc5a7e25020a"
+    },
+    {
+      "id": "eternal-fire",
+      "name": "Eternal Fire",
+      "rank": 20,
+      "url": "https://img-cdn.hltv.org/teamlogo/Tafdq71X3B_-73b73bAixr.png?ixlib=java-2.1.0&w=50&s=f1505e0f7e03bed0d0d2b4c809768198"
+    },
+    {
+      "id": "100-thieves",
+      "name": "100 Thieves",
+      "rank": 21,
+      "url": "https://img-cdn.hltv.org/teamlogo/8ypjXDe-cyvtUGWqzqhjce.png?ixlib=java-2.1.0&w=50&s=05f0b2eb2afcdcf1f28f819091cb10b2"
+    },
+    {
+      "id": "astralis",
+      "name": "Astralis",
+      "rank": 22,
+      "url": "https://img-cdn.hltv.org/teamlogo/9bgXHp-oh1oaXr7F0mTGmd.svg?ixlib=java-2.1.0&s=f567161ab183001be33948b98c4b2067"
+    },
+    {
+      "id": "faze",
+      "name": "FaZe",
+      "rank": 23,
+      "url": "https://img-cdn.hltv.org/teamlogo/Wo9goa1eRNUtd6NLvrmwW8.png?ixlib=java-2.1.0&w=50&s=76961474d23680012b25722a8253c7dc"
+    },
+    {
+      "id": "big",
+      "name": "BIG",
+      "rank": 24,
+      "url": "https://img-cdn.hltv.org/teamlogo/yQB6cm3KZ_BcyrgppBQMjc.svg?ixlib=java-2.1.0&s=06825290bfb61c9f8467f5c323f51974"
+    },
+    {
+      "id": "b8",
+      "name": "B8",
+      "rank": 25,
+      "url": "https://img-cdn.hltv.org/teamlogo/rUIL5D299QDtRjXR2rxqV_.png?ixlib=java-2.1.0&w=50&s=3c6cf22f3a3c85a5fb69af20395bebfc"
+    },
+    {
+      "id": "tyloo",
+      "name": "TYLOO",
+      "rank": null,
+      "url": "https://img-cdn.hltv.org/teamlogo/hMPKtNMDxp07n3lrBEHCuq.svg?ixlib=java-2.1.0&s=6d22fc4af07d0cd9d31fcd7f3023af9a"
+    },
+    {
+      "id": "lynn-vision",
+      "name": "Lynn Vision",
+      "rank": null,
+      "url": "https://img-cdn.hltv.org/teamlogo/DPcHT21uWwK1hDD_3txlL9.png?ixlib=java-2.1.0&w=50&s=4b5d5a187f00caf9bbae2d0fcbca6ff6"
+    }
+  ]
+}

@@ -25,12 +25,14 @@ const EVENTS: &[&str] = &[
     "room:set_screen_transform",
     "theater:pick_seat",
     "theater:update_avatar",
+    "theater:look",
     "theater:react",
     "chat:send",
     "theater:voice_clip_relay",
     "sound:trigger",
     "bgm:set",
     "room:mute_props",
+    "theater:set_lights",
 ];
 
 pub fn register(app: &App) {
@@ -344,11 +346,28 @@ async fn handle(app: &App, socket: &SocketRef, session: &Session, event: &str, p
                 app.emit("room:members", &app.snapshot().members).await;
             }
         }
+        "theater:look" => {
+            let look = app.room.lock().unwrap().update_look(id, socket.id, &p);
+            if let Some(look) = look {
+                let _ = socket.broadcast().emit(
+                    "theater:look",
+                    &json!({"userId":id,"yaw":look.yaw,"pitch":look.pitch,"updatedAt":look.updated_at}),
+                ).await;
+            }
+        }
         "theater:react" => reaction(app, session, str_value(&p["type"])).await,
         "chat:send" => chat(app, user, &p).await,
         "theater:voice_clip_relay" => voice(app, session, &p).await,
         "sound:trigger" => sound(app, session, str_value(&p["soundId"])).await,
         "bgm:set" if host => bgm(app, &p).await,
+        "theater:set_lights" => {
+            let changed = p["on"].as_bool().is_some_and(|on| {
+                app.room.lock().unwrap().set_house_lights(&session.session_id, socket.id, on)
+            });
+            if changed {
+                app.state().await;
+            }
+        }
         _ => {
             let changed = change_room(&mut app.room.lock().unwrap(), session, event, &p);
             if changed {
@@ -427,6 +446,7 @@ async fn reaction(app: &App, session: &Session, kind: &str) {
         "throw_popcorn",
         "throw_slipper",
         "throw_confetti",
+        "throw_house",
     ];
     if !ALLOWED.contains(&kind) {
         return;

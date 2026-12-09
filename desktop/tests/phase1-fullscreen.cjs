@@ -39,6 +39,8 @@ module.exports = async function checkFullscreen(port) {
       }
     })()`);
     assert(pixels, 'Fullscreen 3D display has no advancing non-black video');
+    assert(await evaluate(`['开灯', '观众席正面'].every(label =>
+      [...document.fullscreenElement.querySelectorAll('button')].some(button => button.textContent.trim() === label))`));
     await evaluate('document.exitFullscreen()');
     assert(await evaluate('!document.fullscreenElement'));
     console.log('PASS fullscreen subtree, advancing direct video and theater RGBA', pixels);

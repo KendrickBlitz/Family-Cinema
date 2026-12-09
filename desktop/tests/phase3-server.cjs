@@ -287,7 +287,7 @@ function seal(bytes) {
   return Buffer.concat([iv, encrypted, cipher.getAuthTag()]).toString('base64');
 }
 
-async function approve(origin, host, name, accepted) {
+async function approve(origin, host, name, accepted, avatar = { accessory: 'cap' }) {
   const lobby = socket(origin, '/lobby', null, { transports: ['polling'] });
   const status = event(lobby, 'lobby:status');
   lobby.connect();
@@ -296,7 +296,7 @@ async function approve(origin, host, name, accepted) {
   assert.deepEqual(err, { message: '请输入昵称后再敲门' });
   const knock = event(host, 'host:knock_list', p => p.knocks.some(k => k.nickname === name));
   const waiting = await send(lobby, 'lobby:knock', {
-    nickname: ' ' + name + ' ', note: ' test ', avatar: { accessory: 'cap' },
+    nickname: ' ' + name + ' ', note: ' test ', avatar,
   }, lobby, 'lobby:waiting');
   const pending = (await knock).knocks.find(k => k.knockId === waiting.knockId);
   assert.equal(waiting.hostOnline, true);
@@ -462,16 +462,32 @@ async function roomContract(origin, movies) {
   const { socket: host, state: initial } = await connectRoom(origin, hostAuth.token);
   assert.equal(initial.members[0].seatId, 11);
   assert.equal(initial.members[0].isLan, true);
+  assert.equal(initial.houseLightsOn, false);
+  await send(host, 'theater:set_lights', { on: true }, host, 'room:state', state => state.houseLightsOn === true);
 
   const rejected = await approve(origin, host, 'Rejected', false);
   assert.deepEqual(rejected, { reason: '房主未批准本次入场申请' });
-  const viewer = await approve(origin, host, 'Viewer', true);
+  const viewer = await approve(origin, host, 'Viewer', true, { teamId: 'tyloo', accessory: 'cap', jacketColor: '#9e252d', glowstickColor: '#f04136' });
   const jwt = claims(viewer.token);
   assert.equal(jwt.exp - jwt.iat, 6 * 3600);
   assert.deepEqual(claims(viewer.livekitToken).video.canPublishSources, ['microphone']);
   const { socket: guest, state: joined } = await connectRoom(origin, viewer.token, { transports: ['websocket'] });
   assert.equal(joined.members[1].seatId, 10);
   assert.equal(joined.members[1].avatar.accessory, 'cap');
+  assert.equal(joined.members[1].avatar.teamId, 'tyloo');
+  assert.equal(joined.members[1].avatar.jacketColor, '#9e252d');
+  assert.equal(joined.members[1].avatar.glowstickColor, '#f04136');
+  const { members: withGuest } = await send(host, 'player:control', { isPlaying: false }, host, 'room:state',
+    state => state.members.some(m => m.userId === viewer.user.userId && m.avatar.teamId === 'tyloo'));
+  assert.equal(withGuest.find(m => m.userId === viewer.user.userId).avatar.accessory, 'cap');
+  const changedTeam = await send(guest, 'theater:update_avatar', {
+    teamId: 'lynn-vision', jacketColor: '#453220', glowstickColor: '#e1a942', accessory: 'cap',
+  }, host, 'room:members', members => members.some(m => m.userId === viewer.user.userId && m.avatar.teamId === 'lynn-vision'));
+  assert.equal(changedTeam.find(m => m.userId === viewer.user.userId).avatar.glowstickColor, '#e1a942');
+  assert.equal(joined.houseLightsOn, true);
+  await send(guest, 'theater:set_lights', { on: false }, host, 'room:state', state => state.houseLightsOn === false);
+  await send(host, 'theater:set_lights', { on: true }, guest, 'room:state', state => state.houseLightsOn === true);
+  console.log('Room lights synchronized in both directions, including a guest who joined after lights were turned on');
   const member = s => s.find(u => u.userId === viewer.user.userId);
   const room = send(host, 'room:set_stream', { streamUrl: fixture + '/media/clip.mp4', mode: 'vod', streamTitle: 'Fixture' }, guest, 'room:state', p => p.streamTitle === 'Fixture');
   assert.equal((await room).isPlaying, true);
@@ -490,12 +506,21 @@ async function roomContract(origin, movies) {
     guest, 'room:state', s => s.screenTransform.aspectMode === 'cover')).screenTransform.cropTop, 0.45);
   const seat = await send(guest, 'theater:pick_seat', { seatId: 7 }, host, 'room:members', s => member(s)?.seatId === 7);
   assert.equal(member(seat).role, 'viewer');
-  await send(guest, 'theater:update_avatar', { badgeText: 'GUEST' }, host, 'room:members', s => member(s)?.avatar.badgeText === 'GUEST');
+  const look = await send(guest, 'theater:look', { yaw: 4, pitch: -4 }, host, 'theater:look');
+  assert.equal(look.userId, viewer.user.userId);
+  assert.equal(look.yaw, 1.3);
+  assert.equal(look.pitch, -0.55);
+  const appearance = await send(guest, 'theater:update_avatar', { badgeText: 'GUEST' }, host, 'room:members', s => member(s)?.avatar.badgeText === 'GUEST');
+  assert.deepEqual(member(appearance).look, { yaw: 1.3, pitch: -0.55, updatedAt: look.updatedAt });
   const drift = await send(guest, 'player:report', { driftMs: 17.6 }, host, 'room:members', s => member(s)?.driftMs === 18);
   assert.equal(member(drift).seatId, 7);
   const reaction = await send(guest, 'theater:react', { type: 'throw_popcorn' }, host, 'theater:reaction');
   assert.equal(reaction.seatId, 7);
   assert.equal(reaction.type, 'throw_popcorn');
+  await delay(600);
+  const house = await send(guest, 'theater:react', { type: 'throw_house' }, host, 'theater:reaction');
+  assert.equal(house.seatId, 7);
+  assert.equal(house.type, 'throw_house');
   const cipher = seal(Buffer.from('private chat'));
   const chat = await send(guest, 'chat:send', { text: 'never relay', color: 'red', encryptedChatEnvelope: cipher }, host, 'chat:message');
   assert.equal(chat.text, '');
@@ -567,6 +592,13 @@ async function compareNode(results, movies) {
     assert.deepEqual(grant(nodeAuth), grant(results.hostAuth));
     const normalize = s => ({ ...s, baseServerTime: 0, serverNow: 0, members: s.members.map(m => ({ ...m, userId: '' })) });
     assert.deepEqual(normalize(state), normalize(results.initial));
+    await send(host, 'theater:set_lights', { on: true }, host, 'room:state', state => state.houseLightsOn === true);
+    const viewer = await approve(origin, host, 'Light viewer', true);
+    const { socket: guest, state: joined } = await connectRoom(origin, viewer.token);
+    assert.equal(joined.houseLightsOn, true);
+    await send(guest, 'theater:set_lights', { on: false }, host, 'room:state', state => state.houseLightsOn === false);
+    guest.disconnect();
+    console.log('Node room lights synchronized with the host and the newly joined viewer');
     const authorized = api(origin, nodeAuth.token);
     assert.deepEqual(await (await authorized('/api/nas/browse')).json(), results.list);
     assert.deepEqual(await (await authorized('/api/nas/probe?relPath=clip.mp4')).json(), results.probe);

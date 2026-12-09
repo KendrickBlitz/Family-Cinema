@@ -22,6 +22,7 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
   const [catalog, setCatalog] = useState<ResolvedStreams>({});
   const attempted = useRef<Record<StreamSlot, Set<string>>>({ primary: new Set(), secondary: new Set() });
   const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const stoppedUrl = useRef<string | null>(null);
   const pending = useRef<{
     snapshot: RoomStateSnapshot;
     clear: EncryptedMediaClearPayload;
@@ -38,10 +39,15 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
   useEffect(() => {
     setCatalog({});
     pending.current = null;
+    stoppedUrl.current = null;
     resetFallback();
   }, [sessionId]);
 
   const directRoom = roomState?.sourceMode === 'direct_stream' ? roomState : null;
+  const directUrl = directRoom?.streamUrl;
+  useEffect(() => {
+    if (stoppedUrl.current !== directUrl) stoppedUrl.current = null;
+  }, [directUrl]);
   const primary = currentStreamOption(catalog.primary, directRoom?.streamUrl || '', directRoom?.primaryAudioUrl || '');
   const secondary = currentStreamOption(catalog.secondary, directRoom?.secondaryStream?.streamUrl || '');
   const resolved: ResolvedStreams = {
@@ -85,12 +91,13 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
 
   async function publish(
     connection: Socket, clear: EncryptedMediaClearPayload, mode: StreamMode,
-    latency: number, snapshot?: RoomStateSnapshot, secondaryOnly = false,
+    latency: number, snapshot?: RoomStateSnapshot, secondaryOnly = false, stopping = false,
   ) {
     if (!passphrase && snapshot?.encryptedMediaEnvelope) throw new Error('Missing stream key');
     const encryptedMediaEnvelope = passphrase ? await encryptJsonPayload(passphrase, clear) : null;
     if (!connection.connected || connection !== latest.current.socket || sessionId !== latest.current.sessionId ||
-        (snapshot && latest.current.roomState?.sourceMode !== 'direct_stream')) throw new Error('Room changed');
+        (snapshot && latest.current.roomState?.sourceMode !== 'direct_stream') ||
+        (stopping && latest.current.roomState?.sourceMode === 'webrtc_screenshare')) throw new Error('Room changed');
     if (snapshot) pending.current = { snapshot, clear, envelope: encryptedMediaEnvelope };
     else pending.current = null;
 
@@ -102,8 +109,10 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
         referer: encryptedMediaEnvelope ? '' : clear.referer,
         mode, targetLiveLatencySec: latency, encryptedMediaEnvelope,
       });
-      // Legacy room servers reset playback on room:set_stream.
-      if (snapshot) {
+      if (stopping) {
+        connection.emit('player:control', { isPlaying: false, mediaTime: 0, curtainOpen: false });
+      } else if (snapshot) {
+        // Legacy room servers reset playback on room:set_stream.
         const room = latest.current.roomState || snapshot;
         const elapsed = room.isPlaying ? Math.max(0, Date.now() - room.baseServerTime) / 1000 : 0;
         connection.emit('player:control', {
@@ -120,13 +129,28 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
   const apply = (clear: EncryptedMediaClearPayload, mode: StreamMode, latency: number, nextCatalog: ResolvedStreams) =>
     schedule(async (connection) => {
       await publish(connection, clear, mode, latency);
+      stoppedUrl.current = null;
       resetFallback();
       setCatalog(nextCatalog);
     });
 
+  const stop = () => schedule(async (connection) => {
+    const room = latest.current.roomState;
+    if (!room || room.sourceMode === 'webrtc_screenshare' || (room.encryptedMediaEnvelope && !passphrase)) {
+      throw new Error('当前无法停止片源');
+    }
+    const clear: EncryptedMediaClearPayload = {
+      streamUrl: '', primaryAudioUrl: '', streamTitle: '等待选流 / 投屏', referer: '', secondaryStream: null,
+    };
+    await publish(connection, clear, 'vod', room.targetLiveLatencySec, undefined, false, true);
+    stoppedUrl.current = room.streamUrl;
+    resetFallback();
+    setCatalog({});
+  });
+
   const patch = (update: StreamPatch, secondaryOnly: boolean) => schedule(async (connection) => {
     const snapshot = latest.current.roomState;
-    if (snapshot?.sourceMode !== 'direct_stream' || !snapshot.streamUrl) return;
+    if (snapshot?.sourceMode !== 'direct_stream' || !snapshot.streamUrl || snapshot.streamUrl === stoppedUrl.current) return;
     const prior = pending.current;
     const waitingForEcho = prior && (prior.snapshot === snapshot ||
       (prior.envelope && prior.snapshot.encryptedMediaEnvelope === snapshot.encryptedMediaEnvelope));
@@ -168,7 +192,7 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
     const url = slot === 'primary' ? directRoom?.streamUrl : directRoom?.secondaryStream?.streamUrl;
     const result = resolved[slot];
     const failed = slot === 'primary' ? primary : secondary;
-    if (!host || !socket?.connected || failedUrl !== url || !result || !failed) return false;
+    if (!host || !socket?.connected || directUrl === stoppedUrl.current || failedUrl !== url || !result || !failed) return false;
     const tried = attempted.current[slot];
     tried.add(failed.id);
     const available = result.options.filter((item) => !tried.has(item.id) && item.url !== failed.url);
@@ -182,5 +206,5 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
     return true;
   };
 
-  return { resolved, identities, apply, patch, select, tryFallback, resetFallback };
+  return { resolved, identities, apply, stop, patch, select, tryFallback, resetFallback };
 }
