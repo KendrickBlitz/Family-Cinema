@@ -1,3 +1,4 @@
+import { receiveScreen, type DecodedScreen } from '../utils/webcodecsScreen';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import {
   ExternalE2EEKeyProvider,
@@ -7,6 +8,8 @@ import {
   Track,
   type LocalAudioTrack,
   type LocalVideoTrack,
+  type LocalTrackPublication,
+  type RemoteVideoTrack,
   type Participant,
   type RemoteTrack,
   type RemoteTrackPublication,
@@ -25,6 +28,7 @@ import {
   type ScreenSharePublishConfig,
   type TheaterMember,
 } from '../types';
+import { publishNativeScreen, type NativeShare } from '../utils/nativeScreenShare';
 import { createVoicePlayback } from '../utils/voicePlayback';
 import { createRemoteAudioInput } from '../utils/remoteAudioInput';
 import { CinemaAudioEngine } from '../utils/cinemaAudioEngine';
@@ -33,70 +37,8 @@ import {
   resolvePublishVideoCodec,
 } from '../utils/codecCapabilities';
 
-// 零延迟立体声 48kHz Float32 PCM 环形缓冲 AudioWorklet（用于接收 Electron wasapi-capture.exe 进程级无回环音频）
-const WASAPI_PCM_WORKLET_CODE = `
-class WasapiPcmProcessor extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.cap = 24000; // 0.5s stereo frames @ 48kHz
-    this.left = new Float32Array(this.cap);
-    this.right = new Float32Array(this.cap);
-    this.rIdx = 0;
-    this.wIdx = 0;
-    this.count = 0;
-    this.port.onmessage = (e) => {
-      const data = e.data;
-      if (!(data instanceof Float32Array)) return;
-      const frames = data.length >> 1;
-      for (let i = 0; i < frames; i++) {
-        this.left[this.wIdx] = data[i * 2];
-        this.right[this.wIdx] = data[i * 2 + 1];
-        this.wIdx = (this.wIdx + 1) % this.cap;
-        if (this.count < this.cap) {
-          this.count++;
-        } else {
-          this.rIdx = (this.rIdx + 1) % this.cap;
-        }
-      }
-      // 控制最大累积延迟不超过 ~90ms，防止音画缓慢漂移
-      const maxLag = 4320;
-      if (this.count > maxLag) {
-        const drop = this.count - 1920;
-        this.rIdx = (this.rIdx + drop) % this.cap;
-        this.count -= drop;
-      }
-    };
-  }
-  process(_inputs, outputs) {
-    const outL = outputs[0][0];
-    const outR = outputs[0][1] || outL;
-    if (!outL) return true;
-    const n = outL.length;
-    if (this.count >= n) {
-      for (let i = 0; i < n; i++) {
-        outL[i] = this.left[this.rIdx];
-        if (outR !== outL) outR[i] = this.right[this.rIdx];
-        this.rIdx = (this.rIdx + 1) % this.cap;
-      }
-      this.count -= n;
-    } else {
-      for (let i = 0; i < n; i++) {
-        if (this.count > 0) {
-          outL[i] = this.left[this.rIdx];
-          if (outR !== outL) outR[i] = this.right[this.rIdx];
-          this.rIdx = (this.rIdx + 1) % this.cap;
-          this.count--;
-        } else {
-          outL[i] = 0;
-          if (outR !== outL) outR[i] = 0;
-        }
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('wasapi-pcm-processor', WasapiPcmProcessor);
-`;
+import wasapiWorkletUrl from '../utils/wasapiPcmWorklet.js?url&no-inline';
+
 
 class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
   name = 'rnnoise-wasm-processor';
@@ -108,7 +50,9 @@ class RnnoiseTrackProcessor implements TrackProcessor<Track.Kind.Audio, AudioPro
   private destNode?: MediaStreamAudioDestinationNode;
 
   async init(opts: AudioProcessorOptions): Promise<void> {
-    if (opts.audioContext) {
+    // RNNoise WASM strictly expects 48 kHz frames; only share LiveKit's AudioContext
+    // when its hardware sample rate is 48 kHz, otherwise create a dedicated 48 kHz context.
+    if (opts.audioContext && opts.audioContext.sampleRate === 48000) {
       this.ctx = opts.audioContext;
       this.ownsCtx = false;
     } else {
@@ -188,7 +132,6 @@ interface ScreenShareAudioMixer {
   dest: MediaStreamAudioDestinationNode;
   meterTimerId: number;
   unsubWasapi?: () => void;
-  workletBlobUrl?: string;
 }
 
 interface UseVoiceAndScreenParams {
@@ -197,6 +140,7 @@ interface UseVoiceAndScreenParams {
   e2eePassphrase: string;
   e2eeRequired: boolean;
   socket: Socket | null;
+  screenSharerIdentity?: string | null;
   screenVideoRef: React.RefObject<HTMLVideoElement | null>;
   directVideoRef?: React.RefObject<HTMLVideoElement | null>;
   primaryAudioRef?: React.RefObject<HTMLAudioElement | null>;
@@ -217,6 +161,7 @@ export function useVoiceAndScreen({
   e2eeRequired,
   socket,
   screenVideoRef,
+  screenSharerIdentity,
   directVideoRef,
   primaryAudioRef,
   members,
@@ -236,6 +181,16 @@ export function useVoiceAndScreen({
   const spatialOutElRef = useRef<HTMLAudioElement | null>(null);
   const remoteAudioMap = useRef<Map<string, RemoteAudioPipeline>>(new Map());
   const cinemaEngineRef = useRef<CinemaAudioEngine | null>(null);
+  const nativeShareRef = useRef<NativeShare | null>(null);
+  const decodedScreenRef = useRef<DecodedScreen | null>(null);
+  const sharerRef = useRef(screenSharerIdentity);
+  sharerRef.current = screenSharerIdentity;
+  const [screenNotice, setScreenNotice] = useState('');
+  const closeNativeShare = useCallback(async () => {
+    const share = nativeShareRef.current;
+    nativeShareRef.current = null;
+    await share?.close().catch(() => {});
+  }, []);
   const statsTimerRef = useRef<number | null>(null);
 
   // OBS-style screen share local media & pre-publish audio mixer refs
@@ -249,19 +204,20 @@ export function useVoiceAndScreen({
   const [e2eeError, setE2eeError] = useState<string | null>(null);
   const [micEnabled, setMicEnabled] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
-  const [localPreview, setLocalPreview] = useState<LocalVideoTrack | null>(null);
+  const [localPreview, setLocalPreview] = useState<LocalVideoTrack | RemoteVideoTrack | null>(null);
   const preferGameRef = useRef(false);
   const [localPreviewSuspended, setLocalPreviewSuspended] = useState(false);
   useEffect(() => {
     const el = screenVideoRef.current;
-    if (!el || !localPreview) {
+    if (!el || (!localPreview && !isScreenSharing)) {
       setLocalPreviewSuspended(false);
       return;
     }
 
-    const update = () => {
-      const suspend = preferGameRef.current && (document.hidden || !document.hasFocus());
+    const update = (hidden: boolean) => {
+      const suspend = preferGameRef.current && hidden;
       setLocalPreviewSuspended(suspend);
+      if (!localPreview) return;
       // Detach only our preview sink. The published WebRTC track stays live.
       const attached = localPreview.attachedElements.includes(el);
       if (suspend && attached) localPreview.detach(el);
@@ -272,17 +228,18 @@ export function useVoiceAndScreen({
         el.play().catch(() => {});
       }
     };
-    update();
-    window.addEventListener('focus', update);
-    window.addEventListener('blur', update);
-    document.addEventListener('visibilitychange', update);
+    const visibility = () => update(document.hidden);
+    const unsubscribe = window.syncstageDesktop?.onWindowMinimized?.(update);
+    if (!unsubscribe) {
+      visibility();
+      document.addEventListener('visibilitychange', visibility);
+    }
     return () => {
-      window.removeEventListener('focus', update);
-      window.removeEventListener('blur', update);
-      document.removeEventListener('visibilitychange', update);
-      if (localPreview.attachedElements.includes(el)) localPreview.detach(el);
+      unsubscribe?.();
+      document.removeEventListener('visibilitychange', visibility);
+      if (localPreview?.attachedElements.includes(el)) localPreview.detach(el);
     };
-  }, [localPreview, screenVideoRef]);
+  }, [localPreview, isScreenSharing, screenVideoRef]);
   const [screenAudioGain, setScreenAudioGainState] = useState(1.0);
   const [screenAudioMuted, setScreenAudioMutedState] = useState(false);
   const [screenAudioLevel, setScreenAudioLevel] = useState(0);
@@ -384,6 +341,10 @@ export function useVoiceAndScreen({
     } else if (spatialOutElRef.current?.paused) {
       spatialOutElRef.current.play().catch(() => {});
     }
+    for (const pipe of remoteAudioMap.current.values()) {
+      pipe.input.resume();
+    }
+    void roomRef.current?.startAudio().catch(() => {});
     cinemaEngineRef.current?.unlock();
     return audioCtxRef.current;
   }, []);
@@ -398,9 +359,6 @@ export function useVoiceAndScreen({
     if (mixer) {
       window.clearInterval(mixer.meterTimerId);
       mixer.unsubWasapi?.();
-      if (mixer.workletBlobUrl) {
-        URL.revokeObjectURL(mixer.workletBlobUrl);
-      }
       try {
         mixer.source.disconnect();
         mixer.gainNode.disconnect();
@@ -414,6 +372,7 @@ export function useVoiceAndScreen({
   }, []);
 
   const releaseCurrentLocalScreenTracks = useCallback(async () => {
+    await closeNativeShare();
     setLocalPreview(null);
     const room = roomRef.current;
     if (room) {
@@ -436,7 +395,7 @@ export function useVoiceAndScreen({
     rawScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
     rawScreenStreamRef.current = null;
     cleanupScreenMixer();
-  }, [cleanupScreenMixer]);
+  }, [cleanupScreenMixer, closeNativeShare]);
 
   const stopScreenShare = useCallback(async () => {
     await releaseCurrentLocalScreenTracks();
@@ -561,6 +520,8 @@ export function useVoiceAndScreen({
       },
     });
     roomRef.current = room;
+    const stopReceiving = receiveScreen(room, e2eePassphrase, () => sharerRef.current ?? null,
+      surface => { if (!nativeShareRef.current) decodedScreenRef.current = surface; }, setScreenNotice);
 
     const handleSubscribedTrack = (
       track: RemoteTrack,
@@ -571,6 +532,7 @@ export function useVoiceAndScreen({
       if (pub.source === Track.Source.Microphone && track.kind === Track.Kind.Audio) {
         attachRemoteMicTrack(participant.identity, track);
       } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
+        if (participant.identity === sharerRef.current) decodedScreenRef.current = null;
         if (screenVideoRef.current) {
           screenVideoRef.current.muted = true;
           screenVideoRef.current.autoplay = true;
@@ -588,6 +550,7 @@ export function useVoiceAndScreen({
       // 迟到进房 / 重连兜底：扫描房间里已存在且已订阅的远端轨道，防止漏挂投屏画面或语音
       for (const participant of room.remoteParticipants.values()) {
         for (const pub of participant.trackPublications.values()) {
+
           if (pub.isSubscribed && pub.track) {
             handleSubscribedTrack(pub.track, pub, participant);
           }
@@ -595,6 +558,7 @@ export function useVoiceAndScreen({
       }
     });
     room.on(RoomEvent.Disconnected, () => {
+      void closeNativeShare();
       setConnected(false);
       setLocalPreview(null);
       setE2eeMediaActive(false);
@@ -675,7 +639,7 @@ export function useVoiceAndScreen({
           setE2eeMediaActive(false);
         }
         if (!cancelled) {
-          await room.connect(livekitUrl, livekitToken);
+          await room.connect(livekitUrl, livekitToken, { autoSubscribe: true });
         }
       } catch (err) {
         console.error('LiveKit E2EE 连接异常:', err);
@@ -684,6 +648,8 @@ export function useVoiceAndScreen({
 
     return () => {
       cancelled = true;
+      stopReceiving();
+      void closeNativeShare();
       for (const pipe of remoteAudioMap.current.values()) {
         disposeVoice(pipe);
       }
@@ -719,6 +685,7 @@ export function useVoiceAndScreen({
     e2eePassphrase,
     e2eeRequired,
     cleanupScreenMixer,
+    closeNativeShare,
     attachRemoteMicTrack,
     attachScreenAudioTrack,
     detachScreenAudioTrack,
@@ -767,14 +734,21 @@ export function useVoiceAndScreen({
       const room = roomRef.current;
       if (!room) return;
       ensureAudioContext();
-      await room.localParticipant.setMicrophoneEnabled(enable, {
-        echoCancellation: true,
-        autoGainControl: true,
-        noiseSuppression: denoiseMode === 'browser',
-      });
-      setMicEnabled(enable);
-      if (enable) {
-        await applyDenoiseModeToTrack(denoiseMode);
+      try {
+        await room.localParticipant.setMicrophoneEnabled(enable, {
+          echoCancellation: true,
+          autoGainControl: true,
+          noiseSuppression: denoiseMode === 'browser',
+        });
+        setMicEnabled(enable);
+        if (enable) {
+          await applyDenoiseModeToTrack(denoiseMode);
+        }
+      } catch (err) {
+        console.error('麦克风开启/切换失败:', err);
+        setMicEnabled(false);
+        const reason = err instanceof Error && err.message ? err.message : '请检查麦克风权限或设备连接';
+        setDenoiseStatus(`麦克风启动失败：${reason}`);
       }
     },
     [denoiseMode, applyDenoiseModeToTrack, ensureAudioContext]
@@ -840,67 +814,104 @@ export function useVoiceAndScreen({
           Boolean(window.syncstageDesktop?.startWasapiCapture) &&
           (effectiveAudioMode === 'window' || effectiveAudioMode === 'system_no_self');
 
-        // 先拉起新采集流，再替换旧轨道：若用户在浏览器弹窗中点取消，当前投屏完全不中断、不闪断
-        newStream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: targetRes.width, max: targetRes.width },
-            height: { ideal: targetRes.height, max: targetRes.height },
-            frameRate: { ideal: config.fps, max: config.fps },
-          },
-          audio:
-            !useDesktopNativeWasapi && effectiveAudioMode === 'system'
-              ? {
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: false,
-                }
-              : false,
-        });
-
-        const videoTrack = newStream.getVideoTracks()[0];
-        if (!videoTrack) {
-          newStream.getTracks().forEach((t) => t.stop());
-          return { ok: false, error: '未获取到有效画面轨' };
-        }
-
-        // 平滑释放旧推流轨道（不触发 screenshare:announce=false，防止观众端闪切回旧流）
-        await releaseCurrentLocalScreenTracks();
-        replacedOldTracks = true;
-        rawScreenStreamRef.current = newStream;
-        newStream = null;
-
-        try {
-          videoTrack.contentHint = config.contentHint;
-        } catch {}
-
-        videoTrack.onended = () => {
-          if (publishedScreenVideoTrackRef.current === videoTrack) {
-            stopScreenShare();
-          }
-        };
-
         preferGameRef.current = Boolean(window.syncstageDesktop) && config.fps === 60 && config.contentHint === 'motion';
-        publishedScreenVideoTrackRef.current = videoTrack;
-        // 三层兼容保障：按本机 GPU 探测结果选定主编码器（H.264 / H.265 / AV1 / VP9），并附带 backupCodec（H.264/VP8）按需双轨回退防老设备黑屏
         const targetBitrate = Math.max(1500, config.maxBitrateKbps) * 1000;
-        const videoPub = await room.localParticipant.publishTrack(videoTrack, {
-          source: Track.Source.ScreenShare,
-          simulcast: false,
-          videoCodec: codecPlan.primary,
-          backupCodec: {
-            codec: codecPlan.backup,
-            encoding: {
+        let videoTrack: MediaStreamTrack | undefined;
+        let videoPub: LocalTrackPublication | undefined;
+        let usingNative = false;
+        if ((codecPlan.primary === 'h265' || codecPlan.primary === 'av1') && codecCaps[codecPlan.primary].nativeEncode && config.sourceId && window.syncstageDesktop?.startEncodedCapture) {
+          await releaseCurrentLocalScreenTracks();
+          replacedOldTracks = true;
+          const share = publishNativeScreen({
+            room, codec: codecPlan.primary, suspendPreviewOnMinimize: preferGameRef.current,
+            passphrase: e2eePassphrase, sourceId: config.sourceId, ...targetRes,
+            fps: config.fps, bitrate: targetBitrate,
+          }, surface => { decodedScreenRef.current = surface; }, stats => {
+            if (nativeShareRef.current === share) setScreenCaptureInfo(prev => prev && ({ ...prev, ...stats }));
+          }, error => {
+            if (nativeShareRef.current !== share) return;
+            setScreenNotice(error.message);
+            void stopScreenShare();
+          }, setScreenNotice);
+          nativeShareRef.current = share;
+          try {
+            await share.ready;
+            usingNative = true;
+          } catch (error) {
+            if (nativeShareRef.current !== share || roomRef.current !== room) return { ok: false, error: 'Screen share closed' };
+            await closeNativeShare();
+            codecPlan.primary = 'h264';
+            codecPlan.backup = 'vp8';
+            codecPlan.fallbackNotice = String(error) + ' (H.264)';
+            await window.syncstageDesktop.prepareCapture?.({ sourceId: config.sourceId, audioMode: effectiveAudioMode });
+          }
+        }
+        if (!usingNative) {
+          if (window.syncstageDesktop?.startEncodedCapture &&
+              (codecPlan.primary === 'h265' || (codecPlan.primary === 'av1' && e2eeOn))) {
+            codecPlan.primary = 'h264'; codecPlan.backup = 'vp8';
+            codecPlan.fallbackNotice = '原生编码需要桌面捕获源，已切换至 H.264。';
+          }
+          // 先拉起新采集流，再替换旧轨道：若用户在浏览器弹窗中点取消，当前投屏完全不中断、不闪断
+          newStream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: targetRes.width, max: targetRes.width },
+              height: { ideal: targetRes.height, max: targetRes.height },
+              frameRate: { ideal: config.fps, max: config.fps },
+            },
+            audio:
+              !useDesktopNativeWasapi && effectiveAudioMode === 'system'
+                ? {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                  }
+                : false,
+          });
+
+          videoTrack = newStream.getVideoTracks()[0];
+          if (!videoTrack) {
+            newStream.getTracks().forEach((t) => t.stop());
+            return { ok: false, error: '未获取到有效画面轨' };
+          }
+
+          // 平滑释放旧推流轨道（不触发 screenshare:announce=false，防止观众端闪切回旧流）
+          await releaseCurrentLocalScreenTracks();
+          replacedOldTracks = true;
+          rawScreenStreamRef.current = newStream;
+          newStream = null;
+
+          try {
+            videoTrack.contentHint = config.contentHint;
+          } catch {}
+
+          videoTrack.onended = () => {
+            if (publishedScreenVideoTrackRef.current === videoTrack) {
+              stopScreenShare();
+            }
+          };
+
+          publishedScreenVideoTrackRef.current = videoTrack;
+          // 三层兼容保障：按本机 GPU 探测结果选定主编码器（H.264 / H.265 / AV1 / VP9），并附带 backupCodec（H.264/VP8）按需双轨回退防老设备黑屏
+          videoPub = await room.localParticipant.publishTrack(videoTrack, {
+            source: Track.Source.ScreenShare,
+            simulcast: false,
+            videoCodec: codecPlan.primary,
+            backupCodec: {
+              codec: codecPlan.backup,
+              encoding: {
+                maxBitrate: targetBitrate,
+                maxFramerate: config.fps,
+              },
+            },
+            screenShareEncoding: {
               maxBitrate: targetBitrate,
               maxFramerate: config.fps,
             },
-          },
-          screenShareEncoding: {
-            maxBitrate: targetBitrate,
-            maxFramerate: config.fps,
-          },
-          degradationPreference:
-            config.contentHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate',
-        });
+            degradationPreference:
+              config.contentHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate',
+          });
+        }
 
         // OBS 风格推流前音频混音管线：支持 Windows 原生 WASAPI 窗口独占/排除本软件零回环采音，以及标准桌面采音
         let hasAudio = false;
@@ -910,7 +921,6 @@ export function useVoiceAndScreen({
         let mixerSource: AudioNode | null = null;
         let mixCtx: AudioContext | null = null;
         let unsubWasapi: (() => void) | undefined;
-        let workletBlobUrl: string | undefined;
 
         if (useDesktopNativeWasapi && window.syncstageDesktop?.startWasapiCapture && window.syncstageDesktop?.onWasapiPcm) {
           const capRes = await window.syncstageDesktop.startWasapiCapture({
@@ -922,9 +932,7 @@ export function useVoiceAndScreen({
             if (mixCtx.state === 'suspended') {
               await mixCtx.resume().catch(() => {});
             }
-            const blob = new Blob([WASAPI_PCM_WORKLET_CODE], { type: 'application/javascript' });
-            workletBlobUrl = URL.createObjectURL(blob);
-            await mixCtx.audioWorklet.addModule(workletBlobUrl);
+            await mixCtx.audioWorklet.addModule(wasapiWorkletUrl);
             const workletNode = new AudioWorkletNode(mixCtx, 'wasapi-pcm-processor', {
               numberOfInputs: 0,
               numberOfOutputs: 1,
@@ -944,7 +952,7 @@ export function useVoiceAndScreen({
         }
 
         if (!mixerSource && effectiveAudioMode !== 'none') {
-          const rawAudioTrack = rawScreenStreamRef.current.getAudioTracks()[0];
+          const rawAudioTrack = rawScreenStreamRef.current?.getAudioTracks()[0];
           if (rawAudioTrack) {
             mixCtx = new AudioContext({ sampleRate: 48000 });
             if (mixCtx.state === 'suspended') {
@@ -1001,7 +1009,6 @@ export function useVoiceAndScreen({
             dest,
             meterTimerId,
             unsubWasapi,
-            workletBlobUrl,
           };
 
           const processedAudioTrack = dest.stream.getAudioTracks()[0];
@@ -1017,9 +1024,9 @@ export function useVoiceAndScreen({
           }
         }
 
-        const settings = videoTrack.getSettings();
+        const settings = videoTrack?.getSettings() || {};
         setScreenCaptureInfo({
-          sourceName: config.sourceName || videoTrack.label || '共享画面',
+          sourceName: config.sourceName || videoTrack?.label || '共享画面',
           width: settings.width || targetRes.width,
           height: settings.height || targetRes.height,
           fps: Math.round(settings.frameRate || config.fps),
@@ -1029,7 +1036,7 @@ export function useVoiceAndScreen({
 
         // 每 2 秒读取真实 WebRTC 出站编码帧率与实际协商编码格式（H265/AV1/H264/VP9/VP8）
         let previousEncode: { ssrc: number; codecId: string; frames: number; seconds: number } | undefined;
-        statsTimerRef.current = window.setInterval(async () => {
+        if (videoPub) statsTimerRef.current = window.setInterval(async () => {
           try {
             const sender = videoPub?.track?.sender;
             if (!sender) return;
@@ -1096,8 +1103,10 @@ export function useVoiceAndScreen({
         };
       }
     },
-    [connected, e2eePassphrase, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
+    [connected, e2eePassphrase, livekitUrl, livekitToken, closeNativeShare, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
   );
+
+  useEffect(() => { if (!screenSharerIdentity) setScreenNotice(''); }, [screenSharerIdentity, livekitToken]);
 
   const setScreenAudioGain = useCallback(
     (gain: number) => {
@@ -1140,7 +1149,7 @@ export function useVoiceAndScreen({
     setMicActive,
     toggleMic,
     isScreenSharing,
-    localPreviewSuspended,
+    localPreviewSuspended, decodedScreenRef, screenNotice,
     startScreenShare,
     stopScreenShare,
     screenAudioGain,

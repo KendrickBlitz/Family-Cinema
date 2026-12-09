@@ -1,0 +1,789 @@
+mod livekit_api;
+mod nas_library;
+mod room_store;
+mod socket_events;
+mod soundboard;
+mod types;
+
+use anyhow::{Result, bail, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State, multipart::MultipartRejection,
+    },
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use futures_util::StreamExt;
+use livekit_api::LiveKit;
+use nas_library::{NasLibrary, is_lan_address};
+use reqwest::{Client, Url};
+use room_store::RoomStore;
+use serde::Serialize;
+use serde_json::{Value, json};
+use socketioxide::SocketIo;
+use soundboard::{SoundboardStore, Upload};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
+use tower_http::{
+    cors::{AllowHeaders, AllowOrigin, CorsLayer},
+    services::ServeDir,
+};
+use types::*;
+
+pub struct Settings {
+    pub port: u16,
+    pub deploy_mode: String,
+    pub host_password: String,
+    pub jwt_secret: String,
+    pub movies: PathBuf,
+    pub data: PathBuf,
+    pub dist: PathBuf,
+    pub assets: Option<PathBuf>,
+    pub livekit: LiveKit,
+}
+
+pub struct Server {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    pub fn running(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    pub async fn stop(mut self) {
+        self.stop.cancel();
+        if timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+type App = Arc<Shared>;
+type Params = HashMap<String, String>;
+
+struct Shared {
+    cfg: Settings,
+    e2ee: bool,
+    limit: f64,
+    sound_limit: usize,
+    sound_cooldown: u64,
+    client: Client,
+    proxy_client: Client,
+    room: Mutex<RoomStore>,
+    nas: NasLibrary,
+    sounds: SoundboardStore,
+    io: SocketIo,
+}
+
+pub use livekit_api::LiveKit as LiveKitSettings;
+
+fn setting<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Result<Server> {
+    let e2ee = std::env::var("CLOUD_FORCE_E2EE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map_or(cfg.deploy_mode == "cloud", |value| value.trim() == "true");
+    let limit = setting("HOME_UPLOAD_LIMIT_MBPS", 30.);
+    let sound_limit = setting("MAX_SOUND_SIZE_MB", 15_usize).clamp(1, 15) * 1024 * 1024;
+    let (layer, io) = SocketIo::builder().max_payload(512 * 1024).build_layer();
+    let fallback_nas = cfg.data.join("nas_movies");
+    let nas = NasLibrary::new(
+        &cfg.movies,
+        &fallback_nas,
+        &cfg.jwt_secret,
+        cfg.deploy_mode != "cloud",
+    );
+    let sounds = SoundboardStore::new(&cfg.data, cfg.assets.as_deref());
+    let (nas, sounds) = tokio::try_join!(nas, sounds)?;
+    let room = Mutex::new(RoomStore::new(
+        &cfg.deploy_mode,
+        e2ee,
+        limit,
+        setting("RECONNECT_GRACE_SEC", 60),
+    ));
+    let app = Arc::new(Shared {
+        cfg,
+        e2ee,
+        limit,
+        sound_limit,
+        client,
+        room,
+        nas,
+        sounds,
+        io,
+        proxy_client: Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(ProxyDns))
+            .build()?,
+        sound_cooldown: setting("SOUND_COOLDOWN_MS", 3000),
+    });
+    socket_events::register(&app);
+
+    let stop = CancellationToken::new();
+    let requests = stop.clone();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::DELETE])
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+        ]);
+    let routes = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/auth/host", post(auth_host))
+        .route("/api/nas/browse", get(nas_browse))
+        .route("/api/nas/probe", get(nas_probe))
+        .route("/api/nas/select", post(nas_select))
+        .route("/api/nas/stream/{ticket}", get(nas_stream))
+        .route("/api/nas/subtitle/{ticket}", get(nas_subtitle))
+        .route("/api/stream/resolve", post(resolve))
+        .route("/api/stream/proxy", get(proxy))
+        .route("/api/sounds", get(sounds_list))
+        .route("/api/sounds/upload", post(sounds_upload).layer(DefaultBodyLimit::max(app.sound_limit + 1024 * 1024)))
+        .route("/api/sounds/{id}", delete(sounds_remove))
+        .nest_service("/uploads/sounds", ServeDir::new(app.cfg.data.join("sounds")))
+        .fallback_service(ServeDir::new(&app.cfg.dist))
+        .layer(middleware::from_fn(move |request, next: middleware::Next| {
+            let stop = requests.clone();
+            async move {
+                let response = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    res = next.run(request) => res,
+                };
+                let (parts, body) = response.into_parts();
+                let stream = body.into_data_stream().take_until(stop.cancelled_owned());
+                Response::from_parts(parts, Body::from_stream(stream))
+            }
+        }))
+        .layer(layer)
+        .layer(cors)
+        .with_state(app.clone());
+
+    let shutdown = stop.clone();
+    let task = tokio::spawn(async move {
+        let ticks = tokio::spawn(socket_events::ticks(app.clone(), shutdown.clone()));
+        let _ = axum::serve(
+            listener,
+            routes.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+            app.io.close().await;
+            ticks.abort();
+        })
+        .await;
+    });
+    Ok(Server { stop, task })
+}
+
+impl Shared {
+    fn snapshot(&self) -> RoomSnapshot {
+        self.room.lock().unwrap().snapshot(self.nas.meter.stats())
+    }
+
+    async fn emit(&self, event: &str, value: &(impl Serialize + ?Sized)) {
+        if let Some(room) = self.io.of("/") {
+            let _ = room.emit(event, value).await;
+        }
+    }
+
+    async fn state(&self) {
+        self.emit("room:state", &self.snapshot()).await;
+    }
+
+    fn auth_response(&self, session: &Session, headers: &HeaderMap) -> Value {
+        json!({"token":livekit_api::room_token(&self.cfg.jwt_secret, session),
+            "user":session.user,
+            "livekitUrl":livekit_url(self.cfg.port, headers),
+            "livekitToken":self.cfg.livekit.participant_token(session)})
+    }
+
+    fn claim(&self, token: &str) -> std::result::Result<Session, &'static str> {
+        let claim =
+            livekit_api::verify(&self.cfg.jwt_secret, token).map_err(|_| "INVALID_TOKEN")?;
+        self.room
+            .lock()
+            .unwrap()
+            .session(&claim.session_id)
+            .ok_or("SESSION_EXPIRED_REKNOCK_REQUIRED")
+            .and_then(|s| {
+                if s.user.user_id == claim.user_id && s.user.role == claim.role {
+                    Ok(s)
+                } else {
+                    Err("INVALID_TOKEN")
+                }
+            })
+    }
+
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        query: &Params,
+        host_only: Option<&str>,
+    ) -> ApiResult<Session> {
+        let token = request_token(headers, query);
+        if token.is_empty() {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "需要房主审批入场后方可访问".into(),
+            ));
+        }
+        let session = self.claim(token).map_err(|why| {
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                if why == "INVALID_TOKEN" {
+                    "无效的认证凭证"
+                } else {
+                    "入场许可已失效，请重新敲门申请入场"
+                }
+                .into(),
+            )
+        })?;
+        if let Some(message) = host_only
+            && !session.host()
+        {
+            return Err(ApiError(StatusCode::FORBIDDEN, message.into()));
+        }
+        Ok(session)
+    }
+}
+
+fn header_text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> &str {
+    headers
+        .get(name)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+}
+
+fn request_token<'a>(headers: &'a HeaderMap, query: &'a Params) -> &'a str {
+    let token = header_text(headers, header::AUTHORIZATION);
+    if token.is_empty() {
+        return param(query, "token");
+    }
+    if token
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+        && token[6..].starts_with(char::is_whitespace)
+    {
+        return token[6..].trim_start();
+    }
+    token
+}
+
+fn param<'a>(query: &'a Params, field: &str) -> &'a str {
+    query.get(field).map(String::as_str).unwrap_or_default()
+}
+
+fn raw_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let forwarded = header_text(headers, "x-forwarded-for");
+    if forwarded.is_empty() {
+        peer.map(|p| p.ip().to_string()).unwrap_or_default()
+    } else {
+        forwarded.into()
+    }
+}
+
+fn livekit_url(port: u16, headers: &HeaderMap) -> String {
+    let host = header_text(headers, header::HOST);
+    let origin = header_text(headers, header::ORIGIN);
+    let local_port =
+        |value: Option<u16>| value.is_some_and(|p| p == 3001 || p == 5173 || p == port);
+    let parsed_host = Url::parse(&format!("http://{host}")).ok();
+    let https = header_text(headers, "x-forwarded-proto") == "https"
+        || (origin.starts_with("https:") && !local_port(parsed_host.as_ref().and_then(Url::port)));
+    let basis = if host.is_empty() {
+        Url::parse(origin).ok()
+    } else {
+        parsed_host
+    };
+    let Some(url) = basis else {
+        return std::env::var("LIVEKIT_PUBLIC_WS_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ws://localhost:7880".into());
+    };
+    let hostname = url.host_str().unwrap_or("localhost");
+    if !https || local_port(url.port()) {
+        format!("ws://{hostname}:7880")
+    } else if let Some(port) = url.port() {
+        format!("wss://{hostname}:{port}/livekit")
+    } else {
+        format!("wss://{hostname}/livekit")
+    }
+}
+
+async fn health(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    Json(
+        json!({"status":"ok","service":"SyncStage-3D","version":"5.0.0-e2ee",
+        "deployMode":app.cfg.deploy_mode,"e2eeRequired":app.e2ee,"clientIsLan":is_lan_address(&raw_ip(&headers,Some(peer))),
+        "approvalRequired":true,"hostOnline":app.room.lock().unwrap().host_online(),"time":now()}),
+    )
+}
+
+async fn auth_host(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let nickname = text_limit(str_value(&body["nickname"]).trim(), 24);
+    if nickname.is_empty() {
+        return Err(bad("请输入房主昵称"));
+    }
+    if str_value(&body["hostPassword"]) != app.cfg.host_password {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "房主管理口令错误".into(),
+        ));
+    }
+    let session = app.room.lock().unwrap().create(
+        nickname,
+        Role::Host,
+        true,
+        is_lan_address(&raw_ip(&headers, Some(peer))),
+        &body["avatar"],
+    );
+    Ok(Json(app.auth_response(&session, &headers)))
+}
+
+async fn nas_browse(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    app.authorize(&headers, &query, Some("仅房主可浏览 NAS 媒体目录"))?;
+    Ok(Json(
+        app.nas
+            .browse(param(&query, "subpath"))
+            .await
+            .map_err(bad)?,
+    ))
+}
+
+async fn nas_probe(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+) -> ApiResult<Json<nas_library::Probe>> {
+    app.authorize(&headers, &query, Some("仅房主可探测 NAS 影片"))?;
+    Ok(Json(
+        app.nas.probe(param(&query, "relPath")).await.map_err(bad)?,
+    ))
+}
+
+async fn nas_select(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    app.authorize(&headers, &query, Some("仅房主可切换放映影片"))?;
+    let probe = app
+        .nas
+        .probe(str_value(&body["relPath"]))
+        .await
+        .map_err(bad)?;
+    let movie = {
+        let mut room = app.room.lock().unwrap();
+        let movie = app.nas.issue(
+            probe,
+            nonempty(&body["wanProfile"], "wan_4m"),
+            number(&body["audioTrackIndex"], 0.) as i64,
+        );
+        room.movie(movie.clone());
+        movie
+    };
+    app.state().await;
+    Ok(Json(json!({"ok":true,"movie":movie})))
+}
+
+async fn nas_stream(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(ticket): Path<String>,
+    Query(query): Query<Params>,
+) -> ApiResult<Response> {
+    app.authorize(&headers, &query, None)?;
+    let wan = app
+        .room
+        .lock()
+        .unwrap()
+        .state
+        .nas_movie
+        .as_ref()
+        .map_or_else(|| "wan_4m".into(), |m| m.wan_profile.clone());
+    let start = param(&query, "start")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or_default()
+        .max(0.);
+    let lan = is_lan_address(&raw_ip(&headers, Some(peer)));
+    app.nas
+        .stream(&ticket, &wan, start, lan, headers.get(header::RANGE))
+        .await
+        .map_err(internal)
+}
+
+async fn nas_subtitle(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(ticket): Path<String>,
+    Query(query): Query<Params>,
+) -> ApiResult<Response> {
+    app.authorize(&headers, &query, None)?;
+    app.nas.subtitle(&ticket).await.map_err(internal)
+}
+
+async fn resolve(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    app.authorize(&headers, &query, Some("仅房主可解析外部直播间/点播源"))?;
+    if app.e2ee {
+        return Err(bad(
+            "云服务器零知识模式下禁止向云端提交明文直播间地址，请使用桌面端本地解析",
+        ));
+    }
+    Ok(Json(
+        crate::stream_resolver::resolve(
+            &app.client,
+            str_value(&body["url"]),
+            str_value(&body["cookie"]),
+        )
+        .await
+        .map_err(bad)?,
+    ))
+}
+
+fn forbidden_target(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host.is_empty()
+        || url.path().starts_with("/api/stream/proxy")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(is_metadata)
+}
+
+fn is_metadata(ip: IpAddr) -> bool {
+    ip.to_canonical() == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+}
+
+struct ProxyDns;
+impl reqwest::dns::Resolve for ProxyDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|address| !is_metadata(address.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "禁止代理元数据地址",
+                )
+                .into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+async fn proxy(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+) -> ApiResult<Response> {
+    app.authorize(&headers, &query, None)?;
+    if app.e2ee {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "云服务器零知识模式下已禁用服务端流代理".into(),
+        ));
+    }
+    let raw = param(&query, "url").trim();
+    if !raw
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        && !raw
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return Err(bad("缺少有效代理目标地址"));
+    }
+    let url = crate::relay::http_url(raw).map_err(|_| bad("无效的代理目标 URL"))?;
+    if forbidden_target(&url) {
+        return Err(bad("禁止代理递归或元数据地址"));
+    }
+    let referer = param(&query, "referer").trim();
+    let token = request_token(&headers, &query);
+    proxy_upstream(&app.proxy_client, url, referer, token, &headers)
+        .await
+        .map_err(|err| ApiError(StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+async fn proxy_upstream(
+    client: &Client,
+    mut url: Url,
+    referer: &str,
+    token: &str,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let playlist_url = url.as_str().to_ascii_lowercase().contains(".m3u8");
+    for _ in 0..=20 {
+        ensure!(!forbidden_target(&url), "禁止代理递归或元数据地址");
+        let mut request = client.get(url.clone()).header(header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        if !referer.is_empty() {
+            request = request.header(header::REFERER, referer);
+            if let Ok(u) = Url::parse(referer) {
+                request = request.header(header::ORIGIN, u.origin().ascii_serialization());
+            }
+        }
+        if let Some(range) = headers.get(header::RANGE) {
+            request = request.header(header::RANGE, range);
+        }
+        let mut upstream = timeout(Duration::from_secs(20), request.send()).await??;
+        if matches!(upstream.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = upstream.headers().get(header::LOCATION)
+        {
+            url = crate::relay::http_url(url.join(location.to_str()?)?.as_str())?;
+            continue;
+        }
+        let content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("application/octet-stream");
+        let mut response = Response::builder()
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, "no-cache");
+        if upstream.status().is_success()
+            && (playlist_url || content_type.to_ascii_lowercase().contains("mpegurl"))
+        {
+            let bytes = timeout(Duration::from_secs(20), async {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = upstream.chunk().await? {
+                    ensure!(
+                        bytes.len() + chunk.len() <= 4 * 1024 * 1024,
+                        "Playlist too large"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok::<_, anyhow::Error>(bytes)
+            })
+            .await??;
+            let body = crate::relay::rewrite_playlist(&String::from_utf8_lossy(&bytes), |path| {
+                let target = url.join(path).ok()?;
+                let mut out = Url::parse("http://localhost/api/stream/proxy").ok()?;
+                out.query_pairs_mut()
+                    .append_pair("url", target.as_str())
+                    .append_pair("token", token);
+                if !referer.is_empty() {
+                    out.query_pairs_mut().append_pair("referer", referer);
+                }
+                Some(format!("{}?{}", out.path(), out.query()?))
+            });
+            return Ok(response
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/vnd.apple.mpegurl; charset=utf-8",
+                )
+                .body(Body::from(body))?);
+        }
+
+        response = response
+            .status(upstream.status())
+            .header(header::CONTENT_TYPE, content_type);
+        for key in [
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+        ] {
+            if let Some(value) = upstream.headers().get(&key) {
+                response = response.header(key, value);
+            }
+        }
+        return Ok(response.body(Body::from_stream(upstream.bytes_stream()))?);
+    }
+    bail!("Too many redirects")
+}
+
+async fn sounds_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    app.authorize(&headers, &query, None)?;
+    Ok(Json(json!({"sounds":app.sounds.list().await})))
+}
+
+async fn sounds_upload(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+    parts: std::result::Result<Multipart, MultipartRejection>,
+) -> ApiResult<Json<Value>> {
+    let session = app.authorize(&headers, &query, None)?;
+    let invalid_form = |_| bad("音频表单解析失败或超出大小限制");
+    let mut parts = parts.map_err(invalid_form)?;
+    let mut fields = HashMap::new();
+    let mut file = None;
+    let mut filename = "audio".into();
+    while let Some(field) = parts
+        .next_field()
+        .await
+        .map_err(|_| bad("音频表单解析失败或超出大小限制"))?
+    {
+        if let Some(name) = field.file_name() {
+            filename = if name.is_empty() {
+                "audio".into()
+            } else {
+                name.into()
+            };
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| bad("音频表单解析失败或超出大小限制"))?;
+            if bytes.len() > app.sound_limit {
+                return Err(bad("音频表单解析失败或超出大小限制"));
+            }
+            file = Some(bytes);
+        } else if let Some(name) = field.name().map(str::to_owned) {
+            fields.insert(
+                name,
+                field
+                    .text()
+                    .await
+                    .map_err(|_| bad("音频表单解析失败或超出大小限制"))?,
+            );
+        }
+    }
+    let upload = Upload {
+        bytes: file.ok_or_else(|| bad("未检测到音频文件"))?,
+        filename,
+        fields,
+    };
+    if app.e2ee && !upload.encrypted() {
+        return Err(bad(
+            "云服务器零知识模式已开启，禁止上传未在客户端端到端加密的明文音频",
+        ));
+    }
+    let item = app
+        .sounds
+        .add(upload, &session.user)
+        .await
+        .map_err(|_| internal("音频存储或转码失败"))?;
+    app.emit(
+        "sound:catalog_updated",
+        &json!({"sounds":app.sounds.list().await}),
+    )
+    .await;
+    Ok(Json(json!({"sound":item})))
+}
+
+async fn sounds_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<Params>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let session = app.authorize(&headers, &query, None)?;
+    let item = app
+        .sounds
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "未找到该自定义音频".into()))?;
+    if item["builtin"] == true {
+        return Err(bad("内置默认音效不可删除"));
+    }
+    if !session.host() && item["uploadedByUserId"] != session.user.user_id {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "仅房主或上传者本人可删除该自定义音频".into(),
+        ));
+    }
+    if !app.sounds.remove(&id).await.map_err(internal)? {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "删除音频失败或已被移除".into(),
+        ));
+    }
+    let clear_bgm = {
+        let mut room = app.room.lock().unwrap();
+        let clear = room.state.bgm_track["soundId"] == id;
+        if clear {
+            room.state.bgm_track = Value::Null;
+        }
+        clear
+    };
+    if clear_bgm {
+        app.state().await;
+    }
+    app.emit(
+        "sound:catalog_updated",
+        &json!({"sounds":app.sounds.list().await}),
+    )
+    .await;
+    Ok(Json(json!({"ok":true,"deletedId":id})))
+}
+
+type ApiResult<T> = std::result::Result<T, ApiError>;
+struct ApiError(StatusCode, String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        error(self.0, &self.1)
+    }
+}
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error":message}))).into_response()
+}
+fn bad(err: impl ToString) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, err.to_string())
+}
+fn internal(err: impl ToString) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}

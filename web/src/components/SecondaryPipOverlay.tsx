@@ -1,95 +1,107 @@
-import React, { useEffect, useRef } from 'react';
-import type { SecondaryAudioStream } from '../types';
+import { useLayoutEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import type { SecondaryAudioStream, SecondaryPipConfig } from '../types';
+import { FULL_FRAME, useSecondaryCanvas } from '../utils/secondaryCanvas';
 
-interface SecondaryPipOverlayProps {
-  secondaryStream: SecondaryAudioStream | null;
-  secondaryVideoRef: React.RefObject<HTMLVideoElement | null>;
+export type PipPlacement = Pick<SecondaryPipConfig, 'freeX' | 'freeY'> & { scale?: number };
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+
+export function SecondaryVideoCanvas({ videoRef, pip, className }: {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  pip?: SecondaryPipConfig;
+  className: string;
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useSecondaryCanvas(canvas, videoRef, pip?.enabled ? pip : FULL_FRAME);
+  return <canvas ref={canvas} aria-label="副路画面" className={className} />;
 }
 
-/**
- * Fy1Sync 风格副画面 / 主播摄像头裁剪小窗：
- * 将副路解说视频（通过 canvas 镜像绘制，避免移动原隐藏 <video> 导致播放中断）按裁剪区域悬浮显示在影厅角落。
- */
-export const SecondaryPipOverlay: React.FC<SecondaryPipOverlayProps> = ({
-  secondaryStream,
-  secondaryVideoRef,
-}) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const pip = secondaryStream?.pip;
+export function SecondaryPipOverlay({
+  secondaryStream, secondaryVideoRef, stageRef, placement, onPlacement, onCrop,
+}: {
+  secondaryStream: SecondaryAudioStream & { pip: SecondaryPipConfig };
+  secondaryVideoRef: RefObject<HTMLVideoElement | null>;
+  stageRef: RefObject<HTMLElement | null>;
+  placement: PipPlacement;
+  onPlacement: (next: PipPlacement) => void;
+  onCrop: () => void;
+}) {
+  const pip = secondaryStream.pip;
+  const box = useRef<HTMLDivElement>(null);
+  const [bounds, setBounds] = useState({ width: 0, height: 0, boxHeight: 0 });
+  const gesture = useRef<{
+    id: number; kind: 'move' | 'resize'; x: number; y: number; left: number; top: number; width: number;
+  } | null>(null);
 
-  useEffect(() => {
-    if (!pip?.enabled) return;
-    let rafId = 0;
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    const element = box.current;
+    if (!stage || !element) return;
+    const measure = () => setBounds({ width: stage.clientWidth, height: stage.clientHeight, boxHeight: element.offsetHeight });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(stage);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [stageRef]);
 
-    const renderFrame = () => {
-      rafId = requestAnimationFrame(renderFrame);
-      const canvas = canvasRef.current;
-      const secondaryVideoEl = secondaryVideoRef.current;
-      if (
-        !canvas ||
-        !secondaryVideoEl ||
-        secondaryVideoEl.readyState < 2 ||
-        secondaryVideoEl.videoWidth <= 0
-      ) {
-        return;
-      }
+  const minWidth = Math.min(140, bounds.width);
+  const maxWidth = Math.max(minWidth, bounds.width * 0.75);
+  const width = clamp((placement.scale ?? pip.scale) * bounds.width, minWidth, maxWidth);
+  const travelX = Math.max(0, bounds.width - width);
+  const travelY = Math.max(0, bounds.height - bounds.boxHeight);
+  const freeX = placement.freeX ?? pip.freeX;
+  const freeY = placement.freeY ?? pip.freeY;
+  const left = freeX === undefined
+    ? clamp(pip.corner.endsWith('r') ? travelX - 12 : 12, 0, travelX) : clamp(freeX, 0, 1) * travelX;
+  const top = freeY === undefined
+    ? clamp(pip.corner.startsWith('b') ? travelY - 44 : 12, 0, travelY) : clamp(freeY, 0, 1) * travelY;
 
-      const vw = secondaryVideoEl.videoWidth;
-      const vh = secondaryVideoEl.videoHeight;
-      const sx = vw * Math.max(0, Math.min(0.85, pip.cropLeft));
-      const sy = vh * Math.max(0, Math.min(0.85, pip.cropTop));
-      const sw = Math.max(16, vw * Math.max(0.1, 1 - pip.cropLeft - pip.cropRight));
-      const sh = Math.max(16, vh * Math.max(0.1, 1 - pip.cropTop - pip.cropBottom));
-
-      const targetW = 400;
-      const targetH = Math.max(100, Math.round((targetW * sh) / sw));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(secondaryVideoEl, sx, sy, sw, sh, 0, 0, targetW, targetH);
-    };
-
-    rafId = requestAnimationFrame(renderFrame);
-    return () => cancelAnimationFrame(rafId);
-  }, [
-    pip?.enabled,
-    pip?.cropTop,
-    pip?.cropBottom,
-    pip?.cropLeft,
-    pip?.cropRight,
-    secondaryVideoRef,
-  ]);
-
-  if (!secondaryStream || !pip?.enabled) return null;
-
-  const cornerClass =
-    pip.corner === 'tl'
-      ? 'top-4 left-4'
-      : pip.corner === 'tr'
-      ? 'top-4 right-4'
-      : pip.corner === 'bl'
-      ? 'bottom-14 left-4'
-      : 'bottom-14 right-4';
-
-  const widthPx = Math.round(Math.max(180, Math.min(440, (pip.scale || 0.26) * 1100)));
+  const start = (event: PointerEvent<HTMLElement>, kind: 'move' | 'resize') => {
+    if (event.button !== 0 || gesture.current) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    gesture.current = { id: event.pointerId, kind, x: event.clientX, y: event.clientY, left, top, width };
+  };
+  const move = (event: PointerEvent<HTMLElement>) => {
+    const drag = gesture.current;
+    if (!drag || drag.id !== event.pointerId || !bounds.width) return;
+    if (drag.kind === 'resize') {
+      const dx = event.clientX - drag.x;
+      const dy = (event.clientY - drag.y) * drag.width / Math.max(1, bounds.boxHeight);
+      const nextWidth = clamp(drag.width + (Math.abs(dx) >= Math.abs(dy) ? dx : dy), minWidth, maxWidth);
+      onPlacement({ ...placement, scale: nextWidth / bounds.width });
+    } else {
+      onPlacement({
+        ...placement,
+        freeX: clamp((drag.left + event.clientX - drag.x) / Math.max(1, travelX), 0, 1),
+        freeY: clamp((drag.top + event.clientY - drag.y) / Math.max(1, travelY), 0, 1),
+      });
+    }
+  };
+  const stop = (event: PointerEvent<HTMLElement>) => {
+    if (gesture.current?.id === event.pointerId) gesture.current = null;
+  };
 
   return (
-    <div
-      style={{ width: `${widthPx}px` }}
-      className={`pointer-events-none absolute ${cornerClass} z-20 rounded-xl overflow-hidden border-2 border-amber-500/70 bg-black/90 shadow-2xl`}
-    >
-      <div className="flex items-center justify-between bg-zinc-950/90 px-2 py-0.5 text-[10px] text-amber-200 border-b border-zinc-800">
-        <span className="truncate">🎙️ {secondaryStream.streamTitle || '副路解说小窗'}</span>
-        <span className="font-mono text-zinc-400 shrink-0 ml-2">
-          {secondaryStream.offsetSec >= 0 ? '+' : ''}
-          {secondaryStream.offsetSec}s
-        </span>
+    <section ref={box} aria-label="副路小窗"
+      style={{ width, left, top, maxHeight: bounds.height }}
+      className="group absolute z-20 overflow-hidden rounded-xl border border-amber-500/70 bg-black shadow-2xl">
+      <div className="flex items-center bg-zinc-950 text-[10px] text-amber-200">
+        <div className="min-w-0 flex-1 cursor-move touch-none select-none truncate px-2 py-1"
+          onPointerDown={(event) => start(event, 'move')} onPointerMove={move} onLostPointerCapture={stop}>
+          {secondaryStream.streamTitle || '副路解说小窗'}
+        </div>
+        <span className="px-1 font-mono text-zinc-400">{secondaryStream.offsetSec > 0 ? '+' : ''}{secondaryStream.offsetSec}s</span>
       </div>
-      <canvas ref={canvasRef} className="block w-full h-auto bg-black" />
-    </div>
+      <SecondaryVideoCanvas videoRef={secondaryVideoRef} pip={pip} className="block h-auto max-h-[55vh] w-full bg-black object-contain" />
+      <div className="absolute bottom-1 left-1 flex gap-1 opacity-0 focus-within:opacity-100 group-hover:opacity-100">
+        <button type="button" onClick={onCrop}
+          className="rounded bg-zinc-950/90 px-2 py-1 text-[10px] hover:bg-zinc-800">框选摄像头</button>
+        <button type="button" onClick={() => onPlacement({})}
+          className="rounded bg-zinc-950/90 px-2 py-1 text-[10px] hover:bg-zinc-800">重置到角落</button>
+      </div>
+      <span aria-hidden="true" onPointerDown={(event) => start(event, 'resize')}
+        onPointerMove={move} onLostPointerCapture={stop}
+        className="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize touch-none rounded-tl border-l border-t border-amber-400 bg-zinc-950/90" />
+    </section>
   );
-};
+}

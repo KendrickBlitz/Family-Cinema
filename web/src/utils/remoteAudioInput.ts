@@ -10,5 +10,14 @@ export function createRemoteAudioInput(track: MediaStreamTrack) {
   pump.autoplay = true;
   pump.srcObject = stream;
   void pump.play().catch(() => {});
-  return { stream, dispose() { pump.pause(); pump.srcObject = null; } };
+  return {
+    stream,
+    resume() {
+      if (pump.paused) void pump.play().catch(() => {});
+    },
+    dispose() {
+      pump.pause();
+      pump.srcObject = null;
+    },
+  };
 }

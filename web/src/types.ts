@@ -1,4 +1,7 @@
 export type StreamMode = 'vod' | 'live';
+export type StreamSlot = 'primary' | 'secondary';
+export type PlatformKey = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'youtube' | 'twitch';
+export type StageLayoutMode = 'theater_pip' | 'split_lr' | 'split_tb';
 export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
 export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
 export type TheaterCameraMode = 'seat' | 'focus' | 'overview';
@@ -42,7 +45,14 @@ export interface SecondaryPipConfig {
   cropBottom: number;
   cropLeft: number;
   cropRight: number;
+  freeX?: number;
+  freeY?: number;
 }
+
+export const DEFAULT_PIP: SecondaryPipConfig = {
+  enabled: false, corner: 'br', scale: 0.26,
+  cropTop: 0, cropBottom: 0, cropLeft: 0, cropRight: 0,
+};
 
 export interface CaptureSourceItem {
   id: string;
@@ -84,10 +94,13 @@ export interface ResolvedStreamOption {
   referer?: string;
   userAgent?: string;
   lineName?: string;
+  qualityLabel?: string;
 }
 
 export interface ResolvedStreamResult {
   platform: string;
+  platformKey?: PlatformKey | 'direct';
+  roomId?: string | null;
   title: string;
   author?: string;
   isLive: boolean;
@@ -95,6 +108,46 @@ export interface ResolvedStreamResult {
   referer?: string;
   options: ResolvedStreamOption[];
   warning?: string;
+}
+
+export interface StreamIdentity {
+  platformKey?: ResolvedStreamResult['platformKey'];
+  roomId?: ResolvedStreamResult['roomId'];
+  originalUrl: string;
+  isLive: boolean;
+  protocol: ResolvedStreamOption['protocol'];
+}
+
+export interface LiveDanmakuItem {
+  id: string;
+  platform: PlatformKey;
+  author: string;
+  text: string;
+  color: string;
+  kind: 'chat' | 'gift' | 'superchat';
+  receivedAtMs: number;
+}
+
+export interface LiveDanmakuStatusEvent {
+  kind: 'liveDanmakuStatus';
+  slot: StreamSlot;
+  platform?: PlatformKey;
+  status: 'connecting' | 'connected' | 'disconnected' | 'error' | 'stopped' | 'unsupported';
+  message?: string | null;
+}
+
+export type PlatformLoginStatus = Record<PlatformKey, { loggedIn: boolean; updatedAt: number | null }>;
+export type PlatformCookieInput = string | Array<{
+  name: string;
+  value: string;
+  domain?: string;
+  expirationDate?: number;
+}>;
+export interface PlatformLoginResult {
+  ok: boolean;
+  platform: PlatformKey;
+  loggedIn: boolean;
+  cookieCount?: number;
 }
 
 export interface FanAvatar {
@@ -160,6 +213,7 @@ export interface EncryptedMediaClearPayload {
   streamTitle: string;
   referer?: string;
   secondaryStream: SecondaryAudioStream | null;
+  identities?: Partial<Record<StreamSlot, StreamIdentity>>;
 }
 
 export interface ActiveNasMovieState {
@@ -210,6 +264,7 @@ export interface RoomStateSnapshot {
   encryptedMediaEnvelope?: string | null;
   nasMovie: ActiveNasMovieState | null;
   secondaryStream: SecondaryAudioStream | null;
+  identities?: EncryptedMediaClearPayload['identities'];
   screenTransform?: ScreenTransformConfig;
   isPlaying: boolean;
   baseMediaTime: number;

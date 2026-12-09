@@ -529,7 +529,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               <p className="text-[10px] text-zinc-400 leading-relaxed">
                 {codecCaps && videoCodec !== 'auto'
                   ? codecCaps[videoCodec].note
-                  : '优先使用本机报告为高能效的 H.265，否则使用 H.264。观众兼容性可能触发备用编码。'}
+                  : '优先使用本机报告为高能效的 H.265，否则使用 H.264。观众无法播放时可切换至 H.264。'}
               </p>
             </div>
           </div>

@@ -1,3 +1,4 @@
+import { decoderSupported } from './webcodecsScreen';
 import {
   supportsAV1,
   supportsH265,
@@ -14,6 +15,8 @@ export interface VideoCodecCapability {
   webrtcSend: boolean;
   webrtcRecv: boolean;
   hardwareEncode: boolean;
+  nativeEncode: boolean;
+  webcodecsDecode: boolean;
   e2eeBlocked: boolean;
   selectable: boolean;
   badge: string;
@@ -64,26 +67,43 @@ async function checkHardwareEncode(codec: ConcreteShareCodec): Promise<boolean> 
   }
 }
 
-export async function probeVideoCodecCapabilities(
+const capsCache = new Map<boolean, Promise<CodecCapabilityMap>>();
+
+export function probeVideoCodecCapabilities(
+  e2eeActive: boolean
+): Promise<CodecCapabilityMap> {
+  const cached = capsCache.get(e2eeActive);
+  if (cached) return cached;
+  const promise = probeVideoCodecCapabilitiesUncached(e2eeActive).finally(() => capsCache.delete(e2eeActive));
+  capsCache.set(e2eeActive, promise);
+  return promise;
+}
+
+async function probeVideoCodecCapabilitiesUncached(
   e2eeActive: boolean
 ): Promise<CodecCapabilityMap> {
   const codecs: ConcreteShareCodec[] = ['h264', 'h265', 'av1', 'vp9'];
+  const [native, hevcDecode, av1Decode] = await Promise.all([
+    window.syncstageDesktop?.probeHardwareCodecs?.().catch(() => null),
+    decoderSupported('h265'), decoderSupported('av1'),
+  ]);
   const hwResults = await Promise.all(codecs.map((c) => checkHardwareEncode(c)));
 
   const out = {} as CodecCapabilityMap;
   codecs.forEach((codec, idx) => {
-    const hw = hwResults[idx];
+    const nativeEncode = Boolean(codec === 'h265' ? native?.hevc : codec === 'av1' && native?.av1);
+    const hw = hwResults[idx] || nativeEncode;
     const rtpSend = hasRtpCodec('send', MIME_MAP[codec]);
     const rtpRecv = hasRtpCodec('recv', MIME_MAP[codec]);
 
     let webrtcSend = rtpSend;
-    if (codec === 'h265') webrtcSend = rtpSend && supportsH265();
-    if (codec === 'av1') webrtcSend = rtpSend && supportsAV1();
+    if (codec === 'h265') webrtcSend = nativeEncode || (!window.syncstageDesktop?.startEncodedCapture && rtpSend && supportsH265());
+    if (codec === 'av1') webrtcSend = nativeEncode || (rtpSend && supportsAV1());
     if (codec === 'vp9') webrtcSend = rtpSend && supportsVP9();
     if (codec === 'h264') webrtcSend = true;
 
-    // livekit-client 2.15.x 帧级 E2EE Worker 暂不支持 AV1，开启 E2EE 时自动拦截防报错
-    const e2eeBlocked = codec === 'av1' && e2eeActive;
+    // The RTP compatibility path uses the LiveKit media worker. Native AV1 encrypts each access unit.
+    const e2eeBlocked = codec === 'av1' && e2eeActive && !nativeEncode;
     const selectable = webrtcSend && !e2eeBlocked;
 
     let badge = '可用';
@@ -99,7 +119,7 @@ export async function probeVideoCodecCapabilities(
           : '当前浏览器不支持该 WebRTC 编码器';
     } else if (hw) {
       badge = '支持高能效编码';
-      note =
+      note = nativeEncode ? 'GPU 硬件编码，使用 WebCodecs 播放，支持端到端加密。不兼容的观众可请房主切换 H.264。' :
         codec === 'h265'
           ? 'GPU 硬件 HEVC 编码，比 H.264 省流约 30% 且支持 E2EE，自动附带 H.264 兼容备份轨'
           : codec === 'av1'
@@ -121,7 +141,8 @@ export async function probeVideoCodecCapabilities(
       codec,
       webrtcSend,
       webrtcRecv: rtpRecv,
-      hardwareEncode: hw,
+      hardwareEncode: hw, nativeEncode,
+      webcodecsDecode: codec === 'h265' ? hevcDecode : codec === 'av1' && av1Decode,
       e2eeBlocked,
       selectable,
       badge,
@@ -142,14 +163,15 @@ export function resolvePublishVideoCodec(
   fallbackNotice?: string;
 } {
   if (requested === 'auto') {
-    if (caps.h265.selectable && caps.h265.hardwareEncode) {
+    // 仅当本机既支持 H.265 硬编又支持 H.265 接收（避免 WebView2 本机预览触发回退重连）时默认选 H.265，否则直连 H.264 秒开
+    if (caps.h265.selectable && caps.h265.hardwareEncode && (caps.h265.nativeEncode ? caps.h265.webcodecsDecode : caps.h265.webrtcRecv)) {
       return { primary: 'h265', backup: 'h264' };
     }
     return { primary: 'h264', backup: 'vp8' };
   }
 
   if (requested === 'av1') {
-    if (e2eeActive) {
+    if (e2eeActive && caps.av1.e2eeBlocked) {
       const next: VideoCodec = caps.h265.selectable && caps.h265.hardwareEncode ? 'h265' : 'h264';
       return {
         primary: next,

@@ -39,10 +39,17 @@ import type {
   RoomStateSnapshot,
   SecondaryPipConfig,
   StreamMode,
+  StageLayoutMode,
+  StreamSlot,
   TheaterCameraMode,
 } from '../types';
 import type { LiveTimeshiftState } from '../hooks/useSyncPlayer';
-import { computeE2eeFingerprint, encryptJsonPayload } from '../utils/e2eeCrypto';
+import { computeE2eeFingerprint } from '../utils/e2eeCrypto';
+import { DEFAULT_PIP } from '../types';
+import { PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
+import { currentStreamOption, formatRoomInput, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
+import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
+import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 
 interface HostApprovalBarProps {
   serverUrl: string;
@@ -59,6 +66,13 @@ interface HostApprovalBarProps {
   liveTimeshift: LiveTimeshiftState;
   wanEgressMbps: number;
   onSyncNow: () => void;
+  resolvedStreams: ResolvedStreams;
+  onApplyMedia: (clear: EncryptedMediaClearPayload, mode: StreamMode, latency: number, catalog: ResolvedStreams) => Promise<boolean>;
+  onSwitchQuality: (slot: StreamSlot, optionId: string) => void;
+  onRecoverStream: () => void;
+  layoutMode: StageLayoutMode;
+  onChangeLayout: (mode: StageLayoutMode) => void;
+  onOpenCameraCrop: () => void;
   onSyncAllLatest: () => void;
   onSeekLiveLocal: (targetSec: number) => void;
   onToggleLocalLivePause: () => void;
@@ -82,17 +96,8 @@ interface HostApprovalBarProps {
   autoAlignProgress: number | null;
   onLeaveRoom: () => void;
   onNotify: (msg: string) => void;
+  updateButton?: UpdateButtonProps;
 }
-
-const DEFAULT_PIP: SecondaryPipConfig = {
-  enabled: false,
-  corner: 'br',
-  scale: 0.26,
-  cropTop: 0,
-  cropBottom: 0,
-  cropLeft: 0,
-  cropRight: 0,
-};
 
 function formatDuration(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '00:00';
@@ -125,6 +130,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   liveTimeshift,
   wanEgressMbps,
   onSyncNow,
+  resolvedStreams,
+  onApplyMedia,
+  onSwitchQuality,
+  onRecoverStream,
+  layoutMode,
+  onChangeLayout,
+  onOpenCameraCrop,
   onSyncAllLatest,
   onSeekLiveLocal,
   onToggleLocalLivePause,
@@ -141,6 +153,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   autoAlignProgress,
   onLeaveRoom,
   onNotify,
+  updateButton,
 }) => {
   const [showKnocks, setShowKnocks] = useState(false);
   const [showMediaModal, setShowMediaModal] = useState(false);
@@ -151,6 +164,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [primaryInputUrl, setPrimaryInputUrl] = useState('');
   const [primaryCookie, setPrimaryCookie] = useState('');
   const [resolvingPrimary, setResolvingPrimary] = useState(false);
+  const [primaryPlatform, setPrimaryPlatform] = useState<PlatformSelection>('');
+  const [secondaryPlatform, setSecondaryPlatform] = useState<PlatformSelection>('');
+  const [loginPlatform, setLoginPlatform] = useState<PlatformSelection>('');
+  const [applyingMedia, setApplyingMedia] = useState(false);
   const [primaryResolved, setPrimaryResolved] = useState<ResolvedStreamResult | null>(null);
   const [streamUrl, setStreamUrl] = useState('');
   const [primaryAudioUrl, setPrimaryAudioUrl] = useState('');
@@ -179,6 +196,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
   const [liveSeekDraft, setLiveSeekDraft] = useState<number | null>(null);
+  const [pendingSeek, setPendingSeek] = useState<{ target: number; until: number } | null>(null);
+  const vodDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
+  const liveDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
 
   const prevKnockCount = useRef(0);
 
@@ -242,15 +262,16 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     });
   };
 
-  const resolvePlatformUrl = async (rawUrl: string): Promise<ResolvedStreamResult> => {
-    const clean = rawUrl.trim();
+  const resolvePlatformUrl = async (rawUrl: string, platform: PlatformSelection, cookie?: string): Promise<ResolvedStreamResult> => {
+    const resolveLocal = window.syncstageDesktop?.resolveStreamLocal;
+    const clean = formatRoomInput(rawUrl, platform, Boolean(resolveLocal));
     if (!clean) throw new Error('请输入直播间或视频链接');
 
     // 优先使用桌面端本地解析（零知识云端模式下完全不向云服务器暴露链接）
-    if (window.syncstageDesktop?.resolveStreamLocal) {
-      return await window.syncstageDesktop.resolveStreamLocal({
+    if (resolveLocal) {
+      return await resolveLocal({
         url: clean,
-        cookie: primaryCookie.trim() || undefined,
+        cookie,
       });
     }
 
@@ -260,7 +281,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ url: clean, cookie: primaryCookie.trim() || undefined }),
+      body: JSON.stringify({ url: clean, cookie }),
     });
     const data = await resp.json();
     if (!resp.ok) {
@@ -273,15 +294,15 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setResolveError(null);
     setResolvingPrimary(true);
     try {
-      const res = await resolvePlatformUrl(primaryInputUrl || streamUrl);
+      const res = await resolvePlatformUrl(primaryInputUrl || streamUrl, primaryPlatform, primaryCookie.trim() || undefined);
       setPrimaryResolved(res);
       if (res.title) setStreamTitle(res.title);
       setStreamMode(res.isLive ? 'live' : 'vod');
-      if (res.referer) setReferer(res.referer);
+      setReferer(res.options[0]?.referer || res.referer || '');
+      if (res.platformKey && res.platformKey !== 'direct') setLoginPlatform(res.platformKey);
       if (res.options.length > 0) {
         setStreamUrl(res.options[0].url);
         setPrimaryAudioUrl(res.options[0].audioUrl || '');
-        if (res.options[0].referer) setReferer(res.options[0].referer);
       } else if (res.warning) {
         setResolveError(res.warning);
       }
@@ -296,13 +317,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setResolveError(null);
     setResolvingSec(true);
     try {
-      const res = await resolvePlatformUrl(secInputUrl || secUrl);
+      const res = await resolvePlatformUrl(secInputUrl || secUrl, secondaryPlatform);
       setSecResolved(res);
       if (res.title) setSecTitle(res.title);
-      if (res.referer) setSecReferer(res.referer);
+      setSecReferer(res.options[0]?.referer || res.referer || '');
+      if (res.platformKey && res.platformKey !== 'direct') setLoginPlatform(res.platformKey);
       if (res.options.length > 0) {
         setSecUrl(res.options[0].url);
-        if (res.options[0].referer) setSecReferer(res.options[0].referer);
       } else if (res.warning) {
         setResolveError(res.warning);
       }
@@ -366,21 +387,6 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     }
   };
 
-  const unwrapProxyUrl = (raw: string): { url: string; referer: string; proxied: boolean } => {
-    const clean = (raw || '').trim();
-    if (!clean.includes('/api/stream/proxy')) {
-      return { url: clean, referer: '', proxied: false };
-    }
-    try {
-      const parsed = new URL(clean, 'http://local.placeholder');
-      const inner = parsed.searchParams.get('url') || clean;
-      const ref = parsed.searchParams.get('referer') || '';
-      return { url: inner, referer: ref, proxied: true };
-    } catch {
-      return { url: clean, referer: '', proxied: false };
-    }
-  };
-
   const openMediaDialog = () => {
     setResolveError(null);
     const rawPrimary = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
@@ -390,7 +396,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     );
     setStreamUrl(unwrappedPrimary.url);
     setPrimaryAudioUrl(unwrappedPrimaryAudio.url);
-    setPrimaryInputUrl(unwrappedPrimary.url);
+    setPrimaryInputUrl(resolvedStreams.primary?.originalUrl || unwrappedPrimary.url);
+    setPrimaryResolved(resolvedStreams.primary || null);
+    setPrimaryPlatform('');
+    setLoginPlatform('');
     setStreamTitle(roomState?.streamTitle || '');
     setStreamMode(roomState?.mode || 'live');
     setReferer(unwrappedPrimary.referer || roomState?.referer || '');
@@ -399,7 +408,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     const curSec = roomState?.secondaryStream;
     const unwrappedSec = unwrapProxyUrl(curSec?.streamUrl || '');
     setSecUrl(unwrappedSec.url);
-    setSecInputUrl(unwrappedSec.url);
+    setSecInputUrl(resolvedStreams.secondary?.originalUrl || unwrappedSec.url);
+    setSecResolved(resolvedStreams.secondary || null);
+    setSecondaryPlatform('');
     setSecTitle(curSec?.streamTitle || '副路解说');
     setSecReferer(unwrappedSec.referer || curSec?.referer || '');
     setSecOffset(curSec?.offsetSec || 0);
@@ -415,67 +426,44 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setShowMediaModal(true);
   };
 
-  const wrapProxyIfNeeded = (raw: string, refStr: string) => {
-    const clean = raw.trim();
-    if (!clean || !useLocalProxy || isCloudNode || e2eePassphrase) return clean;
-    if (clean.includes('/api/stream/proxy')) return clean;
-    // 广播相对路径（不带房主的 127.0.0.1 与房主 token），由各观众端用自己的 serverUrl 与 token 自动补全
-    const qs = new URLSearchParams({ url: clean });
-    if (refStr.trim()) qs.set('referer', refStr.trim());
-    return `/api/stream/proxy?${qs.toString()}`;
-  };
-
-  const applyExternalStream = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!socket) return;
-
-    const finalPrimaryUrl = wrapProxyIfNeeded(streamUrl, referer);
-    const finalPrimaryAudioUrl = wrapProxyIfNeeded(primaryAudioUrl, referer);
-    const finalSecUrl = wrapProxyIfNeeded(secUrl, secReferer || referer);
-
-    const secondaryObj = finalSecUrl
-      ? {
-          streamUrl: finalSecUrl,
-          streamTitle: secTitle.trim() || '副路解说音轨',
-          referer: secReferer.trim() || referer.trim(),
-          offsetSec: secOffset,
-          pip: secPip,
-        }
-      : null;
-
-    if (e2eePassphrase) {
-      const clearPayload: EncryptedMediaClearPayload = {
-        streamUrl: finalPrimaryUrl,
-        primaryAudioUrl: finalPrimaryAudioUrl || undefined,
-        streamTitle: streamTitle.trim() || '端到端加密节目',
-        referer: referer.trim(),
-        secondaryStream: secondaryObj,
-      };
-      const encryptedMediaEnvelope = await encryptJsonPayload(e2eePassphrase, clearPayload);
-      socket.emit('room:set_stream', {
-        streamUrl: '',
-        primaryAudioUrl: '',
-        streamTitle: '',
-        mode: streamMode,
-        referer: '',
-        targetLiveLatencySec: targetLatency,
-        encryptedMediaEnvelope,
-      });
-      socket.emit('room:set_secondary_stream', null);
-    } else {
-      socket.emit('room:set_stream', {
-        streamUrl: finalPrimaryUrl,
-        primaryAudioUrl: finalPrimaryAudioUrl,
-        streamTitle: streamTitle.trim() || '房主指定流媒体',
-        mode: streamMode,
-        referer: referer.trim(),
-        targetLiveLatencySec: targetLatency,
-        encryptedMediaEnvelope: null,
-      });
-      socket.emit('room:set_secondary_stream', secondaryObj);
+  const applyExternalStream = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (applyingMedia) return;
+    const proxied = useLocalProxy && !isCloudNode && !e2eePassphrase;
+    const finalPrimaryUrl = wrapProxyUrl(streamUrl, referer, proxied);
+    const finalPrimaryAudioUrl = wrapProxyUrl(primaryAudioUrl, referer, proxied);
+    const finalSecUrl = wrapProxyUrl(secUrl, secReferer || referer, proxied);
+    const primary = currentStreamOption(primaryResolved, finalPrimaryUrl, finalPrimaryAudioUrl);
+    const secondary = currentStreamOption(secResolved, finalSecUrl);
+    const clear: EncryptedMediaClearPayload = {
+      streamUrl: finalPrimaryUrl,
+      primaryAudioUrl: finalPrimaryAudioUrl || undefined,
+      streamTitle: streamTitle.trim() || (e2eePassphrase ? '端到端加密节目' : '房主指定流媒体'),
+      referer: referer.trim(),
+      secondaryStream: finalSecUrl ? {
+        streamUrl: finalSecUrl,
+        streamTitle: secTitle.trim() || '副路解说音轨',
+        referer: secReferer.trim() || referer.trim(),
+        offsetSec: secOffset,
+        pip: secPip,
+      } : null,
+      identities: {
+        primary: primary && primaryResolved ? streamIdentity(primaryResolved, primary) : undefined,
+        secondary: secondary && secResolved ? streamIdentity(secResolved, secondary) : undefined,
+      },
+    };
+    setApplyingMedia(true);
+    try {
+      if (await onApplyMedia(clear, streamMode, targetLatency, {
+        primary: primary ? primaryResolved || undefined : undefined,
+        secondary: secondary ? secResolved || undefined : undefined,
+      })) {
+        setPrimaryCookie('');
+        setShowMediaModal(false);
+      }
+    } finally {
+      setApplyingMedia(false);
     }
-
-    setShowMediaModal(false);
   };
 
   const nudgeSecondaryOffset = (delta: number) => {
@@ -507,14 +495,34 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     roomState.mode === 'live' &&
     Boolean(roomState.streamUrl);
   const totalDuration = roomState?.nasMovie?.durationSec || mediaDuration || 0;
-  const displayedTime = seekDraft !== null ? seekDraft : currentMediaTime;
+  // 乐观保持刚提交的跳转目标，直到播放器实际追上或超时（避免点击/松手瞬间滑块弹回旧位置）
+  const effectivePendingSeek =
+    pendingSeek &&
+    Date.now() < pendingSeek.until &&
+    Math.abs(currentMediaTime - pendingSeek.target) > 1.2
+      ? pendingSeek.target
+      : null;
+  const displayedTime =
+    seekDraft !== null
+      ? seekDraft
+      : effectivePendingSeek !== null
+      ? effectivePendingSeek
+      : currentMediaTime;
   const commitSeek = (val: number) => {
     const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration, val) : val);
+    vodDragRef.current.active = false;
     setSeekDraft(null);
+    setPendingSeek({ target: clamped, until: Date.now() + 900 });
     socket?.emit('player:control', {
       mediaTime: clamped,
       isPlaying: roomState?.isPlaying ?? true,
     });
+  };
+  const calcScrubValue = (el: HTMLElement, clientX: number, min: number, max: number) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return min;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return min + ratio * (max - min);
   };
 
   const liveWindowStart = liveTimeshift.windowStart;
@@ -527,6 +535,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const liveBehindSec =
     liveSpan > 0 ? Math.max(0, liveWindowEnd - liveSliderVal) : liveTimeshift.behindLiveSec;
   const commitLiveSeek = (val: number) => {
+    liveDragRef.current.active = false;
     setLiveSeekDraft(null);
     onSeekLiveLocal(val);
   };
@@ -560,6 +569,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               <Share2 className="w-3 h-3 ml-0.5 text-zinc-400" />
             </button>
           )}
+
+          {updateButton && <UpdateButton {...updateButton} />}
 
           <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs font-semibold text-zinc-200">
             {roomState?.sourceMode === 'webrtc_screenshare' ? (
@@ -629,6 +640,51 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                 <RefreshCw className="w-3 h-3 text-zinc-400" />
               </button>
             )}
+
+          {roomState?.sourceMode !== 'webrtc_screenshare' && (roomState?.streamUrl || roomState?.nasMovie) && (
+            <button type="button" onClick={onRecoverStream}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs hover:bg-zinc-800">
+              <RefreshCw className="h-3 w-3" /> 断流一键恢复
+            </button>
+          )}
+          {isHost && roomState?.sourceMode === 'direct_stream' && (['primary', 'secondary'] as const).map((slot) => {
+            const result = resolvedStreams[slot];
+            if (!result || result.options.length < 2) return null;
+            const primary = slot === 'primary';
+            const label = (primary ? '主路' : '副路') + '画质/线路';
+            const selected = currentStreamOption(result,
+              primary ? roomState.streamUrl : roomState.secondaryStream?.streamUrl || '',
+              primary ? roomState.primaryAudioUrl || '' : undefined);
+            return (
+              <label key={slot} className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px]">
+                {label}
+                <select value={selected?.id || ''} onChange={(event) => onSwitchQuality(slot, event.target.value)}
+                  className="max-w-[9rem] truncate bg-zinc-900 text-zinc-100">
+                  {result.options.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.lineName && !option.label.includes(option.lineName)
+                        ? option.label + ' · ' + option.lineName : option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          })}
+          {roomState?.sourceMode === 'direct_stream' && roomState.secondaryStream?.streamUrl && (
+            <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px]">
+              <select aria-label="多屏布局" value={layoutMode}
+                onChange={(event) => onChangeLayout(event.target.value as StageLayoutMode)}
+                className="bg-zinc-900 text-zinc-100">
+                <option value="theater_pip">影院小窗</option>
+                <option value="split_lr">左右分屏</option>
+                <option value="split_tb">上下分屏</option>
+              </select>
+              <button type="button" onClick={onOpenCameraCrop} title="框选摄像头" aria-label="框选摄像头"
+                className="rounded p-0.5 text-amber-300 hover:bg-zinc-700">
+                <PictureInPicture2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Fy1Sync 风格：副路解说快捷对时微调条 */}
           {isHost && roomState?.secondaryStream && roomState.sourceMode === 'direct_stream' && (
@@ -913,33 +969,76 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             </span>
 
             {totalDuration > 0 ? (
-              <input
-                type="range"
-                min={0}
-                max={totalDuration}
-                step={totalDuration <= 300 ? 0.5 : 1}
-                disabled={!isHost}
-                value={Math.min(totalDuration, Math.max(0, displayedTime))}
-                onChange={(e) => {
-                  if (!isHost) return;
-                  setSeekDraft(Number(e.target.value));
+              <div
+                role="slider"
+                tabIndex={isHost ? 0 : -1}
+                aria-label="视频播放进度"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(totalDuration)}
+                aria-valuenow={Math.round(Math.min(totalDuration, Math.max(0, displayedTime)))}
+                onPointerDown={(e) => {
+                  if (!isHost || e.button !== 0) return;
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
+                  vodDragRef.current = { active: true, value: val };
+                  setSeekDraft(val);
+                }}
+                onPointerMove={(e) => {
+                  if (!isHost || !vodDragRef.current.active) return;
+                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
+                  vodDragRef.current.value = val;
+                  setSeekDraft(val);
                 }}
                 onPointerUp={(e) => {
-                  if (!isHost) return;
-                  commitSeek(Number((e.target as HTMLInputElement).value));
+                  if (!isHost || !vodDragRef.current.active) return;
+                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
+                  try {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                  } catch {}
+                  commitSeek(val);
                 }}
-                onKeyUp={() => {
-                  if (!isHost) return;
-                  if (seekDraft !== null) commitSeek(seekDraft);
+                onPointerCancel={() => {
+                  if (!vodDragRef.current.active) return;
+                  commitSeek(vodDragRef.current.value);
                 }}
-                onBlur={() => {
-                  if (!isHost) return;
-                  if (seekDraft !== null) commitSeek(seekDraft);
+                onLostPointerCapture={() => {
+                  if (!vodDragRef.current.active) return;
+                  commitSeek(vodDragRef.current.value);
                 }}
-                className={`flex-1 min-w-0 h-2 rounded-lg accent-sky-500 ${
+                onKeyDown={(e) => {
+                  if (!isHost) return;
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    commitSeek(displayedTime - 5);
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    commitSeek(displayedTime + 5);
+                  }
+                }}
+                className={`group relative flex-1 min-w-0 h-5 flex items-center select-none touch-none ${
                   isHost ? 'cursor-pointer' : 'cursor-default opacity-80'
                 }`}
-              />
+              >
+                <div className="relative w-full h-1.5 group-hover:h-2 rounded-full bg-zinc-800 overflow-hidden transition-all">
+                  <div
+                    className="h-full bg-sky-500 rounded-full"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, (displayedTime / totalDuration) * 100))}%`,
+                    }}
+                  />
+                </div>
+                {isHost && (
+                  <div
+                    className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 border-sky-500 shadow transition-transform group-hover:scale-110"
+                    style={{
+                      left: `${Math.min(100, Math.max(0, (displayedTime / totalDuration) * 100))}%`,
+                    }}
+                  />
+                )}
+              </div>
             ) : (
               <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
                 <div className="h-full w-1/3 bg-sky-600/60 animate-pulse rounded-full" />
@@ -1007,25 +1106,82 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             )}
 
             {liveSpan >= 1 ? (
-              <input
-                type="range"
-                min={liveWindowStart}
-                max={liveWindowEnd}
-                step={0.5}
-                value={liveSliderVal}
-                onChange={(e) => setLiveSeekDraft(Number(e.target.value))}
-                onPointerUp={(e) => commitLiveSeek(Number((e.target as HTMLInputElement).value))}
-                onKeyUp={() => {
-                  if (liveSeekDraft !== null) commitLiveSeek(liveSeekDraft);
-                }}
-                onBlur={() => {
-                  if (liveSeekDraft !== null) commitLiveSeek(liveSeekDraft);
-                }}
+              <div
+                role="slider"
+                tabIndex={0}
+                aria-label="直播本机回播进度"
+                aria-valuemin={Math.round(liveWindowStart)}
+                aria-valuemax={Math.round(liveWindowEnd)}
+                aria-valuenow={Math.round(liveSliderVal)}
                 title="可自由拖动本机回看已缓存的直播画面（不影响他人）"
-                className={`flex-1 min-w-0 h-2 rounded-lg cursor-pointer ${
-                  liveTimeshift.isTimeshifting ? 'accent-amber-500' : 'accent-emerald-500'
-                }`}
-              />
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
+                  liveDragRef.current = { active: true, value: val };
+                  setLiveSeekDraft(val);
+                }}
+                onPointerMove={(e) => {
+                  if (!liveDragRef.current.active) return;
+                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
+                  liveDragRef.current.value = val;
+                  setLiveSeekDraft(val);
+                }}
+                onPointerUp={(e) => {
+                  if (!liveDragRef.current.active) return;
+                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
+                  try {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                  } catch {}
+                  commitLiveSeek(val);
+                }}
+                onPointerCancel={() => {
+                  if (!liveDragRef.current.active) return;
+                  commitLiveSeek(liveDragRef.current.value);
+                }}
+                onLostPointerCapture={() => {
+                  if (!liveDragRef.current.active) return;
+                  commitLiveSeek(liveDragRef.current.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    commitLiveSeek(liveSliderVal - 5);
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    commitLiveSeek(liveSliderVal + 5);
+                  }
+                }}
+                className="group relative flex-1 min-w-0 h-5 flex items-center select-none touch-none cursor-pointer"
+              >
+                <div className="relative w-full h-1.5 group-hover:h-2 rounded-full bg-zinc-800 overflow-hidden transition-all">
+                  <div
+                    className={`h-full rounded-full ${
+                      liveTimeshift.isTimeshifting ? 'bg-amber-500' : 'bg-emerald-500'
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(0, ((liveSliderVal - liveWindowStart) / liveSpan) * 100)
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <div
+                  className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 shadow transition-transform group-hover:scale-110 ${
+                    liveTimeshift.isTimeshifting ? 'border-amber-500' : 'border-emerald-500'
+                  }`}
+                  style={{
+                    left: `${Math.min(
+                      100,
+                      Math.max(0, ((liveSliderVal - liveWindowStart) / liveSpan) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
             ) : (
               <div className="flex-1 flex items-center gap-2 min-w-0">
                 <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
@@ -1099,6 +1255,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </div>
                 )}
 
+                <PlatformLoginBar preferredPlatform={loginPlatform} />
+
                 {/* 主画面：多平台直播间智能解析 */}
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
                   <div className="flex items-center justify-between text-xs">
@@ -1107,6 +1265,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     </span>
                   </div>
                   <div className="flex gap-1.5">
+                    <PlatformSelector value={primaryPlatform} onChange={(value) => {
+                      setPrimaryPlatform(value);
+                      setLoginPlatform(value);
+                    }} />
                     <input
                       type="text"
                       value={primaryInputUrl}
@@ -1117,8 +1279,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           setPrimaryAudioUrl('');
                         }
                       }}
-                      placeholder="例如：https://live.bilibili.com/6 或 https://www.douyu.com/xxx 或 .m3u8 直链"
-                      className="flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                      placeholder="房间 ID、https://live.bilibili.com/6 或直链"
+                      className="min-w-0 flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
                     />
                     <button
                       type="button"
@@ -1152,7 +1314,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                             onClick={() => {
                               setStreamUrl(opt.url);
                               setPrimaryAudioUrl(opt.audioUrl || '');
-                              if (opt.referer) setReferer(opt.referer);
+                              setReferer(opt.referer || primaryResolved.referer || '');
                             }}
                             className={`rounded-md px-2 py-1 text-[10px] border transition ${
                               streamUrl === opt.url
@@ -1266,6 +1428,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     2. 可选副路解说 / 主播视角（支持独立解析 + 自动/手动对时 + 主播摄像头裁剪小窗）
                   </span>
                   <div className="flex gap-1.5">
+                    <PlatformSelector value={secondaryPlatform} onChange={(value) => {
+                      setSecondaryPlatform(value);
+                      setLoginPlatform(value);
+                    }} />
                     <input
                       type="text"
                       value={secInputUrl}
@@ -1275,8 +1441,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           setSecUrl(e.target.value);
                         }
                       }}
-                      placeholder="粘贴主播解说直播间链接（B站/斗鱼/虎牙/Twitch）或直链，留空则关闭"
-                      className="flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                      placeholder="链接或房间 ID，留空关闭副路"
+                      className="min-w-0 flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
                     />
                     <button
                       type="button"
@@ -1301,7 +1467,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           type="button"
                           onClick={() => {
                             setSecUrl(opt.url);
-                            if (opt.referer) setSecReferer(opt.referer);
+                            setSecReferer(opt.referer || secResolved.referer || '');
                           }}
                           className={`rounded-md px-2 py-0.5 text-[10px] border transition ${
                             secUrl === opt.url
@@ -1507,7 +1673,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="rounded-xl bg-sky-600 hover:bg-sky-500 px-5 py-2 text-xs font-semibold text-white"
+                    disabled={applyingMedia}
+                    className="rounded-xl bg-sky-600 hover:bg-sky-500 px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
                   >
                     {e2eePassphrase ? '全员加密切换并同步' : '全员切换并开始同步放映'}
                   </button>

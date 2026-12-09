@@ -1,0 +1,871 @@
+use crate::{
+    sys::local_manager::LocalManager,
+    webview::bridge::{Event, Queue},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{Client, Url};
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek},
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
+use windows::Win32::{
+    Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    },
+};
+use zip::ZipArchive;
+
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const PUBLIC_KEY: &str = "NxzwBxii7RqACcbPEDPszmLXmGEa24sm1aOtx0PP5Wc=";
+const MANIFEST_URLS: [&str; 2] = [
+    "https://cinema.superbingbing.cn:12443/updates/latest.json",
+    "https://github.com/KendrickBlitz/Family-Cinema/releases/latest/download/latest.json",
+];
+const EXE: &str = "SyncStage3D.exe";
+const WEB_DIST: &str = "resources/web-dist";
+const PARENT_PID: &str = "SYNCSTAGE_UPDATE_PARENT_PID";
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 105_818_059;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Version(u64, u64, u64);
+
+impl Version {
+    fn parse(value: &str) -> Result<Self> {
+        let invalid = || anyhow!("无效的版本号：{value}");
+        let (major, rest) = value.split_once('.').ok_or_else(invalid)?;
+        let (minor, patch) = rest.split_once('.').ok_or_else(invalid)?;
+        let number = |part: &str| {
+            if !part.bytes().all(|byte| byte.is_ascii_digit())
+                || (part != "0" && part.starts_with('0'))
+            {
+                return Err(invalid());
+            }
+            part.parse().map_err(|_| invalid())
+        };
+        Ok(Self(number(major)?, number(minor)?, number(patch)?))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    version: String,
+    min_supported_version: String,
+    published_at: String,
+    notes: String,
+    patch: Option<Package>,
+    full: Option<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    url: String,
+    sha256: String,
+    signature: String,
+    size: u64,
+}
+
+struct Update {
+    manifest: Manifest,
+    package: Package,
+    package_kind: &'static str,
+    source_url: String,
+    available: bool,
+    force_update: bool,
+}
+
+pub(crate) fn http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .https_only(env::var_os("SYNCSTAGE_UPDATE_URL").is_none())
+        .user_agent(concat!("SyncStage3D/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+fn update_url(value: &str, allow_http: bool) -> Result<Url> {
+    let url = crate::relay::http_url(value)?;
+    ensure!(
+        allow_http || url.scheme() == "https",
+        "更新源必须使用 HTTPS"
+    );
+    Ok(url)
+}
+
+async fn fetch_update(client: &Client, source: &str, allow_http: bool) -> Result<Update> {
+    let mut response = client
+        .get(update_url(source, allow_http)?)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?;
+    update_url(response.url().as_str(), allow_http)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_MANIFEST_BYTES,
+            "更新清单过大"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut manifest: Manifest = serde_json::from_slice(&bytes).context("更新清单格式无效")?;
+    let current = Version::parse(CURRENT_VERSION)?;
+    let latest = Version::parse(&manifest.version)?;
+    let minimum = Version::parse(&manifest.min_supported_version)?;
+    ensure!(minimum <= latest, "更新清单的最低支持版本高于最新版本");
+    let (package_kind, package) = if let Some(patch) = manifest.patch.take() {
+        ("patch", patch)
+    } else {
+        (
+            "full",
+            manifest.full.take().context("更新清单中缺少安装包")?,
+        )
+    };
+    update_url(&package.url, allow_http)?;
+    ensure!(
+        (1..=MAX_ZIP_BYTES).contains(&package.size),
+        "更新包大小无效"
+    );
+    ensure!(
+        package.sha256.len() == 64
+            && package
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && STANDARD
+                .decode(&package.signature)
+                .is_ok_and(|sig| sig.len() == 64),
+        "更新包校验信息无效"
+    );
+    Ok(Update {
+        manifest,
+        package,
+        package_kind,
+        source_url: source.to_owned(),
+        available: latest > current,
+        force_update: current < minimum,
+    })
+}
+
+async fn find_update(client: &Client) -> Result<Update> {
+    if let Ok(source) = env::var("SYNCSTAGE_UPDATE_URL") {
+        return fetch_update(client, &source, true).await;
+    }
+    let mut errors = Vec::new();
+    for source in MANIFEST_URLS {
+        match fetch_update(client, source, false).await {
+            Ok(update) => return Ok(update),
+            Err(error) => errors.push(format!("{source}: {error:#}")),
+        }
+    }
+    bail!("无法读取更新清单：{}", errors.join("；"))
+}
+
+pub(crate) async fn check_for_update(client: &Client) -> Value {
+    match find_update(client).await {
+        Ok(update) => json!({
+            "ok": true,
+            "available": update.available,
+            "currentVersion": CURRENT_VERSION,
+            "latestVersion": update.manifest.version,
+            "minSupportedVersion": update.manifest.min_supported_version,
+            "forceUpdate": update.force_update,
+            "notes": update.manifest.notes,
+            "publishedAt": update.manifest.published_at,
+            "packageKind": update.package_kind,
+            "downloadSize": update.package.size,
+            "sourceUrl": update.source_url,
+        }),
+        Err(error) => json!({
+            "ok": false,
+            "currentVersion": CURRENT_VERSION,
+            "error": format!("{error:#}"),
+        }),
+    }
+}
+
+fn updates_dir() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("LOCALAPPDATA").context("无法访问本地应用数据目录")?)
+            .join("SyncStage3D/updates"),
+    )
+}
+
+fn install_lock(updates: &Path) -> Result<File> {
+    fs::create_dir_all(updates)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(updates.join("install.lock"))
+        .context("无法锁定更新目录，可能已有更新正在进行")
+}
+
+fn probe_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".update-write-test-{}", uuid::Uuid::new_v4()));
+    File::create_new(&probe)?;
+    fs::remove_file(probe)?;
+    Ok(())
+}
+
+fn progress(queue: &Queue, phase: &str, percent: u64, downloaded: u64, total: u64, message: &str) {
+    queue.send(Event::Reply(json!({
+        "kind": "updateProgress",
+        "phase": phase,
+        "percent": percent,
+        "downloadedBytes": downloaded,
+        "totalBytes": total,
+        "message": message,
+    })));
+}
+
+async fn download(
+    client: &Client,
+    queue: &Queue,
+    package: &Package,
+    path: &Path,
+) -> Result<(File, [u8; 32])> {
+    let allow_http = env::var_os("SYNCSTAGE_UPDATE_URL").is_some();
+    let total = package.size;
+    let mut downloaded = 0;
+    let mut last_percent = 0;
+    let mut last_notice = Instant::now();
+    let mut hasher = Sha256::new();
+    progress(queue, "downloading", 0, 0, total, "正在下载更新包…");
+
+    let mut response = client
+        .get(update_url(&package.url, allow_http)?)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await?
+        .error_for_status()?;
+    update_url(response.url().as_str(), allow_http)?;
+    if let Some(length) = response.content_length() {
+        ensure!(length == total, "更新包大小与清单不一致");
+    }
+    // Keep the same, exclusively opened file from download through extraction.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(path)?;
+    let mut file = tokio::fs::File::from_std(file);
+    while let Some(chunk) = response.chunk().await? {
+        downloaded += chunk.len() as u64;
+        ensure!(downloaded <= total, "更新包大小与清单不一致");
+        file.write_all(&chunk).await?;
+        hasher.update(&chunk);
+        let percent = downloaded * 80 / total;
+        if percent >= last_percent + 2 || last_notice.elapsed() >= Duration::from_millis(150) {
+            progress(
+                queue,
+                "downloading",
+                percent,
+                downloaded,
+                total,
+                "正在下载更新包…",
+            );
+            last_percent = percent;
+            last_notice = Instant::now();
+        }
+    }
+    ensure!(downloaded == total, "更新包下载不完整");
+    file.flush().await?;
+    Ok((file.into_std().await, hasher.finalize().into()))
+}
+
+fn public_key() -> String {
+    #[cfg(any(test, debug_assertions))]
+    if let Ok(key) = env::var("SYNCSTAGE_UPDATE_PUBKEY_B64") {
+        return key;
+    }
+    PUBLIC_KEY.to_owned()
+}
+
+fn verify_package(package: &Package, digest: &[u8; 32]) -> Result<()> {
+    let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    ensure!(package.sha256 == sha256, "更新包 SHA-256 校验失败");
+    let signature = STANDARD
+        .decode(&package.signature)
+        .context("更新包签名编码无效")?;
+    let key = STANDARD
+        .decode(public_key())
+        .context("更新签名公钥编码无效")?;
+    ensure!(
+        signature.len() == 64 && key.len() == 32,
+        "更新签名或公钥长度无效"
+    );
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(digest, &signature)
+        .map_err(|_| anyhow!("更新包 Ed25519 签名验证失败"))
+}
+
+fn windows_path_segment(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device_port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !segment.is_empty()
+        && !segment.ends_with([' ', '.'])
+        && !segment
+            .chars()
+            .any(|c| c.is_control() || "\\:<>\"|?*".contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !device_port.is_some_and(|port| {
+            matches!(
+                port,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn entry_path(name: &str, directory: bool) -> Result<&str> {
+    let path = name.strip_suffix('/').unwrap_or(name);
+    ensure!(
+        path.split('/').take(65).count() <= 64 && path.split('/').all(windows_path_segment),
+        "更新包包含不安全的路径：{name}"
+    );
+    ensure!(
+        (!directory && path == EXE)
+            || (directory && matches!(path, "resources" | WEB_DIST))
+            || path
+                .strip_prefix(WEB_DIST)
+                .is_some_and(|rest| rest.starts_with('/')),
+        "更新包包含不允许的路径：{name}"
+    );
+    Ok(path)
+}
+
+fn extract_archive(mut file: File, staged: &Path) -> Result<()> {
+    file.rewind()?;
+    let mut archive = ZipArchive::new(file)?;
+    fs::create_dir(staged)?;
+    let mut remaining = MAX_UNPACKED_BYTES;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let name = std::str::from_utf8(entry.name_raw()).context("更新包路径编码无效")?;
+        let is_dir = entry.is_dir();
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170000;
+            ensure!(
+                kind == 0 || kind == if is_dir { 0o040000 } else { 0o100000 },
+                "更新包包含特殊文件：{name}"
+            );
+        }
+        let target = staged.join(entry_path(name, is_dir)?);
+        if is_dir {
+            fs::create_dir_all(target)?;
+        } else {
+            let size = entry.size();
+            ensure!(size <= remaining, "更新包解压后超出大小限制");
+            fs::create_dir_all(target.parent().unwrap())?;
+            let mut output = File::create_new(target)?;
+            let extracted = io::copy(&mut entry.take(size + 1), &mut output)?;
+            ensure!(extracted == size, "更新包文件大小无效");
+            remaining -= extracted;
+        }
+    }
+    let web = staged.join(WEB_DIST);
+    ensure!(
+        !web.is_dir() || web.join("index.html").is_file(),
+        "更新包缺少 resources/web-dist/index.html"
+    );
+    ensure!(
+        staged.join(EXE).is_file() || web.is_dir(),
+        "更新包中没有可安装的文件"
+    );
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn clear_backup(active: &Path, backup: &Path) -> io::Result<()> {
+    if backup.symlink_metadata().is_ok() && !active.exists() {
+        fs::rename(backup, active)
+    } else {
+        remove_path(backup)
+    }
+}
+
+pub(crate) fn clean_backups(base: &Path) {
+    let Ok(_lock) = updates_dir().and_then(|dir| install_lock(&dir)) else {
+        return;
+    };
+    for name in [EXE, WEB_DIST] {
+        let _ = clear_backup(&base.join(name), &base.join(format!("{name}.old")));
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+struct Replacement {
+    active: PathBuf,
+    backup: PathBuf,
+    pending: PathBuf,
+    backed_up: bool,
+    activated: bool,
+}
+
+impl Replacement {
+    fn prepare(base: &Path, staged: &Path, name: &str) -> Result<Self> {
+        let paths = Self {
+            active: base.join(name),
+            backup: base.join(format!("{name}.old")),
+            pending: base.join(format!("{name}.new")),
+            backed_up: false,
+            activated: false,
+        };
+        fs::create_dir_all(paths.active.parent().unwrap())?;
+        clear_backup(&paths.active, &paths.backup)?;
+        remove_path(&paths.pending)?;
+        let src = staged.join(name);
+        // Prepare beside the installed files so all activation renames stay on one volume.
+        if src.is_dir() {
+            copy_tree(&src, &paths.pending)?;
+        } else {
+            fs::copy(src, &paths.pending)?;
+        }
+        Ok(paths)
+    }
+
+    fn activate(&mut self) -> io::Result<()> {
+        if self.active.try_exists()? {
+            fs::rename(&self.active, &self.backup)?;
+            self.backed_up = true;
+        }
+        fs::rename(&self.pending, &self.active)?;
+        self.activated = true;
+        Ok(())
+    }
+
+    fn rollback(&self) -> io::Result<()> {
+        if self.activated {
+            // Rename before restoring so Windows can release an image that was opened.
+            fs::rename(&self.active, &self.pending)?;
+        }
+        if self.backed_up {
+            fs::rename(&self.backup, &self.active)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        let _ = remove_path(&self.pending);
+    }
+}
+
+fn atomic_swap(base: &Path, staged: &Path, finish: impl FnOnce() -> Result<()>) -> Result<()> {
+    let mut replacements = [EXE, WEB_DIST]
+        .into_iter()
+        .filter(|name| staged.join(name).exists())
+        .map(|name| {
+            Replacement::prepare(base, staged, name).with_context(|| format!("无法准备替换 {name}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = (|| {
+        for replacement in &mut replacements {
+            replacement
+                .activate()
+                .with_context(|| format!("无法替换 {}", replacement.active.display()))?;
+        }
+        finish()
+    })();
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for replacement in replacements.iter().rev() {
+            if let Err(err) = replacement.rollback() {
+                failures.push(format!("{}: {err}", replacement.active.display()));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{error:#}；回滚失败：{}", failures.join("；"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn restart(exe: &Path, queue: &Queue) -> Result<()> {
+    let mut child = Command::new(exe)
+        .args(["--updated-from", CURRENT_VERSION])
+        .env(PARENT_PID, process::id().to_string())
+        .creation_flags(DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法启动更新后的 SyncStage 3D")?;
+    if let Err(error) = queue.close_window() {
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        return Err(error).context("无法关闭当前的 SyncStage 3D");
+    }
+    Ok(())
+}
+
+pub(crate) fn wait_for_previous_process() -> Result<()> {
+    if env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--updated-from")) {
+        return Ok(());
+    }
+    let Some(pid) = env::var(PARENT_PID)
+        .ok()
+        .and_then(|value| value.parse().ok())
+    else {
+        return Ok(());
+    };
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => {
+            let handle = unsafe { windows::core::Owned::new(handle) };
+            let state = unsafe { WaitForSingleObject(*handle, 60_000) };
+            ensure!(
+                state == WAIT_OBJECT_0,
+                "等待旧版 SyncStage 3D 退出失败，请重新打开应用"
+            );
+        }
+        // The parent may have already exited before the child was scheduled.
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {}
+        Err(error) => return Err(error).context("无法等待旧版 SyncStage 3D 退出"),
+    }
+    Ok(())
+}
+
+pub(crate) async fn download_and_install_update(
+    client: &Client,
+    queue: &Queue,
+    local: &LocalManager,
+) -> Result<Value> {
+    let updates = updates_dir()?;
+    let _lock = install_lock(&updates)?;
+    let exe = env::current_exe()?;
+    ensure!(
+        exe.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(EXE)),
+        "请将桌面程序命名为 {EXE} 后再更新"
+    );
+    let base = exe.parent().context("找不到桌面程序目录")?.to_owned();
+    probe_writable(&base)
+        .context("应用目录不可写。请将 SyncStage 3D 移到有写入权限的目录后再更新（例如桌面）")?;
+    let update = find_update(client).await?;
+    ensure!(update.available, "当前已是最新版本 v{CURRENT_VERSION}");
+    let dir = updates.join(&update.manifest.version);
+    let staged = dir.join("staged");
+    fs::create_dir_all(&dir)?;
+    remove_path(&staged)?;
+    let total = update.package.size;
+    let (file, digest) = download(client, queue, &update.package, &dir.join("update.zip"))
+        .await
+        .context("下载更新包失败")?;
+    progress(queue, "verifying", 82, total, total, "正在验证更新包签名…");
+    verify_package(&update.package, &digest)?;
+    progress(queue, "staging", 88, total, total, "正在解压更新文件…");
+    let extract_dir = staged.clone();
+    tokio::task::spawn_blocking(move || extract_archive(file, &extract_dir))
+        .await?
+        .context("无法解压更新包")?;
+
+    progress(queue, "installing", 95, total, total, "正在安装更新…");
+    local.stop().await.context("无法停止本地服务")?;
+    let queue = queue.clone();
+    tokio::task::spawn_blocking(move || {
+        atomic_swap(&base, &staged, || {
+            progress(
+                &queue,
+                "restarting",
+                100,
+                total,
+                total,
+                "正在重启 SyncStage 3D…",
+            );
+            restart(&exe, &queue)
+        })
+    })
+    .await??;
+    Ok(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::get};
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use std::{ffi::OsString, io::Write};
+    use tempfile::tempdir;
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    struct EnvOverride(&'static str, Option<OsString>);
+
+    impl EnvOverride {
+        fn new(name: &'static str, value: &str) -> Self {
+            let previous = env::var_os(name);
+            // Windows updates process environment variables safely across threads.
+            unsafe { env::set_var(name, value) };
+            Self(name, previous)
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.1 {
+                    Some(value) => env::set_var(self.0, value),
+                    None => env::remove_var(self.0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compares_numeric_versions() {
+        assert!(Version::parse("5.0.10").unwrap() > Version::parse("5.0.2").unwrap());
+        assert!(Version::parse("5.10.0").unwrap() > Version::parse("5.2.99").unwrap());
+        assert!(Version::parse("6.0.0").unwrap() > Version::parse("5.99.99").unwrap());
+        assert_eq!(Version::parse("5.0.0").unwrap(), Version(5, 0, 0));
+        for invalid in [
+            "5",
+            "5.0",
+            "5.0.0.1",
+            "v5.0.0",
+            "5.0.0-beta",
+            "5.0.01",
+            "5.0.+1",
+            "5..1",
+        ] {
+            assert!(Version::parse(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn verifies_ed25519_over_raw_sha256() -> Result<()> {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let _env = EnvOverride::new(
+            "SYNCSTAGE_UPDATE_PUBKEY_B64",
+            &STANDARD.encode(key.public_key()),
+        );
+        let digest = Sha256::digest(b"zip bytes");
+        let mut package = Package {
+            url: String::new(),
+            sha256: format!("{digest:x}"),
+            signature: STANDARD.encode(key.sign(&digest).as_ref()),
+            size: 9,
+        };
+        verify_package(&package, digest.as_ref())?;
+        let altered = Sha256::digest(b"altered zip bytes");
+        assert!(
+            verify_package(&package, altered.as_ref())
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        package.sha256 = format!("{altered:x}");
+        assert!(
+            verify_package(&package, altered.as_ref())
+                .unwrap_err()
+                .to_string()
+                .contains("Ed25519")
+        );
+        package.sha256 = format!("{digest:x}");
+        package.signature = STANDARD.encode(key.sign(package.sha256.as_bytes()).as_ref());
+        assert!(verify_package(&package, digest.as_ref()).is_err());
+        Ok(())
+    }
+
+    fn zip_file(entries: &[(&str, &[u8])]) -> Result<File> {
+        let mut writer = ZipWriter::new(tempfile::tempfile()?);
+        for (name, bytes) in entries {
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file(*name, options)?;
+            writer.write_all(bytes)?;
+        }
+        Ok(writer.finish()?)
+    }
+
+    #[test]
+    fn extracts_an_allowed_patch() -> Result<()> {
+        let root = tempdir()?;
+        let staged = root.path().join("staged");
+        extract_archive(
+            zip_file(&[
+                (EXE, b"new exe"),
+                ("resources/web-dist/index.html", b"new web"),
+            ])?,
+            &staged,
+        )?;
+        assert_eq!(fs::read(staged.join(EXE))?, b"new exe");
+        assert_eq!(
+            fs::read(staged.join(WEB_DIST).join("index.html"))?,
+            b"new web"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_zip_slip_and_unexpected_paths() -> Result<()> {
+        let root = tempdir()?;
+        let names = [
+            "../escaped",
+            "resources/web-dist/../../escaped",
+            "/SyncStage3D.exe",
+            "C:/SyncStage3D.exe",
+            "resources\\web-dist\\..\\escaped",
+            "resources/web-dist/index.html:alternate",
+            "resources/web-dist/NUL.txt",
+            "resources/web-dist/.. /escaped",
+            "resources/bin/other.exe",
+        ];
+        for (index, name) in names.into_iter().enumerate() {
+            let staged = root.path().join(format!("staged-{index}"));
+            let error = extract_archive(zip_file(&[(name, b"unexpected")])?, &staged).unwrap_err();
+            assert!(error.to_string().contains("路径"), "{name}: {error:#}");
+        }
+        assert!(!root.path().join("escaped").exists());
+        let mut writer = ZipWriter::new(tempfile::tempfile()?);
+        writer.add_symlink(
+            "resources/web-dist/link",
+            "../../outside",
+            SimpleFileOptions::default(),
+        )?;
+        let error =
+            extract_archive(writer.finish()?, &root.path().join("staged-link")).unwrap_err();
+        assert!(error.to_string().contains("特殊文件"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn swaps_and_rolls_back_both_components() -> Result<()> {
+        let root = tempdir()?;
+        let base = root.path().join("installed");
+        let staged = root.path().join("staged");
+        for (dir, contents) in [(&base, "old"), (&staged, "new")] {
+            let web = dir.join(WEB_DIST);
+            fs::create_dir_all(&web)?;
+            fs::write(dir.join(EXE), contents)?;
+            fs::write(web.join("index.html"), contents)?;
+        }
+        let index = base.join(WEB_DIST).join("index.html");
+        let exe = base.join(EXE);
+        let result = atomic_swap(&base, &staged, || {
+            assert_eq!(fs::read_to_string(&exe)?, "new");
+            assert_eq!(fs::read_to_string(&index)?, "new");
+            bail!("simulated relaunch failure")
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "simulated relaunch failure"
+        );
+        assert_eq!(fs::read_to_string(&exe)?, "old");
+        assert_eq!(fs::read_to_string(&index)?, "old");
+        for name in [EXE, WEB_DIST] {
+            assert!(!base.join(format!("{name}.old")).exists());
+            assert!(!base.join(format!("{name}.new")).exists());
+        }
+        atomic_swap(&base, &staged, || Ok(()))?;
+        assert_eq!(fs::read_to_string(exe)?, "new");
+        assert_eq!(fs::read_to_string(index)?, "new");
+        assert_eq!(fs::read_to_string(base.join(format!("{EXE}.old")))?, "old");
+        assert_eq!(
+            fs::read_to_string(base.join(format!("{WEB_DIST}.old/index.html")))?,
+            "old"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checks_updates_over_mock_http() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let mut mock = json!({
+            "version": "99.0.1", "minSupportedVersion": "99.0.0",
+            "publishedAt": "2026-12-09T11:00:00Z", "notes": "测试更新",
+            "patch": {"url": format!("{origin}/patch.zip"), "size": 125, "sha256": "00".repeat(32), "signature": STANDARD.encode([0; 64])},
+            "full": {"url": format!("{origin}/full.zip"), "size": 320, "sha256": "00".repeat(32), "signature": STANDARD.encode([0; 64])}
+        });
+        let with_patch = mock.clone();
+        mock["version"] = json!(CURRENT_VERSION);
+        mock["minSupportedVersion"] = json!(CURRENT_VERSION);
+        mock["patch"] = Value::Null;
+        let routes = Router::new()
+            .route("/patch.json", get(move || async move { Json(with_patch) }))
+            .route("/full.json", get(move || async move { Json(mock) }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = Client::builder().no_proxy().build()?;
+        let source = format!("{origin}/patch.json");
+        let result = {
+            let _env = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &source);
+            check_for_update(&client).await
+        };
+        assert_eq!(
+            result,
+            json!({
+                "ok": true, "available": true, "currentVersion": CURRENT_VERSION,
+                "latestVersion": "99.0.1", "minSupportedVersion": "99.0.0", "forceUpdate": true,
+                "notes": "测试更新", "publishedAt": "2026-12-09T11:00:00Z", "packageKind": "patch",
+                "downloadSize": 125, "sourceUrl": source
+            })
+        );
+        let _env = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &format!("{origin}/full.json"));
+        let result = check_for_update(&client).await;
+        assert_eq!(result["available"], false);
+        assert_eq!(result["forceUpdate"], false);
+        assert_eq!(result["packageKind"], "full");
+        assert_eq!(result["downloadSize"], 320);
+        let _env = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &format!("{origin}/missing"));
+        let result = check_for_update(&client).await;
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["currentVersion"], CURRENT_VERSION);
+        assert!(result["error"].as_str().unwrap().contains("404"));
+        server.abort();
+        Ok(())
+    }
+}

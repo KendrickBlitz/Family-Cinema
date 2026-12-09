@@ -61,7 +61,7 @@ function isDesktopApp(): boolean {
 
 function getInitialSlotUrls(): Record<EndpointSlot, string> {
   const isHttp = typeof window !== 'undefined' && window.location.protocol.startsWith('http');
-  const defaultLocal = isHttp
+  const defaultLocal = isHttp && !window.syncstageDesktop?.isDesktop
     ? window.location.port === '5173'
       ? 'http://localhost:3001'
       : window.location.origin

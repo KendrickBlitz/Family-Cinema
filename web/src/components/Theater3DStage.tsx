@@ -1,3 +1,4 @@
+import type { DecodedScreen } from '../utils/webcodecsScreen';
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import {
@@ -13,6 +14,7 @@ import {
 
 interface Theater3DStageProps {
   renderPaused: boolean;
+  decodedScreenRef?: React.RefObject<DecodedScreen | null>;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
   roomState: RoomStateSnapshot | null;
   members: TheaterMember[];
@@ -21,6 +23,7 @@ interface Theater3DStageProps {
   cameraMode: TheaterCameraMode;
   latestReaction: TheaterReactionEvent | null;
   latestMessage: ChatMessageItem | null;
+  nativeDanmaku: ChatMessageItem[];
   danmakuEnabled: boolean;
   danmakuOpacity: number;
   isFullscreen: boolean;
@@ -93,7 +96,7 @@ interface ParticleBurst {
 }
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
-  activeVideoRef,
+  activeVideoRef, decodedScreenRef,
   renderPaused,
   roomState,
   members,
@@ -102,6 +105,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   cameraMode,
   latestReaction,
   latestMessage,
+  nativeDanmaku,
   danmakuEnabled,
   danmakuOpacity,
   isFullscreen,
@@ -114,7 +118,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const stateRef = useRef({
-    activeVideoRef,
+    activeVideoRef, decodedScreenRef,
     onPickSeat,
     members,
     myUserId,
@@ -128,7 +132,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     danmakuOpacity,
   });
   stateRef.current = {
-    activeVideoRef,
+    activeVideoRef, decodedScreenRef,
     onPickSeat,
     members,
     myUserId,
@@ -160,6 +164,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     if (stateRef.current.renderPaused || !latestMessage || !latestMessage.danmaku || !latestMessage.text) return;
     pendingDanmakuRef.current.push(latestMessage);
   }, [latestMessage]);
+
+  useEffect(() => {
+    if (stateRef.current.renderPaused || !stateRef.current.danmakuEnabled || !nativeDanmaku.length) return;
+    pendingDanmakuRef.current.push(...nativeDanmaku);
+  }, [nativeDanmaku]);
 
   // 切换视角时重置转头偏移
   useEffect(() => {
@@ -669,7 +678,9 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     resizeObserver.observe(container);
 
     // ==================== 8. 视频纹理与离屏 Ambilight 色彩采样 ====================
-    let videoTexture: THREE.VideoTexture | null = null;
+    let boundCanvas: HTMLCanvasElement | null = null;
+    let revision = -1, canvasWidth = 0, canvasHeight = 0;
+    let videoTexture: THREE.Texture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
     let lastVideoTime = -1;
     let streamFrameDirty = true;
@@ -710,7 +721,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const animate = (nowPerf: number) => {
       animId = requestAnimationFrame(animate);
-      const backgroundShare = stateRef.current.sharingLocally && (document.hidden || !document.hasFocus());
+      const backgroundShare = !window.syncstageDesktop?.onWindowMinimized && stateRef.current.sharingLocally && (document.hidden || !document.hasFocus());
       if (backgroundShare && nowPerf - lastFrameTime < 100) return;
       const dt = Math.min(0.05, (nowPerf - lastFrameTime) / 1000);
       lastFrameTime = nowPerf;
@@ -718,7 +729,27 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const cur = stateRef.current;
 
       // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
-      const activeVideoEl = cur.activeVideoRef.current;
+      const surface = cur.decodedScreenRef?.current;
+      const canvas = surface?.canvas;
+      const activeVideoEl = canvas ? null : cur.activeVideoRef.current;
+      if (canvas && (boundCanvas !== canvas || canvas.width !== canvasWidth || canvas.height !== canvasHeight)) {
+        cancelBoundRvfc();
+        videoTexture?.dispose();
+        boundVideo = null;
+        boundCanvas = canvas;
+        canvasWidth = canvas.width; canvasHeight = canvas.height;
+        videoTexture = new THREE.CanvasTexture(canvas);
+        videoTexture.colorSpace = THREE.SRGBColorSpace;
+        videoTexture.generateMipmaps = false;
+        videoTexture.minFilter = THREE.LinearFilter;
+        screenMat.map = videoTexture;
+        screenMat.needsUpdate = true;
+        revision = -1;
+      }
+      if (surface && videoTexture && revision !== surface.revision) {
+        revision = surface.revision;
+        videoTexture.needsUpdate = true;
+      }
       if (activeVideoEl && activeVideoEl !== boundVideo) {
         cancelBoundRvfc();
         videoTexture?.dispose();
@@ -730,13 +761,14 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         videoTexture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         screenMat.map = videoTexture;
         screenMat.needsUpdate = true;
+        boundCanvas = null;
         boundVideo = activeVideoEl;
         lastVideoTime = -1;
         streamFrameDirty = true;
         bindRvfc(activeVideoEl);
       }
 
-      const hasActiveSignal = Boolean(
+      const hasActiveSignal = Boolean(canvas) || Boolean(
         activeVideoEl &&
           (activeVideoEl.srcObject || activeVideoEl.currentSrc || activeVideoEl.getAttribute('src')) &&
           activeVideoEl.readyState >= 2 &&
@@ -763,12 +795,17 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           streamFrameDirty = false;
           videoTexture.needsUpdate = true;
         }
+      } else if (canvas) {
+        screenMat.color.setHex(0xffffff);
       } else if (screenMat.color.getHex() !== 0x07070c) {
         screenMat.color.setHex(0x07070c);
       }
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
-      if (videoTexture && activeVideoEl && hasActiveSignal && activeVideoEl.videoHeight > 0) {
+      const media = canvas || activeVideoEl;
+      const width = canvas?.width ?? activeVideoEl?.videoWidth ?? 0;
+      const height = canvas?.height ?? activeVideoEl?.videoHeight ?? 0;
+      if (videoTexture && hasActiveSignal && height > 0) {
         const tf = cur.screenTransform || DEFAULT_SCREEN_TRANSFORM;
         const cL = Math.max(0, Math.min(0.45, tf.cropLeft || 0));
         const cR = Math.max(0, Math.min(0.45, tf.cropRight || 0));
@@ -781,7 +818,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         let offV = cB;
 
         const screenRatio = 9.6 / 5.4;
-        const srcAspect = (activeVideoEl.videoWidth / activeVideoEl.videoHeight) * (repU / repV);
+        const srcAspect = (width / height) * (repU / repV);
 
         let scaleX = 1;
         let scaleY = 1;
@@ -813,7 +850,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         }
 
         screenMesh.scale.set(scaleX, scaleY, 1);
-        dmMesh.scale.set(scaleX, scaleY, 1);
+        // 弹幕层固定保持 16:9 银幕原比例，避免非标准比例视频/窗口把弹幕字体压扁或拉长
+        dmMesh.scale.set(1, 1, 1);
         videoTexture.repeat.set(repU, repV);
         videoTexture.offset.set(offU, offV);
       } else {
@@ -822,10 +860,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       }
 
       // 每 120ms 低开销采样巨幕左右边缘色彩，平滑驱动影院墙壁漫反射光
-      if (!backgroundShare && activeVideoEl && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
+      if (!backgroundShare && media && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
         lastSampleAt = nowMs;
         try {
-          sampleCtx.drawImage(activeVideoEl, 0, 0, 8, 4);
+          sampleCtx.drawImage(media, 0, 0, 8, 4);
           const px = sampleCtx.getImageData(0, 0, 8, 4).data;
           leftBounce.color.lerp(new THREE.Color(px[0] / 255, px[1] / 255, px[2] / 255), 0.25);
           const rIdx = 7 * 4;

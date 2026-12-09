@@ -1,0 +1,579 @@
+use crate::capture::Sessions;
+use anyhow::{Result, bail};
+use reqwest::Url;
+use serde_json::json;
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc};
+use tokio::runtime::Handle;
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, Interface, PCWSTR, PWSTR, w},
+};
+
+use super::bridge::{Event, Queue, dispatch};
+use crate::relay::is_private_lan_host;
+use crate::{relay::Loopback, sys::dialogs};
+
+pub const CLASS: PCWSTR = w!("SyncStage3D.WebView2");
+
+struct Pump {
+    view: ICoreWebView2,
+    rx: mpsc::Receiver<Event>,
+    sessions: Rc<RefCell<Sessions>>,
+    queue: Queue,
+    app: Loopback,
+    runtime: Handle,
+    local: std::sync::Arc<crate::sys::local_manager::LocalManager>,
+    profile: PathBuf,
+    danmaku: crate::danmaku::Subscriptions,
+}
+
+impl Pump {
+    fn drain(&self) {
+        for event in self.rx.try_iter() {
+            match event {
+                Event::Capture(id, notice) => {
+                    if let Err(e) = self.sessions.borrow_mut().notice(&self.view, &id, notice) {
+                        eprintln!("Capture delivery: {e:#}");
+                    }
+                }
+                Event::Call(call) => dispatch(
+                    call,
+                    &self.queue,
+                    &self.app,
+                    &self.runtime,
+                    &self.local,
+                    &self.profile,
+                    &self.danmaku,
+                ),
+                Event::Reply(value) => unsafe {
+                    if let Ok(src) = com_string(|p| self.view.Source(p))
+                        && trusted(&src, &self.app.origin)
+                    {
+                        let _ = self
+                            .view
+                            .PostWebMessageAsJson(&HSTRING::from(value.to_string()));
+                    }
+                },
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+    static PUMP: RefCell<Option<Rc<Pump>>> = const { RefCell::new(None) };
+    static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Apply a 100%-opaque COMPLEXREGION (full window minus a single 1x1 bottom-right
+/// corner pixel) so Chromium/Edge's NativeWindowOcclusionTrackerWin skips this window
+/// (`GetWindowRgn == COMPLEXREGION`) without any transparency or WS_EX_LAYERED blending.
+fn set_non_occluding_region(hwnd: HWND, active: bool) {
+    unsafe {
+        if !active {
+            let _ = SetWindowRgn(hwnd, None, true);
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 2 || h <= 2 {
+            return;
+        }
+        let full = CreateRectRgn(0, 0, w, h);
+        if full.is_invalid() {
+            return;
+        }
+        let corner = CreateRectRgn(w - 1, h - 1, w, h);
+        if !corner.is_invalid() {
+            let _ = CombineRgn(Some(full), Some(full), Some(corner), RGN_DIFF);
+            let _ = DeleteObject(corner.into());
+        }
+        if SetWindowRgn(hwnd, Some(full), true) == 0 {
+            let _ = DeleteObject(full.into());
+        }
+    }
+}
+
+fn bounds(hwnd: HWND, controller: &ICoreWebView2Controller) -> windows::core::Result<()> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect)?;
+        controller.SetBounds(rect)
+    }
+}
+
+fn fullscreen(hwnd: HWND, view: &ICoreWebView2) -> windows::core::Result<()> {
+    let saved = std::cell::Cell::new(None);
+    unsafe {
+        view.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(view) = sender else { return Ok(()) };
+                let mut active = windows::core::BOOL::default();
+                view.ContainsFullScreenElement(&mut active)?;
+                if active.as_bool() && saved.get().is_none() {
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    GetWindowPlacement(hwnd, &mut placement)?;
+                    let style = GetWindowLongW(hwnd, GWL_STYLE);
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                        .ok()?;
+                    saved.set(Some((placement, style)));
+                    FULLSCREEN.with(|f| f.set(true));
+                    SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+                    let r = info.rcMonitor;
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_FRAMECHANGED | SWP_NOZORDER,
+                    )?;
+                    set_non_occluding_region(hwnd, true);
+                } else if !active.as_bool()
+                    && let Some((placement, style)) = saved.take()
+                {
+                    FULLSCREEN.with(|f| f.set(false));
+                    set_non_occluding_region(hwnd, false);
+                    SetWindowLongW(hwnd, GWL_STYLE, style);
+                    SetWindowPlacement(hwnd, &placement)?;
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOZORDER,
+                    )?;
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_APP => {
+                if let Some(pump) = PUMP.with(|p| p.borrow().clone()) {
+                    pump.drain();
+                }
+                return LRESULT(0);
+            }
+            WM_SIZE | WM_MOVE | WM_SETFOCUS => {
+                if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
+                    match msg {
+                        WM_SIZE => {
+                            let _ = bounds(hwnd, &c);
+                            let is_fs = FULLSCREEN.with(|f| f.get());
+                            if is_fs || wparam.0 == SIZE_MAXIMIZED as usize {
+                                set_non_occluding_region(hwnd, true);
+                            } else if wparam.0 == SIZE_RESTORED as usize {
+                                set_non_occluding_region(hwnd, false);
+                            }
+                            if let Ok(view) = c.CoreWebView2() {
+                                let msg = json!({"kind":"windowMinimized","minimized":wparam.0 == SIZE_MINIMIZED as usize});
+                                let _ = view.PostWebMessageAsJson(&HSTRING::from(msg.to_string()));
+                            }
+                        }
+                        WM_MOVE => {
+                            let _ = c.NotifyParentWindowPositionChanged();
+                        }
+                        _ => {
+                            let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                        }
+                    }
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                info.ptMinTrackSize = POINT {
+                    x: 1024 * dpi / 96,
+                    y: 680 * dpi / 96,
+                };
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let rect = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn window() -> Result<HWND> {
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let class = WNDCLASSW {
+            hInstance: instance,
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))?,
+            hbrBackground: CreateSolidBrush(COLORREF(0x000b0909)),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        let dpi = GetDpiForSystem() as i32;
+        Ok(CreateWindowExW(
+            Default::default(),
+            CLASS,
+            w!("SyncStage 3D · 全栖私人放映厅与实时投屏系统"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1440 * dpi / 96,
+            900 * dpi / 96,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?)
+    }
+}
+
+pub fn has_runtime() -> bool {
+    let mut version = PWSTR::null();
+    let ok = unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) }
+        .is_ok();
+    ok && !take_pwstr(version).is_empty()
+}
+
+pub(super) fn com_string(
+    get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>,
+) -> windows::core::Result<String> {
+    let mut value = PWSTR::null();
+    get(&mut value)?;
+    Ok(take_pwstr(value))
+}
+
+fn trusted(raw: &str, origin: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| {
+        u.origin().ascii_serialization() == origin && matches!(u.path(), "/" | "/index.html")
+    })
+}
+
+fn intercept_media(view: &ICoreWebView2, app: Loopback) -> Result<()> {
+    unsafe {
+        let filters = view.cast::<ICoreWebView2_22>()?;
+        for pattern in [w!("http://*"), w!("https://*")] {
+            for context in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+            ] {
+                filters.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    pattern,
+                    context,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )?;
+            }
+        }
+        let mut token = 0;
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                redirect_media_request(&app, &args)?;
+            }
+            Ok(())
+        }));
+        view.add_WebResourceRequested(&handler, &mut token)?;
+    }
+    Ok(())
+}
+
+fn redirect_media_request(
+    app: &Loopback,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows::core::Result<()> {
+    unsafe {
+        let request = args.Request()?;
+        let method = com_string(|p| request.Method(p))?;
+        if !matches!(method.as_str(), "GET" | "HEAD") {
+            return Ok(());
+        }
+        let headers = request.Headers()?;
+        let origin = com_string(|p| headers.GetHeader(w!("Origin"), p)).unwrap_or_default();
+        if !origin.is_empty() && origin != app.origin {
+            return Ok(());
+        }
+        let Ok(url) = crate::relay::http_url(&com_string(|p| request.Uri(p))?) else {
+            return Ok(());
+        };
+        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        args.ResourceContext(&mut context)?;
+        if let Some(target) =
+            app.media_redirect(&url, context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA)
+        {
+            // Rewrite before sending the request. A cross-origin HTTP redirect
+            // from a public CDN to loopback can fail Chromium's CORS checks.
+            request.SetUri(&HSTRING::from(target.as_str()))?;
+        }
+    }
+    Ok(())
+}
+
+fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions>>) -> Result<()> {
+    unsafe {
+        let mut token = 0;
+        let nav_origin = origin.clone();
+        view.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                if let Some(view) = sender {
+                    capture.borrow_mut().navigating(&view);
+                }
+                if let Some(args) = args {
+                    let uri = com_string(|p| args.Uri(p))?;
+                    args.SetCancel(!trusted(&uri, &nav_origin))?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let perm_origin = origin;
+        view.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let uri = com_string(|p| args.Uri(p))?;
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                    args.PermissionKind(&mut kind)?;
+                    if trusted(&uri, &perm_origin)
+                        && matches!(
+                            kind,
+                            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                                | COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                        )
+                    {
+                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        view.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    args.SetHandled(true)?;
+                    let mut gesture = windows::core::BOOL(0);
+                    args.IsUserInitiated(&mut gesture)?;
+                    if gesture.as_bool() {
+                        let _ = dialogs::open_url(&com_string(|p| args.Uri(p))?);
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        view.cast::<ICoreWebView2_14>()?
+            .add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        let url = com_string(|p| args.RequestUri(p))?;
+                        let allow = Url::parse(&url)
+                            .is_ok_and(|url| url.host_str().is_some_and(is_private_lan_host));
+                        args.SetAction(if allow {
+                            COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW
+                        } else {
+                            COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL
+                        })?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+    }
+    Ok(())
+}
+
+pub fn run(
+    app: Loopback,
+    profile: PathBuf,
+    runtime: Handle,
+    local: std::sync::Arc<crate::sys::local_manager::LocalManager>,
+) -> Result<()> {
+    let hwnd = window()?;
+    let c = super::controller::create(hwnd, profile.clone())?;
+    let view = unsafe { c.CoreWebView2()? };
+    let sessions = Rc::new(RefCell::new(Sessions::default()));
+    fullscreen(hwnd, &view)?;
+    navigation(&view, app.origin.clone(), sessions.clone())?;
+    intercept_media(&view, app.clone())?;
+    let script = include_str!("../../resources/preload.js").replace(
+        "__SYNCSTAGE_SETTINGS__",
+        &json!({"origin":app.origin,"token":app.token,"mediaBase":app.media_base()}).to_string(),
+    );
+    let script_view = view.clone();
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+        Box::new(move |handler| unsafe {
+            Ok(
+                script_view
+                    .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler)?,
+            )
+        }),
+        Box::new(|status, _| status),
+    )?;
+    let (sender, rx) = mpsc::channel();
+    let queue = Queue {
+        hwnd: hwnd.0 as usize,
+        sender,
+    };
+    let calls = queue.clone();
+    let capture = sessions.clone();
+    let origin = app.origin.clone();
+    unsafe {
+        let mut token = 0;
+        view.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                if let Some(args) = args
+                    && trusted(&com_string(|p| args.Source(p))?, &origin)
+                {
+                    let raw = com_string(|p| args.WebMessageAsJson(p))?;
+                    if raw.len() <= 256 * 1024
+                        && let Ok(call) = serde_json::from_str::<super::bridge::Call>(&raw)
+                        && (raw.len() <= 64 * 1024 || call.method == "savePlatformCookie")
+                        && let Some(view) = sender
+                    {
+                        if let Some(result) = capture.borrow_mut().handle(
+                            &view,
+                            &calls,
+                            &call.method,
+                            &call.id,
+                            &call.params,
+                        ) {
+                            if let Err(e) = result {
+                                eprintln!("Capture message: {e:#}");
+                            }
+                        } else {
+                            calls.send(Event::Call(call));
+                        }
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        c.cast::<ICoreWebView2Controller2>()?
+            .SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: 255,
+                R: 9,
+                G: 9,
+                B: 11,
+            })?;
+        view.Settings()?.SetIsStatusBarEnabled(false)?;
+        bounds(hwnd, &c)?;
+        c.SetIsVisible(true)?;
+        CONTROLLER.with(|cell| cell.replace(Some(c.clone())));
+        PUMP.with(|cell| {
+            cell.replace(Some(Rc::new(Pump {
+                view: view.clone(),
+                rx,
+                sessions: sessions.clone(),
+                queue: queue.clone(),
+                app: app.clone(),
+                runtime,
+                local,
+                profile,
+                danmaku: Default::default(),
+            })))
+        });
+        view.Navigate(&HSTRING::from(format!("{}/", app.origin)))?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut message = MSG::default();
+        loop {
+            match GetMessageW(&mut message, None, 0, 0).0 {
+                -1 => bail!("GetMessageW failed"),
+                0 => break,
+                _ => {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        PUMP.with(|cell| cell.take());
+        sessions.borrow_mut().clear();
+        CONTROLLER.with(|cell| cell.take());
+        c.Close()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_private_lan_host;
+
+    #[test]
+    fn certificate_exception_is_limited_to_private_lan_hosts() {
+        for host in [
+            "LOCALHOST",
+            "::1",
+            "[::1]",
+            "media.Local",
+            "10.0.0.1",
+            "127.42.1.2",
+            "192.168.42.1",
+            "172.16.0.1",
+            "172.31.255.255",
+        ] {
+            assert!(is_private_lan_host(host), "{host}");
+        }
+        for host in [
+            "",
+            ".local",
+            "local",
+            "local.test",
+            "1.2.3.4",
+            "172.15.1.1",
+            "172.32.0.0",
+            "100.64.0.1",
+            "169.254.0.1",
+            "192.168.1.999",
+            "fd00::1",
+            "localhost.example",
+        ] {
+            assert!(!is_private_lan_host(host), "{host}");
+        }
+    }
+}

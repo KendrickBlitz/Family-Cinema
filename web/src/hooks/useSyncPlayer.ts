@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
-import mpegts from 'mpegts.js';
+import type Mpegts from 'mpegts.js';
 import type { Socket } from 'socket.io-client';
-import type { RoomStateSnapshot } from '../types';
+import type { RoomStateSnapshot, StreamIdentity, StreamSlot } from '../types';
+import { streamTransport, unwrapProxyUrl } from '../utils/streamSelection';
+import { monitorStream } from '../utils/streamReconnect';
 
 export interface LiveTimeshiftState {
   windowStart: number;
@@ -35,6 +37,8 @@ interface UseSyncPlayerParams {
   secondaryVolume: number;
   autoDucking: boolean;
   isSomeoneSpeaking: boolean;
+  identities: Partial<Record<StreamSlot, StreamIdentity>>;
+  onStreamExhausted?: (slot: StreamSlot, url: string) => boolean;
 }
 
 export function useSyncPlayer({
@@ -50,11 +54,22 @@ export function useSyncPlayer({
   secondaryVolume,
   autoDucking,
   isSomeoneSpeaking,
+  identities,
+  onStreamExhausted,
 }: UseSyncPlayerParams) {
   const hlsRef = useRef<Hls | null>(null);
-  const flvRef = useRef<mpegts.Player | null>(null);
+  const flvRef = useRef<Mpegts.Player | null>(null);
   const secHlsRef = useRef<Hls | null>(null);
-  const secFlvRef = useRef<mpegts.Player | null>(null);
+  const secFlvRef = useRef<Mpegts.Player | null>(null);
+  const stopSource = useRef<Partial<Record<StreamSlot, () => void>>>({});
+  const exhaustedRef = useRef(onStreamExhausted);
+  exhaustedRef.current = onStreamExhausted;
+  const [primaryRecovery, setPrimaryRecovery] = useState(0);
+  const [secondaryRecovery, setSecondaryRecovery] = useState(0);
+  const recoverStream = useCallback((slot: StreamSlot | 'both' = 'both') => {
+    if (slot !== 'secondary') setPrimaryRecovery((value) => value + 1);
+    if (slot !== 'primary') setSecondaryRecovery((value) => value + 1);
+  }, []);
 
   const clockOffsetRef = useRef<number>(0);
   // 当 NAS 走 FFmpeg 管道实时转封装/限流 (?start=X) 时，记录当前流起点偏移秒数
@@ -68,13 +83,44 @@ export function useSyncPlayer({
   driftMsRef.current = driftMs;
   const [currentMediaTime, setCurrentMediaTime] = useState<number>(0);
   const [mediaDuration, setMediaDuration] = useState<number>(0);
-  const [streamError, setStreamError] = useState<string | null>(null);
+  const [primaryError, setPrimaryError] = useState<string | null>(null);
+  const [secondaryError, setSecondaryError] = useState<string | null>(null);
+  const [danmakuDelayMs, setDanmakuDelayMs] = useState<Record<StreamSlot, number | null>>({
+    primary: null, secondary: null,
+  });
+  const rawOffset = roomState?.secondaryStream?.offsetSec || 0;
+  const offsetSource = roomState?.secondaryStream?.streamUrl || '';
+  const [offsetAlignment, setOffsetAlignment] = useState({ source: offsetSource, offset: rawOffset });
+  const liveOffset = offsetSource === offsetAlignment.source ? offsetAlignment.offset : rawOffset;
+  useEffect(() => {
+    if (offsetSource !== offsetAlignment.source) {
+      setOffsetAlignment({ source: offsetSource, offset: rawOffset });
+      return;
+    }
+    if (rawOffset === offsetAlignment.offset) return;
+    const timer = window.setTimeout(() => setOffsetAlignment({ source: offsetSource, offset: rawOffset }), 450);
+    return () => window.clearTimeout(timer);
+  }, [rawOffset, offsetSource, offsetAlignment]);
+
+  const primaryProtocol = identities.primary?.protocol;
+  const secondaryProtocol = identities.secondary?.protocol;
+  const primaryDelay = Math.max(0, -liveOffset);
+  const secondaryDelay = Math.max(0, liveOffset);
+  const nativeDelayFor = (url: string, protocol: StreamIdentity['protocol'] | undefined, delay: number) =>
+    roomState?.sourceMode === 'direct_stream' && roomState.mode === 'live' &&
+    window.syncstageDesktop?.buildTimeshiftUrl && streamTransport(url, protocol) === 'flv' && delay > 4
+      ? Math.max(5, Math.min(90, Math.round(delay)))
+      : 0;
+  const primaryNativeDelay = nativeDelayFor(roomState?.streamUrl || '', primaryProtocol, primaryDelay);
+  const secondaryNativeDelay = nativeDelayFor(
+    roomState?.secondaryStream?.streamUrl || '', secondaryProtocol, secondaryDelay
+  );
   const localLiveTimeshiftRef = useRef<boolean>(false);
   const localLivePausedRef = useRef<boolean>(false);
   const [liveTimeshift, setLiveTimeshift] = useState<LiveTimeshiftState>(EMPTY_LIVE_TIMESHIFT);
 
   // 安全获取直播流的可回播区间 [start, end]（FLV 严格限制在内存 buffered 区间内，HLS 结合 backBuffer + seekable）
-  const getLiveWindow = useCallback((video: HTMLVideoElement): { start: number; end: number } => {
+  const getLiveWindow = useCallback((video: HTMLVideoElement, flv = Boolean(flvRef.current)): { start: number; end: number } => {
     let bufStart = NaN;
     let bufEnd = NaN;
     if (video.buffered && video.buffered.length > 0) {
@@ -83,7 +129,7 @@ export function useSyncPlayer({
       bufEnd = video.buffered.end(lastIdx);
     }
 
-    if (flvRef.current) {
+    if (flv) {
       if (Number.isFinite(bufStart) && Number.isFinite(bufEnd) && bufEnd > bufStart) {
         const margin = bufEnd - bufStart > 1.5 ? 0.3 : 0;
         return { start: bufStart + margin, end: bufEnd };
@@ -133,142 +179,151 @@ export function useSyncPlayer({
     };
   }, [socket]);
 
-  const attachExternalSource = useCallback(
-    (
-      el: HTMLVideoElement,
-      url: string,
-      isLive: boolean,
-      targetLatencySec: number,
-      referer: string | undefined,
-      slot: 'primary' | 'secondary'
-    ) => {
-      if (slot === 'primary') {
-        hlsRef.current?.destroy();
-        hlsRef.current = null;
-        flvRef.current?.destroy();
-        flvRef.current = null;
-        nasPipeBaseSecRef.current = 0;
-        localLiveTimeshiftRef.current = false;
-        localLivePausedRef.current = false;
-        setLiveTimeshift(EMPTY_LIVE_TIMESHIFT);
-        setStreamError(null);
-      } else {
-        secHlsRef.current?.destroy();
-        secHlsRef.current = null;
-        secFlvRef.current?.destroy();
-        secFlvRef.current = null;
-      }
+  const attachExternalSource = useCallback((
+    el: HTMLVideoElement,
+    url: string,
+    isLive: boolean,
+    referer: string | undefined,
+    slot: StreamSlot,
+    protocol: StreamIdentity['protocol'] | undefined,
+    nativeDelay: number
+  ) => {
+    const isPrimary = slot === 'primary';
+    const hlsPlayer = isPrimary ? hlsRef : secHlsRef;
+    const flvPlayer = isPrimary ? flvRef : secFlvRef;
+    const setError = isPrimary ? setPrimaryError : setSecondaryError;
+    const label = isPrimary ? '主路' : '副路';
+    setError(null);
 
-      // 清理旧字幕轨
-      Array.from(el.querySelectorAll('track')).forEach((t) => t.remove());
+    if (isPrimary) {
+      nasPipeBaseSecRef.current = 0;
+      localLiveTimeshiftRef.current = false;
+      localLivePausedRef.current = false;
+      setLiveTimeshift(EMPTY_LIVE_TIMESHIFT);
+    }
+    setDanmakuDelayMs((previous) => ({ ...previous, [slot]: null }));
 
-      if (!url) {
-        el.removeAttribute('src');
-        el.load();
-        return;
-      }
+    const clearMedia = () => {
+      hlsPlayer.current?.destroy();
+      hlsPlayer.current = null;
+      flvPlayer.current?.destroy();
+      flvPlayer.current = null;
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    };
+    Array.from(el.querySelectorAll('track')).forEach((track) => track.remove());
+    if (!url) {
+      clearMedia();
+      return;
+    }
 
-      // 若是服务端相对代理路径 (/api/stream/proxy?...)，使用当前客户端自己的 serverUrl 与 authToken 拼接
-      let resolvedUrl = url;
-      if (resolvedUrl.startsWith('/api/stream/proxy')) {
-        const sep = resolvedUrl.includes('?') ? '&' : '?';
-        resolvedUrl = `${serverUrl}${resolvedUrl}${
-          resolvedUrl.includes('token=') ? '' : `${sep}token=${encodeURIComponent(authToken)}`
-        }`;
-      }
+    let resolvedUrl = url;
+    if (url.startsWith('/api/stream/proxy')) {
+      const proxy = new URL(url, serverUrl || window.location.origin);
+      if (!proxy.searchParams.has('token')) proxy.searchParams.set('token', authToken);
+      resolvedUrl = proxy.href;
+    }
+    const transport = streamTransport(url, protocol);
+    let generation = 0;
+    let active = true;
+    let monitor: ReturnType<typeof monitorStream> | undefined;
+    const shouldPlay = () => Boolean(roomStateRef.current?.isPlaying) &&
+      (!isPrimary || !localLivePausedRef.current);
+    const exhausted = (detail: string) => {
+      cleanup();
+      if (!exhaustedRef.current?.(slot, url)) setError(`${label}拉流失败（${detail}），可尝试一键恢复或切换线路。`);
+    };
+    const fail = (detail: string) => {
+      if (!active) return;
+      if (monitor) monitor.fail(detail);
+      else exhausted(detail);
+    };
+    const onError = () => { if (el.error) fail(el.error.message || '媒体加载失败'); };
+    const cleanup = () => {
+      active = false;
+      monitor?.dispose();
+      el.removeEventListener('error', onError);
+      clearMedia();
+      delete stopSource.current[slot];
+    };
 
-      if (referer) {
-        window.syncstageDesktop?.setRefererRule({ url: resolvedUrl, referer });
-        window.postMessage({ type: 'SYNCSTAGE_SET_REFERER', url: resolvedUrl, referer }, '*');
-      }
+    async function connect() {
+      const version = ++generation;
+      const isCurrent = () => active && generation === version;
+      clearMedia();
+      try {
+        const requestReferer = referer || unwrapProxyUrl(url).referer || undefined;
+        const playbackUrl = nativeDelay
+          ? window.syncstageDesktop!.buildTimeshiftUrl!(resolvedUrl, nativeDelay, requestReferer)
+          : resolvedUrl;
+        if (requestReferer && !nativeDelay) {
+          window.syncstageDesktop?.setRefererRule({ url: resolvedUrl, referer: requestReferer });
+          window.postMessage({ type: 'SYNCSTAGE_SET_REFERER', url: resolvedUrl, referer: requestReferer }, '*');
+        }
 
-      el.crossOrigin = 'anonymous';
-      const lower = resolvedUrl.toLowerCase();
-      const isFlvOrTs = lower.includes('.flv') || (lower.endsWith('.ts') && !lower.includes('.m3u8'));
-      const isHls = lower.includes('.m3u8') || lower.includes('%2em3u8');
-
-      if (isFlvOrTs && mpegts.isSupported()) {
-        const player = mpegts.createPlayer(
-          {
-            type: lower.includes('.flv') ? 'flv' : 'mse',
-            isLive,
-            url: resolvedUrl,
-          },
-          slot === 'primary'
-            ? {
+        el.crossOrigin = 'anonymous';
+        if (transport === 'flv' || transport === 'ts') {
+          const { default: mpegts } = await import('mpegts.js');
+          if (!isCurrent()) return;
+          if (mpegts.isSupported()) {
+            const player = mpegts.createPlayer(
+              { type: transport === 'flv' ? 'flv' : 'mse', isLive, url: playbackUrl },
+              {
                 enableWorker: true,
-                // 主画面由 syncNow 统一管理实时追帧，保留最多 3 分钟后向缓冲供观众本地自由回播
                 liveBufferLatencyChasing: false,
                 autoCleanupSourceBuffer: true,
-                autoCleanupMaxBackwardDuration: 180,
-                autoCleanupMinBackwardDuration: 120,
+                autoCleanupMaxBackwardDuration: isPrimary ? 180 : 90,
+                autoCleanupMinBackwardDuration: isPrimary ? 120 : 65,
               }
-            : {
-                enableWorker: true,
-                liveBufferLatencyChasing: isLive,
-                liveBufferLatencyMaxLatency: targetLatencySec + 3,
-                liveBufferLatencyMinRemain: Math.max(1.5, targetLatencySec - 2),
-              }
-        );
-        player.attachMediaElement(el);
-        player.load();
-        player.play()?.catch(() => {});
-        player.on(mpegts.Events.ERROR, (_t, detail) => {
-          if (slot === 'primary') {
-            setStreamError(`FLV/TS 拉流失败 (${detail})，若源站有防盗链请勾选「经本机防盗链代理」或使用桌面端`);
+            );
+            flvPlayer.current = player;
+            player.on(mpegts.Events.ERROR, (_type, detail) => {
+              if (isCurrent()) fail(detail);
+            });
+            player.attachMediaElement(el);
+            player.load();
+            if (shouldPlay()) player.play()?.catch(() => {});
+            return;
           }
-        });
-        if (slot === 'primary') flvRef.current = player;
-        else secFlvRef.current = player;
-      } else if (isHls && Hls.isSupported()) {
-        const hls = new Hls(
-          slot === 'primary'
-            ? {
-                lowLatencyMode: isLive,
-                enableWorker: true,
-                backBufferLength: isLive ? 180 : 30,
-                maxBufferLength: isLive ? 20 : 30,
-                maxMaxBufferLength: isLive ? 180 : 60,
-                liveSyncDurationCount: 3,
-                // 允许用户在本地向后拖拽回播而不被 hls.js 内部强制拉回直播前沿
-                liveMaxLatencyDurationCount: Infinity,
-              }
-            : {
-                lowLatencyMode: isLive,
-                enableWorker: true,
-                backBufferLength: 30,
-                maxBufferLength: isLive ? 15 : 30,
-                liveSyncDurationCount: 3,
-                liveMaxLatencyDurationCount: 8,
-              }
-        );
-        hls.loadSource(resolvedUrl);
-        hls.attachMedia(el);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          el.play().catch(() => {});
-        });
-        hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else if (slot === 'primary') {
-            setStreamError(`HLS 拉流受阻 (${data.details})，请勾选「经本机防盗链代理」或切换线路`);
-          }
-        });
-        if (slot === 'primary') hlsRef.current = hls;
-        else secHlsRef.current = hls;
-      } else {
-        el.src = resolvedUrl;
+        } else if (transport === 'hls' && Hls.isSupported()) {
+          const hls = new Hls({
+            lowLatencyMode: isLive,
+            enableWorker: true,
+            backBufferLength: isLive ? (isPrimary ? 180 : 60) : 30,
+            maxBufferLength: isLive ? (isPrimary ? 20 : 15) : 30,
+            maxMaxBufferLength: isLive ? 180 : 60,
+            liveSyncDurationCount: 3,
+            liveMaxLatencyDurationCount: Infinity,
+          });
+          hlsPlayer.current = hls;
+          hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (isCurrent() && data.fatal) fail(data.details);
+          });
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (isCurrent() && shouldPlay()) el.play().catch(() => {});
+          });
+          hls.loadSource(playbackUrl);
+          hls.attachMedia(el);
+          return;
+        }
+        el.src = playbackUrl;
         el.load();
-        el.play().catch(() => {});
+        if (shouldPlay()) el.play().catch(() => {});
+      } catch {
+        if (isCurrent()) fail('无法连接媒体源');
       }
-    },
-    [serverUrl, authToken]
-  );
+    }
 
-  // 挂载家庭 Linux NAS 影片（自动区分 HTTP 206 原盘直出与 FFmpeg 管道转封装/外网限流，并自动挂载 WebVTT 字幕）
+    stopSource.current[slot] = cleanup;
+    el.addEventListener('error', onError);
+    if (transport !== 'native') {
+      monitor = monitorStream({ video: el, reconnect: () => void connect(), exhausted, shouldPlay, nativeDelay });
+    }
+    void connect();
+  }, [serverUrl, authToken]);
+
+
   // 关键：从 roomStateRef 读取最新状态，绝不把 isPlaying 或整个 nasMovie 对象放进依赖，防止暂停/继续或成员更新触发整片重载
   const loadNasMovieAt = useCallback(
     (startSec: number) => {
@@ -281,7 +336,7 @@ export function useSyncPlayer({
       hlsRef.current = null;
       flvRef.current?.destroy();
       flvRef.current = null;
-      setStreamError(null);
+      setPrimaryError(null);
 
       const isPiped = nas.needsRemux || (!clientIsLan && nas.wanProfile !== 'original');
       const effectiveStart = isPiped ? Math.max(0, startSec) : 0;
@@ -314,20 +369,6 @@ export function useSyncPlayer({
     [videoRef, serverUrl, authToken, clientIsLan]
   );
 
-  // 组件卸载时彻底销毁所有 MSE/HLS/FLV 解码器，释放内存与网络连接
-  useEffect(() => {
-    return () => {
-      hlsRef.current?.destroy();
-      hlsRef.current = null;
-      flvRef.current?.destroy();
-      flvRef.current = null;
-      secHlsRef.current?.destroy();
-      secHlsRef.current = null;
-      secFlvRef.current?.destroy();
-      secFlvRef.current = null;
-    };
-  }, []);
-
   // 2. 主画面信号源切换（外部直链 vs NAS 电影 vs WebRTC 投屏）
   useEffect(() => {
     const video = videoRef.current;
@@ -344,7 +385,7 @@ export function useSyncPlayer({
       video.removeAttribute('src');
       video.load();
       setMediaDuration(0);
-      setStreamError(null);
+      setPrimaryError(null);
       return;
     }
 
@@ -362,10 +403,12 @@ export function useSyncPlayer({
       video,
       curState.streamUrl,
       curState.mode === 'live',
-      curState.targetLiveLatencySec || 8,
       curState.referer,
-      'primary'
+      'primary',
+      primaryProtocol,
+      primaryNativeDelay
     );
+    return () => stopSource.current.primary?.();
   }, [
     videoRef,
     attachExternalSource,
@@ -374,7 +417,9 @@ export function useSyncPlayer({
     roomState?.streamUrl,
     roomState?.mode,
     roomState?.referer,
-    roomState?.targetLiveLatencySec,
+    primaryProtocol,
+    primaryNativeDelay,
+    primaryRecovery,
     roomState?.nasMovie?.ticket,
     roomState?.nasMovie?.wanProfile,
     roomState?.nasMovie?.audioTrackIndex,
@@ -492,6 +537,7 @@ export function useSyncPlayer({
     roomState?.sourceMode,
     roomState?.primaryAudioUrl,
     roomState?.referer,
+    primaryRecovery,
   ]);
 
   // 3. 副流解说挂载
@@ -500,23 +546,27 @@ export function useSyncPlayer({
     if (!secEl) return;
     const sec = roomState?.secondaryStream;
     if (!sec || roomState?.sourceMode !== 'direct_stream') {
-      attachExternalSource(secEl, '', true, 8, undefined, 'secondary');
+      attachExternalSource(secEl, '', true, undefined, 'secondary', undefined, 0);
       return;
     }
     attachExternalSource(
       secEl,
       sec.streamUrl,
       roomState.mode === 'live',
-      (roomState.targetLiveLatencySec || 8) + sec.offsetSec,
       sec.referer,
-      'secondary'
+      'secondary',
+      secondaryProtocol,
+      secondaryNativeDelay
     );
+    return () => stopSource.current.secondary?.();
   }, [
     secondaryAudioRef,
     attachExternalSource,
     roomState?.sourceMode,
     roomState?.mode,
-    roomState?.targetLiveLatencySec,
+    secondaryProtocol,
+    secondaryNativeDelay,
+    secondaryRecovery,
     roomState?.secondaryStream?.streamUrl,
     roomState?.secondaryStream?.referer,
   ]);
@@ -542,6 +592,8 @@ export function useSyncPlayer({
     secondaryVolume,
     autoDucking,
     isSomeoneSpeaking,
+  identities,
+  onStreamExhausted,
   ]);
 
   // 5. 定时平滑同步（兼容 VOD 直链、NAS 原盘/实时转码管道、以及 Live 直播）
@@ -644,7 +696,7 @@ export function useSyncPlayer({
               windowStart: winStart,
               windowEnd: winEnd,
               currentTime: Math.max(winStart, Math.min(winEnd, video.currentTime)),
-              behindLiveSec: behind,
+              behindLiveSec: behind + primaryNativeDelay,
               isTimeshifting: true,
               localPaused: localLivePausedRef.current || video.paused,
             });
@@ -672,10 +724,11 @@ export function useSyncPlayer({
             seekableSpan =
               video.seekable.end(video.seekable.length - 1) - video.seekable.start(0);
           }
+          const targetPrimary = (roomState.targetLiveLatencySec || 8) + primaryDelay - primaryNativeDelay;
           const safeTargetLat =
             seekableSpan > 2
-              ? Math.min(roomState.targetLiveLatencySec || 8, Math.max(2.5, seekableSpan * 0.65))
-              : Math.min(roomState.targetLiveLatencySec || 8, 4);
+              ? Math.min(targetPrimary, Math.max(2.5, seekableSpan * 0.65))
+              : Math.min(targetPrimary, 4);
 
           const drift = safeTargetLat - currentLatency;
           setDriftMs(Math.round(drift * 1000));
@@ -715,34 +768,19 @@ export function useSyncPlayer({
           const secEl = secondaryAudioRef.current;
           if (secEl && roomState.secondaryStream) {
             if (roomState.isPlaying && secEl.paused) secEl.play().catch(() => {});
-            let secLatency: number | null = null;
-            if (secHlsRef.current && typeof secHlsRef.current.latency === 'number') {
-              secLatency = secHlsRef.current.latency;
-            } else if (secEl.seekable && secEl.seekable.length > 0) {
-              const secEdge = secEl.seekable.end(secEl.seekable.length - 1);
-              if (Number.isFinite(secEdge) && secEdge > 0) {
-                secLatency = secEdge - secEl.currentTime;
-              }
-            }
-            if (secLatency !== null) {
-              let secSpan = 0;
-              if (secEl.seekable && secEl.seekable.length > 0) {
-                secSpan = secEl.seekable.end(secEl.seekable.length - 1) - secEl.seekable.start(0);
-              }
-              const desiredSecLat = safeTargetLat + (roomState.secondaryStream.offsetSec || 0);
+            if (!roomState.isPlaying && !secEl.paused) secEl.pause();
+            const { start: secStart, end: secEnd } = getLiveWindow(secEl, Boolean(secFlvRef.current));
+            const secSpan = secEnd - secStart;
+            if (secSpan > 0) {
+              const secLatency = secHlsRef.current?.latency || secEnd - secEl.currentTime;
+              const desiredSecLat = safeTargetLat + primaryNativeDelay + liveOffset - secondaryNativeDelay;
               const safeSecLat =
                 secSpan > 2
                   ? Math.max(1.5, Math.min(desiredSecLat, Math.max(2.0, secSpan * 0.85)))
                   : Math.max(1.5, Math.min(desiredSecLat, 15));
               const secDrift = safeSecLat - secLatency;
-              if (
-                (forceHardSeek || Math.abs(secDrift) > 2.2) &&
-                secEl.seekable &&
-                secEl.seekable.length > 0
-              ) {
-                const secStart = secEl.seekable.start(0);
-                const secEdge = secEl.seekable.end(secEl.seekable.length - 1);
-                secEl.currentTime = Math.max(secStart + 0.2, Math.min(secEdge - 0.8, secEdge - safeSecLat));
+              if (secSpan > 1.2 && (forceHardSeek || Math.abs(secDrift) > 2.2)) {
+                secEl.currentTime = Math.max(secStart + 0.2, Math.min(secEnd - 0.8, secEnd - safeSecLat));
                 secEl.playbackRate = 1.0;
               } else if (Math.abs(secDrift) > 0.35) {
                 let secFwd = 0;
@@ -760,7 +798,7 @@ export function useSyncPlayer({
         }
       }
     },
-    [videoRef, primaryAudioRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt, getLiveWindow]
+    [videoRef, primaryAudioRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt, getLiveWindow, liveOffset, primaryDelay, primaryNativeDelay, secondaryNativeDelay]
   );
 
   // 本地直播进度条拖拽回播（仅影响本机播放位置，不打扰房间内其他观众）
@@ -796,12 +834,12 @@ export function useSyncPlayer({
         windowStart: start,
         windowEnd: end,
         currentTime: clamped,
-        behindLiveSec: behind,
+        behindLiveSec: behind + primaryNativeDelay,
         isTimeshifting: localLiveTimeshiftRef.current,
         localPaused: localLivePausedRef.current,
       });
     },
-    [videoRef, primaryAudioRef, getLiveWindow]
+    [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay]
   );
 
   // 本地直播暂停/继续（暂停时自动进入回播状态，方便慢看精彩瞬间）
@@ -832,11 +870,11 @@ export function useSyncPlayer({
       windowStart: start,
       windowEnd: end,
       currentTime: end > start ? Math.max(start, Math.min(end, video.currentTime)) : 0,
-      behindLiveSec: behindNow,
+      behindLiveSec: behindNow + primaryNativeDelay,
       isTimeshifting: localLiveTimeshiftRef.current,
       localPaused: localLivePausedRef.current,
     });
-  }, [videoRef, primaryAudioRef, getLiveWindow]);
+  }, [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay]);
 
   // 立即跳至最新实时直播前沿（同时用于「仅自己回实时」和服务端广播的「全员刷新至最新」）
   const jumpToLiveEdge = useCallback(
@@ -855,15 +893,8 @@ export function useSyncPlayer({
       if (!curState.streamUrl) return;
 
       const { start, end } = getLiveWindow(video);
-      if (allowReload && (video.readyState < 2 || end <= start || streamError)) {
-        attachExternalSource(
-          video,
-          curState.streamUrl,
-          true,
-          curState.targetLiveLatencySec || 8,
-          curState.referer,
-          'primary'
-        );
+      if (allowReload && (video.readyState < 2 || end <= start || primaryError)) {
+        recoverStream('primary');
         return;
       }
 
@@ -889,7 +920,7 @@ export function useSyncPlayer({
       if (secEl && curState.secondaryStream && secEl.seekable && secEl.seekable.length > 0) {
         const secStart = secEl.seekable.start(0);
         const secEnd = secEl.seekable.end(secEl.seekable.length - 1);
-        const offset = curState.secondaryStream.offsetSec || 0;
+        const offset = primaryNativeDelay + liveOffset - secondaryNativeDelay;
         const secTarget = Math.max(secStart + 0.2, Math.min(secEnd - 0.8, secEnd - Math.max(1.5, 1.5 + offset)));
         secEl.currentTime = secTarget;
         secEl.playbackRate = 1.0;
@@ -900,13 +931,13 @@ export function useSyncPlayer({
         windowStart: start,
         windowEnd: end,
         currentTime: target,
-        behindLiveSec: Math.max(0, end - target),
+        behindLiveSec: Math.max(0, end - target) + primaryNativeDelay,
         isTimeshifting: false,
         localPaused: false,
       });
       setDriftMs(0);
     },
-    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, streamError, attachExternalSource]
+    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, primaryError, recoverStream, liveOffset, primaryNativeDelay, secondaryNativeDelay]
   );
 
   // 高频（500ms）更新点播进度条与直播回播窗口，让进度条滑动丝滑顺畅
@@ -945,25 +976,32 @@ export function useSyncPlayer({
             windowStart: start,
             windowEnd: end,
             currentTime: clampedNow,
-            behindLiveSec: behind,
+            behindLiveSec: behind + primaryNativeDelay,
             isTimeshifting: localLiveTimeshiftRef.current,
             localPaused: localLivePausedRef.current || video.paused,
           });
         }
       }
-    }, 500);
+      // 150ms 高频更新点播进度条与直播回播窗口，让进度条滑动丝滑顺畅
+    }, 150);
     return () => clearInterval(timer);
-  }, [videoRef, clientIsLan, getLiveWindow]);
+  }, [videoRef, clientIsLan, getLiveWindow, primaryNativeDelay]);
 
-  // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步，无需干等 2 秒轮询
+  // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步；若 baseMediaTime 显式变化则强制硬跳转（避免 ≤2.2s 微调不立即跳）
+  const prevBaseMediaRef = useRef<number | undefined>(undefined);
   useEffect(() => {
-    syncNow(false);
+    const mediaTimeChanged =
+      prevBaseMediaRef.current !== undefined &&
+      roomState?.baseMediaTime !== undefined &&
+      Math.abs(roomState.baseMediaTime - prevBaseMediaRef.current) > 0.05;
+    prevBaseMediaRef.current = roomState?.baseMediaTime;
+    syncNow(mediaTimeChanged);
   }, [
     roomState?.isPlaying,
     roomState?.baseMediaTime,
     roomState?.baseServerTime,
     roomState?.playbackRate,
-    roomState?.secondaryStream?.offsetSec,
+    roomState?.mode === 'live' ? liveOffset : rawOffset,
     syncNow,
   ]);
 
@@ -980,6 +1018,31 @@ export function useSyncPlayer({
     return () => clearInterval(timer);
   }, [socket]);
 
+  useEffect(() => {
+    const sample = (el: HTMLVideoElement | null, hls: Hls | null, flv: boolean,
+      nativeDelay: number, fallback: number) => {
+      if (!el || el.paused || el.seeking || el.readyState < 2) return null;
+      const { start, end } = getLiveWindow(el, flv);
+      const latency = hls && Number.isFinite(hls.latency) && hls.latency > 0
+        ? hls.latency : end > start ? end - el.currentTime : fallback;
+      return Math.round((Math.max(0, latency) + nativeDelay) * 1000);
+    };
+    const update = () => {
+      const state = roomStateRef.current;
+      const live = state?.sourceMode === 'direct_stream' && state.mode === 'live';
+      const baseline = state?.targetLiveLatencySec || 8;
+      const primary = live && state.streamUrl ? sample(videoRef.current, hlsRef.current,
+        Boolean(flvRef.current), primaryNativeDelay, baseline + primaryDelay - primaryNativeDelay) : null;
+      const secondary = live && state.secondaryStream ? sample(secondaryAudioRef.current, secHlsRef.current,
+        Boolean(secFlvRef.current), secondaryNativeDelay, baseline + secondaryDelay - secondaryNativeDelay) : null;
+      setDanmakuDelayMs((previous) => previous.primary === primary && previous.secondary === secondary
+        ? previous : { primary, secondary });
+    };
+    update();
+    const timer = window.setInterval(update, 150);
+    return () => window.clearInterval(timer);
+  }, [getLiveWindow, videoRef, secondaryAudioRef, primaryDelay, secondaryDelay, primaryNativeDelay, secondaryNativeDelay]);
+
   return {
     driftMs,
     currentMediaTime,
@@ -989,6 +1052,9 @@ export function useSyncPlayer({
     seekLiveLocal,
     toggleLocalLivePause,
     jumpToLiveEdge,
-    streamError,
+    streamError: primaryError || secondaryError,
+    recoverStream,
+    nativeDelaySec: { primary: primaryNativeDelay, secondary: secondaryNativeDelay },
+    danmakuDelayMs,
   };
 }

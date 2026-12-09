@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to **SyncStage 3D (Family-Cinema)** are documented in this file.
+
+## [5.0.1] - 2026-12-09
+
+### Major Architecture Upgrade (Size Reduced to ~20.9% of Electron Baseline)
+- **Rust + Microsoft Edge WebView2 Native Host (`desktop/`)**: Replaced the 403.66 MB Electron 36 runtime with a 3.46 MB single-binary Rust + WebView2 host (`SyncStage3D.exe`, static CRT, zero third-party DLLs) and embedded Rust room server (`axum` + `socketioxide` + LiveKit Twirp + UPnP + Windows Job Object process lifecycle).
+  - **Offline portable bundle**: **84.69 MB** unpacked / **44.05 MB** ZIP (20.98% of original 403.66 MB).
+  - **Slim on-demand bundle** (`yt-dlp.exe` fetched on demand): **62.15 MB** unpacked / **21.03 MB** NTFS LZX on-disk / **21.74 MB** ZIP (15.40% of original).
+- **Automated Packaging & Size Budget Gate** (`scripts/build-desktop-win.ps1`): Enforces the `<= 105,818,059 bytes` unpacked budget, strips dev/debug files, and supports `-SlimOnDemandYtDlp` + `-ApplyLzx`.
+
+### Native Capture, Hardware H.265 / AV1 & Audio Isolation
+- **DXGI Desktop Duplication & WGC Window Capture**: Adaptive aspect-ratio output (`Video::fit`), D3D11 GPU BGRA→NV12/HDR conversion, and fast parallel `PrintWindow` source thumbnails.
+- **WebCodecs Hardware H.265 & AV1 Screen Sharing**: GPU-direct Media Foundation Hardware Encoder MFT (`NVIDIA HEVC/AV1`) + per-frame AES-256-GCM E2EE + LiveKit DataChannel + WebCodecs `VideoDecoder` (1080p60 ~1.6ms/frame), while keeping H.264/VP9 WebRTC intact.
+- **In-Process WASAPI Loopback Audio**: Excludes WebView2 browser process audio cleanly (`window` and `system_no_self` modes).
+
+### Multi-Platform Live Streaming, Danmaku & Layouts (Fy1Sync-Inspired)
+- **Native Multi-Platform Resolvers & Room Shortcuts**: Added native Rust resolvers for **Huya**, **Douyu**, **Douyin**, and enhanced **Bilibili** multi-CDN/high-bitrate resolution, with `bili:` / `huya:` / `douyu:` / `douyin:` / `twitch:` room-ID shortcuts and automatic `yt-dlp` fallback.
+- **Platform Login Unlock (DPAPI-Encrypted)**: In-app WebView2 login popup (`openPlatformLogin`) plus Header/JSON/Netscape `cookies.txt` import, encrypted via Windows DPAPI (`%APPDATA%\SyncStage3D\login-cookies.dat`).
+- **Dynamic Quality / CDN Line Switching & One-Click Recovery**: Switch primary and secondary stream quality or CDN lines live from the top bar without reopening the picker; added one-click stream recovery and automatic stall/503 reconnect with CDN failover.
+- **Pure-Rust Live FLV Long-Timeshift Buffer (`desktop/src/timeshift.rs`)**: GOP keyframe-aligned circular ring buffer (up to 90s delay, zero FFmpeg dependency) for rock-solid live delay alignment.
+- **Live Room Native Danmaku Timeline Sync (`desktop/src/danmaku/`, `web/src/hooks/useLiveDanmaku.ts`)**: Real-time Bilibili/Douyu/Huya WebSocket danmaku delayed to match active playback offset, with primary/secondary follow toggle, keyword blocklist, and gift/superchat filters.
+- **Interactive Camera Crop & Multi-Screen Layouts**: Mouse drag-box webcam cropper (`CameraCropModal`), draggable/resizable floating PiP (`SecondaryPipOverlay`), and `3D 影院+小窗` / `左右分屏` / `上下分屏` modes with draggable split-ratio divider.
+
+### Online Auto-Updater & One-Click Release Publishing
+- **Pure-Rust Differential Auto-Updater (`desktop/src/updater.rs`, `UpdateModal.tsx`)**: Checks `https://cinema.superbingbing.cn:12443/updates/latest.json` (with GitHub Releases fallback), downloads ~2.7 MB `exe + web-dist` patch ZIPs, verifies **SHA-256 + Ed25519 signature**, performs atomic `.old` swap + automatic relaunch + rollback on failure.
+- **One-Click Publish Script (`scripts/publish-update.ps1`)**: Builds patch ZIP, signs SHA-256 digest with Ed25519, and atomically publishes `latest.json` via SSH/SCP.
+
+### Bug Fixes
+- **Window Switch Preview Freeze**: 3D preview now stays live whenever the window is not truly minimized (`SIZE_MINIMIZED`).
+- **Fullscreen Edge Video Black Screen**: Replaced layered alpha with an opaque `SetWindowRgn` `COMPLEXREGION` (100% opaque, zero transparency) during fullscreen/maximized states so Chromium `NativeWindowOcclusionTrackerWin` never blanks covered browser windows during WGC capture.
+- **Title Bar Click Freeze**: Moved `WM_APP` event-queue draining inside `window_proc` so Win32 modal move/size loops never swallow frame wakeups.
+- **Fullscreen Stage Video Elements**: Moved playback `<video>` elements inside the fullscreen stage subtree and added Win32 borderless fullscreen handling.
+- **Danmaku Aspect Distortion**: Decoupled 3D danmaku overlay mesh scale from screen mesh aspect scaling.
+- **Progress Bar Stuttering & Sticking**: Replaced native range inputs with pointer-captured custom sliders, 900ms optimistic seek hold, 150ms progress updates, and forced hard seeks on explicit `baseMediaTime` updates.
+- **Voice Reliability**: Auto-allow microphone permissions for trusted loopback UI origin in WebView2, enforce 48 kHz AudioContext for RNNoise on non-48 kHz headsets, auto-resume remote audio pumps on user interaction, and surface mic errors clearly.

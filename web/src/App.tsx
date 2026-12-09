@@ -2,10 +2,15 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { JoinLobbyModal } from './components/JoinLobbyModal';
 import { HostApprovalBar } from './components/HostApprovalBar';
+import { UpdateButton, UpdateModal } from './components/UpdateModal';
 import { Theater3DStage } from './components/Theater3DStage';
 import { SideInteractionDock } from './components/SideInteractionDock';
 import { ObsScreenShareModal } from './components/ObsScreenShareModal';
-import { SecondaryPipOverlay } from './components/SecondaryPipOverlay';
+import { SecondaryPipOverlay, SecondaryVideoCanvas, type PipPlacement } from './components/SecondaryPipOverlay';
+import { CameraCropModal } from './components/CameraCropModal';
+import { StageSplitDivider } from './components/StageSplitDivider';
+import { useLiveDanmaku } from './hooks/useLiveDanmaku';
+import { useRoomStreamSelection } from './hooks/useRoomStreamSelection';
 import { useSyncPlayer } from './hooks/useSyncPlayer';
 import { useVoiceAndScreen } from './hooks/useVoiceAndScreen';
 import { runVisualAutoAlign } from './utils/autoAlign';
@@ -13,10 +18,11 @@ import {
   base64ToArrayBuffer,
   decryptBinaryBuffer,
   decryptJsonPayload,
-  encryptJsonPayload,
 } from './utils/e2eeCrypto';
 import {
   DEFAULT_SCREEN_TRANSFORM,
+  type SecondaryPipConfig,
+  type StageLayoutMode,
   type AuthSessionBundle,
   type ChatMessageItem,
   type EncryptedMediaClearPayload,
@@ -43,6 +49,10 @@ export default function App() {
   const [latestReaction, setLatestReaction] = useState<TheaterReactionEvent | null>(null);
   const [wanEgressMbps, setWanEgressMbps] = useState<number>(0);
   const [toastBanner, setToastBanner] = useState<string | null>(null);
+  const [update, setUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [showUpdate, setShowUpdate] = useState(false);
+  const updateCheck = useRef<Promise<DesktopUpdateCheck> | null>(null);
 
   const [cameraMode, setCameraMode] = useState<TheaterCameraMode>('seat');
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
@@ -59,6 +69,11 @@ export default function App() {
   const [showObsModal, setShowObsModal] = useState(false);
   const [autoAlignProgress, setAutoAlignProgress] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [layoutMode, setLayoutMode] = useState<StageLayoutMode>('theater_pip');
+  const [splitRatio, setSplitRatio] = useState(50);
+  const [pipPlacement, setPipPlacement] = useState<PipPlacement>({});
+  const [showCrop, setShowCrop] = useState(false);
+  const [viewerCrop, setViewerCrop] = useState<{ source: string; pip: SecondaryPipConfig } | null>(null);
 
   const [primaryVolume, setPrimaryVolume] = useState(0.85);
   const [secondaryVolume, setSecondaryVolume] = useState(0.9);
@@ -120,6 +135,43 @@ export default function App() {
     }, 3400);
   }, []);
 
+  const checkForUpdate = useCallback(async (manual = false) => {
+    const check = window.syncstageDesktop?.checkForUpdate;
+    if (!check) return;
+    try {
+      if (!updateCheck.current) {
+        setCheckingUpdate(true);
+        updateCheck.current = Promise.resolve().then(check).finally(() => {
+          setCheckingUpdate(false);
+          updateCheck.current = null;
+        });
+      }
+      const result = await updateCheck.current;
+      if (!result.ok) {
+        if (manual) showToast(result.error);
+        return;
+      }
+      setUpdate(result.available ? result : null);
+      if (result.forceUpdate || (result.available && manual)) setShowUpdate(true);
+      if (!result.available) {
+        setShowUpdate(false);
+        if (manual) showToast(`当前已是最新版本 v${result.currentVersion}`);
+      }
+    } catch (error) {
+      if (manual) showToast(error instanceof Error ? error.message : '检查更新失败，请重试。');
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!window.syncstageDesktop?.checkForUpdate) return;
+    const timeout = window.setTimeout(() => void checkForUpdate(), 5000);
+    const interval = window.setInterval(() => void checkForUpdate(), 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(timeout);
+      window.clearInterval(interval);
+    };
+  }, [checkForUpdate]);
+
   // 客户端本地解密房间流地址与节目名信封（带密文缓存，避免 room:members 高频更新触发重复异步 PBKDF2/AES 解密）
   useEffect(() => {
     let cancelled = false;
@@ -154,6 +206,7 @@ export default function App() {
           streamTitle: clear.streamTitle,
           referer: clear.referer,
           secondaryStream: clear.secondaryStream,
+          identities: clear.identities,
         });
       }
     };
@@ -209,6 +262,7 @@ export default function App() {
     e2eeRequired: Boolean(rawRoomState?.e2eeRequired),
     socket,
     screenVideoRef: screenShareVideoRef,
+    screenSharerIdentity: roomState?.screenSharerIdentity,
     directVideoRef,
     primaryAudioRef,
     members: roomState?.members || [],
@@ -224,6 +278,10 @@ export default function App() {
   const meInRoom = roomState?.members.find((m) => m.userId === auth?.user.userId);
   const clientIsLan = Boolean(meInRoom?.isLan ?? auth?.user.isLan);
 
+  const roomStreams = useRoomStreamSelection({
+    socket, roomState, host: auth?.user.role === 'host', passphrase: e2eePassphrase,
+    sessionId: auth?.token, notify: showToast,
+  });
   const syncPlayer = useSyncPlayer({
     serverUrl: auth?.serverUrl || '',
     authToken: auth?.token || '',
@@ -237,7 +295,26 @@ export default function App() {
     secondaryVolume,
     autoDucking,
     isSomeoneSpeaking: voice.isSomeoneSpeaking,
+    identities: roomStreams.identities,
+    onStreamExhausted: roomStreams.tryFallback,
   });
+  const liveDanmaku = useLiveDanmaku(roomStreams.identities, syncPlayer.danmakuDelayMs);
+  const secondary = roomState?.sourceMode === 'direct_stream' && roomState.secondaryStream?.streamUrl
+    ? roomState.secondaryStream : null;
+  const secondaryKey = secondary ? roomStreams.identities.secondary?.originalUrl || secondary.streamUrl : '';
+  const effectivePip = viewerCrop?.source === secondaryKey ? viewerCrop.pip : secondary?.pip;
+
+  useEffect(() => {
+    setShowCrop(false);
+  }, [secondaryKey]);
+
+  useEffect(() => {
+    setLayoutMode('theater_pip');
+    setSplitRatio(50);
+    setPipPlacement({});
+    setViewerCrop(null);
+    liveDanmaku.setEnabled(false);
+  }, [auth?.token, liveDanmaku.setEnabled]);
 
   const syncPlayerRef = useRef(syncPlayer);
   syncPlayerRef.current = syncPlayer;
@@ -548,7 +625,7 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isInputFocused() || e.repeat) return;
+      if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
       if (reactionKeys[e.key]) {
         socket.emit('theater:react', { type: reactionKeys[e.key] });
       } else if (e.key.toLowerCase() === 'f' && e.shiftKey) {
@@ -600,33 +677,30 @@ export default function App() {
     [socket]
   );
 
-  const handleAdjustSecondaryOffset = useCallback(
-    async (nextOffset: number) => {
-      if (!socket || !roomState?.secondaryStream) return;
-      const clamped = Math.max(-60, Math.min(60, Number(nextOffset.toFixed(2))));
-      if (e2eePassphrase && rawRoomState?.encryptedMediaEnvelope) {
-        const clearPayload: EncryptedMediaClearPayload = {
-          streamUrl: roomState.streamUrl,
-          primaryAudioUrl: roomState.primaryAudioUrl || undefined,
-          streamTitle: roomState.streamTitle,
-          referer: roomState.referer,
-          secondaryStream: { ...roomState.secondaryStream, offsetSec: clamped },
-        };
-        const encryptedMediaEnvelope = await encryptJsonPayload(e2eePassphrase, clearPayload);
-        socket.emit('room:set_stream', {
-          streamUrl: '',
-          streamTitle: '',
-          mode: roomState.mode,
-          referer: '',
-          targetLiveLatencySec: roomState.targetLiveLatencySec,
-          encryptedMediaEnvelope,
-        });
-      } else {
-        socket.emit('sync:set_secondary_offset', { offsetSec: clamped });
-      }
-    },
-    [socket, roomState, rawRoomState?.encryptedMediaEnvelope, e2eePassphrase]
-  );
+  const handleAdjustSecondaryOffset = async (nextOffset: number) => {
+    if (!socket || !roomState?.secondaryStream) return;
+    const offsetSec = Math.max(-60, Math.min(60, Number(nextOffset.toFixed(2))));
+    if (!e2eePassphrase && !roomState.encryptedMediaEnvelope) {
+      socket.emit('sync:set_secondary_offset', { offsetSec });
+    } else {
+      await roomStreams.patch((clear) => clear.secondaryStream && {
+        ...clear, secondaryStream: { ...clear.secondaryStream, offsetSec },
+      }, true);
+    }
+  };
+
+  const handleApplyCrop = async (pip: SecondaryPipConfig) => {
+    if (!secondary) return;
+    if (auth?.user.role === 'host') {
+      const updated = await roomStreams.patch((clear) => clear.secondaryStream && {
+        ...clear, secondaryStream: { ...clear.secondaryStream, pip },
+      }, true);
+      if (!updated) return;
+    } else {
+      setViewerCrop({ source: secondaryKey, pip });
+    }
+    setShowCrop(false);
+  };
 
   const handleAutoAlign = useCallback(async () => {
     if (!socket || !roomState?.secondaryStream || autoAlignProgress !== null) return;
@@ -648,42 +722,47 @@ export default function App() {
     }
   }, [socket, roomState?.secondaryStream, autoAlignProgress, handleAdjustSecondaryOffset, showToast]);
 
+  const updateButton = window.syncstageDesktop?.checkForUpdate ? {
+    version: update?.latestVersion,
+    checking: checkingUpdate,
+    onClick: () => {
+      if (update) setShowUpdate(true);
+      else void checkForUpdate(true);
+    },
+  } : undefined;
+  const updateDialog = showUpdate && update && (
+    <UpdateModal update={update} onClose={() => setShowUpdate(false)} />
+  );
+
   if (!auth) {
-    return <JoinLobbyModal onAuthenticated={(bundle) => setAuth(bundle)} />;
+    return (
+      <>
+        {updateDialog}
+        <div>
+          <JoinLobbyModal onAuthenticated={setAuth} />
+          {updateButton && <div className="fixed right-4 top-4 z-[51]"><UpdateButton {...updateButton} /></div>}
+          {toastBanner && (
+            <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
+              {toastBanner}
+            </p>
+          )}
+        </div>
+      </>
+    );
   }
 
   const activeVideoRef =
     roomState?.sourceMode === 'webrtc_screenshare' ? screenShareVideoRef : directVideoRef;
 
-  return (
+  const split = secondary && layoutMode !== 'theater_pip';
+  const splitHorizontal = layoutMode === 'split_tb';
+  const tracks = splitRatio + '% minmax(0, 1fr)';
+
+  const room = (
     <div
       onClick={() => voice.unlockAudio()}
       className="flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
     >
-      {/* 严禁使用 display:none 或极小 2x2 尺寸，保持 64x36 避免 Chromium 对 WebRTC 远端解码降帧；screenShareVideoRef 必须 muted+autoPlay */}
-      <video
-        ref={directVideoRef}
-        playsInline
-        autoPlay
-        aria-hidden="true"
-        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
-      />
-      <audio ref={primaryAudioRef} playsInline autoPlay aria-hidden="true" className="hidden" />
-      <video
-        ref={screenShareVideoRef}
-        playsInline
-        autoPlay
-        muted
-        aria-hidden="true"
-        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
-      />
-      <video
-        ref={secondaryAudioRef}
-        playsInline
-        autoPlay
-        aria-hidden="true"
-        className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
-      />
       <audio ref={bgmAudioRef} className="hidden" />
 
       <HostApprovalBar
@@ -701,6 +780,13 @@ export default function App() {
         liveTimeshift={syncPlayer.liveTimeshift}
         wanEgressMbps={wanEgressMbps}
         onSyncNow={() => syncPlayer.syncNow(true)}
+        resolvedStreams={roomStreams.resolved}
+        onApplyMedia={roomStreams.apply}
+        onSwitchQuality={(slot, id) => { void roomStreams.select(slot, id); }}
+        onRecoverStream={() => { roomStreams.resetFallback(); syncPlayer.recoverStream(); }}
+        layoutMode={layoutMode}
+        onChangeLayout={setLayoutMode}
+        onOpenCameraCrop={() => setShowCrop(true)}
         onSyncAllLatest={() => socket?.emit('player:sync_all_live')}
         onSeekLiveLocal={syncPlayer.seekLiveLocal}
         onToggleLocalLivePause={syncPlayer.toggleLocalLivePause}
@@ -717,6 +803,7 @@ export default function App() {
         autoAlignProgress={autoAlignProgress}
         onLeaveRoom={handleLeaveRoom}
         onNotify={showToast}
+        updateButton={updateButton}
       />
 
       <ObsScreenShareModal
@@ -740,31 +827,73 @@ export default function App() {
 
       <div className="relative flex flex-1 min-h-0 overflow-hidden">
         <main ref={stageMainRef} className="relative flex-1 h-full bg-black overflow-hidden">
-          <Theater3DStage
-            renderPaused={voice.localPreviewSuspended}
-            activeVideoRef={activeVideoRef}
-            roomState={roomState}
-            members={roomState?.members || []}
-            myUserId={auth.user.userId}
-            activeSpeakers={voice.activeSpeakers}
-            cameraMode={cameraMode}
-            latestReaction={latestReaction}
-            latestMessage={latestMessage}
-            danmakuEnabled={danmakuEnabled}
-            danmakuOpacity={danmakuOpacity}
-            isFullscreen={isFullscreen}
-            onToggleFullscreen={toggleFullscreen}
-            onChangeCameraMode={setCameraMode}
-            onPickSeat={handlePickSeat}
+          {/* 严禁使用 display:none 或极小 2x2 尺寸，保持 64x36 避免 Chromium 对 WebRTC 远端解码降帧；screenShareVideoRef 必须 muted+autoPlay */}
+          <video
+            ref={directVideoRef}
+            playsInline
+            autoPlay
+            aria-hidden="true"
+            className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
           />
-
-          <SecondaryPipOverlay
-            secondaryStream={roomState?.secondaryStream || null}
-            secondaryVideoRef={secondaryAudioRef}
+          <audio ref={primaryAudioRef} playsInline autoPlay aria-hidden="true" className="hidden" />
+          <video
+            ref={screenShareVideoRef}
+            playsInline
+            autoPlay
+            muted
+            aria-hidden="true"
+            className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
           />
+          <video
+            ref={secondaryAudioRef}
+            playsInline
+            autoPlay
+            aria-hidden="true"
+            className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
+          />
+          <div className="grid h-full min-h-0 min-w-0"
+            style={split ? (splitHorizontal ? { gridTemplateRows: tracks } : { gridTemplateColumns: tracks }) : undefined}>
+            <Theater3DStage
+              renderPaused={voice.localPreviewSuspended}
+              decodedScreenRef={activeVideoRef === screenShareVideoRef ? voice.decodedScreenRef : undefined}
+              activeVideoRef={activeVideoRef}
+              roomState={roomState}
+              members={roomState?.members || []}
+              myUserId={auth.user.userId}
+              activeSpeakers={voice.activeSpeakers}
+              cameraMode={cameraMode}
+              latestReaction={latestReaction}
+              latestMessage={latestMessage}
+              nativeDanmaku={liveDanmaku.released}
+              danmakuEnabled={danmakuEnabled}
+              danmakuOpacity={danmakuOpacity}
+              isFullscreen={isFullscreen}
+              onToggleFullscreen={toggleFullscreen}
+              onChangeCameraMode={setCameraMode}
+              onPickSeat={handlePickSeat}
+            />
+            {split && (
+              <div className="min-h-0 min-w-0 overflow-hidden bg-black">
+                <SecondaryVideoCanvas videoRef={secondaryAudioRef} pip={effectivePip}
+                  className="block h-full w-full object-contain" />
+              </div>
+            )}
+          </div>
+          {split && <StageSplitDivider horizontal={splitHorizontal} ratio={splitRatio}
+            onRatio={setSplitRatio} stageRef={stageMainRef} />}
+          {!split && secondary && effectivePip?.enabled && (
+            <SecondaryPipOverlay secondaryStream={{ ...secondary, pip: effectivePip }}
+              secondaryVideoRef={secondaryAudioRef} stageRef={stageMainRef}
+              placement={pipPlacement} onPlacement={setPipPlacement} onCrop={() => setShowCrop(true)} />
+          )}
+          {showCrop && secondary && (
+            <CameraCropModal key={secondaryKey} videoRef={secondaryAudioRef} pip={effectivePip}
+              onApply={(pip) => void handleApplyCrop(pip)} onClose={() => setShowCrop(false)} />
+          )}
 
-          {(toastBanner || syncPlayer.streamError || voice.e2eeError) && (
+          {(toastBanner || syncPlayer.streamError || voice.e2eeError || voice.screenNotice) && (
             <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5">
+              {voice.screenNotice && <div role="status" className="rounded bg-zinc-900 px-3 py-2">{voice.screenNotice}</div>}
               {toastBanner && (
                 <div className="rounded-full bg-zinc-900/90 border border-zinc-700 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur">
                   {toastBanner}
@@ -789,6 +918,7 @@ export default function App() {
           messages={messages}
           sounds={sounds}
           danmakuEnabled={danmakuEnabled}
+          nativeDanmaku={liveDanmaku}
           onToggleDanmaku={setDanmakuEnabled}
           danmakuOpacity={danmakuOpacity}
           onChangeDanmakuOpacity={setDanmakuOpacity}
@@ -819,4 +949,5 @@ export default function App() {
       </div>
     </div>
   );
+  return <>{updateDialog}{room}</>;
 }
