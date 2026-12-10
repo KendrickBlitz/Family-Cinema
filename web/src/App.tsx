@@ -1004,6 +1004,7 @@ export default function App() {
           danmakuOpacity={danmakuOpacity}
           onChangeDanmakuOpacity={setDanmakuOpacity}
           voiceConnected={voice.connected}
+          voiceConnectionError={voice.connectionError}
           micEnabled={voice.micEnabled}
           onToggleMic={voice.toggleMic}
           micArmed={voice.settings.mode === 'ptt' || voice.manual}

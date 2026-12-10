@@ -1,6 +1,6 @@
 [package]
 name = "syncstage-desktop"
-version = "5.0.3"
+version = "5.0.4"
 edition = "2024"
 
 [[bin]]
@@ -20,6 +20,8 @@ windows-core = "0.62"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "multipart"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 md-5 = "0.10"

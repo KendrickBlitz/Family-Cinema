@@ -136,6 +136,7 @@ export function useVoiceAndScreen({
   const screenMixerRef = useRef<ScreenShareAudioMixer | null>(null);
 
   const [connected, setConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState(false);
   const voiceInput = useVoiceInput(roomRef, connected);
   const resetVoiceInput = voiceInput.reset;
   const voiceOutputId = useRef(voiceInput.settings.output);
@@ -447,6 +448,7 @@ export function useVoiceAndScreen({
 
   useEffect(() => {
     if (!livekitUrl || !livekitToken) return;
+    setConnectionError(false);
 
     let cancelled = false;
     let e2eeWorker: Worker | null = null;
@@ -514,6 +516,7 @@ export function useVoiceAndScreen({
     room.on(RoomEvent.Connected, () => {
       if (cancelled) return;
       setConnected(true);
+      setConnectionError(false);
       // 迟到进房 / 重连兜底：扫描房间里已存在且已订阅的远端轨道，防止漏挂投屏画面或语音
       for (const participant of room.remoteParticipants.values()) {
         for (const pub of participant.trackPublications.values()) {
@@ -527,13 +530,19 @@ export function useVoiceAndScreen({
     room.on(RoomEvent.Reconnecting, () => {
       if (cancelled) return;
       setConnected(false);
+      setConnectionError(false);
       resetVoiceInput();
     });
-    room.on(RoomEvent.Reconnected, () => { if (!cancelled) setConnected(true); });
+    room.on(RoomEvent.Reconnected, () => {
+      if (cancelled) return;
+      setConnected(true);
+      setConnectionError(false);
+    });
     room.on(RoomEvent.Disconnected, () => {
       if (cancelled) return;
       void closeNativeShare();
       setConnected(false);
+      setConnectionError(true);
       setLocalPreview(null);
       setE2eeMediaActive(false);
       resetVoiceInput();
@@ -616,7 +625,10 @@ export function useVoiceAndScreen({
           await room.connect(livekitUrl, livekitToken, { autoSubscribe: true });
         }
       } catch (err) {
-        console.error('LiveKit E2EE 连接异常:', err);
+        if (!cancelled) {
+          setConnectionError(true);
+          console.error('LiveKit 音视频连接失败:', err);
+        }
       }
     })();
 
@@ -1044,6 +1056,7 @@ export function useVoiceAndScreen({
 
   return {
     connected,
+    connectionError,
     e2eeMediaActive,
     e2eeError,
     ...voiceInput,

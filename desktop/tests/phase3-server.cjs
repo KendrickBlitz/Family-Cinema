@@ -553,6 +553,7 @@ async function roomContract(origin, movies) {
 
   const lk = new RoomServiceClient('http://127.0.0.1:7880', key, secret);
   const identity = viewer.user.userId;
+  assert.equal(viewer.livekitUrl, origin.replace(/^http:/, 'ws:') + '/livekit');
   assert.equal(await rpc('joinLiveKit', viewer.livekitUrl, viewer.livekitToken), identity);
   assert.deepEqual((await lk.getParticipant(roomName, identity)).permission.canPublishSources, [2]);
   const refreshed = await send(host, 'host:set_screenshare_perm', { userId: identity, canScreenShare: true }, guest, 'auth:livekit_token_refreshed');

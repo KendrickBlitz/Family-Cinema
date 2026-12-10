@@ -10,7 +10,8 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State, multipart::MultipartRejection,
+        ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State,
+        multipart::MultipartRejection,
     },
     http::{HeaderMap, Method, StatusCode, header},
     middleware,
@@ -96,6 +97,7 @@ struct Shared {
     nas: NasLibrary,
     sounds: SoundboardStore,
     io: SocketIo,
+    stop: CancellationToken,
 }
 
 pub use livekit_api::LiveKit as LiveKitSettings;
@@ -130,6 +132,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         limit,
         setting("RECONNECT_GRACE_SEC", 60),
     ));
+    let stop = CancellationToken::new();
     let app = Arc::new(Shared {
         cfg,
         e2ee,
@@ -140,6 +143,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         nas,
         sounds,
         io,
+        stop: stop.clone(),
         proxy_client: Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(8))
@@ -150,7 +154,6 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
     });
     socket_events::register(&app);
 
-    let stop = CancellationToken::new();
     let requests = stop.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
@@ -164,6 +167,10 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         ]);
     let routes = Router::new()
         .route("/api/health", get(health))
+        .route("/livekit/rtc", get(livekit_signal))
+        .route("/livekit/rtc/v1", get(livekit_signal))
+        .route("/livekit/rtc/validate", get(livekit_signal))
+        .route("/livekit/rtc/v1/validate", get(livekit_signal))
         .route("/api/auth/host", post(auth_host))
         .route("/api/nas/browse", get(nas_browse))
         .route("/api/nas/probe", get(nas_probe))
@@ -185,6 +192,9 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
                     _ = stop.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     res = next.run(request) => res,
                 };
+                if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    return response;
+                }
                 let (parts, body) = response.into_parts();
                 let stream = body.into_data_stream().take_until(stop.cancelled_owned());
                 Response::from_parts(parts, Body::from_stream(stream))
@@ -335,16 +345,95 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
         return std::env::var("LIVEKIT_PUBLIC_WS_URL")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "ws://localhost:7880".into());
+            .unwrap_or_else(|| format!("ws://localhost:{port}/livekit"));
     };
     let hostname = url.host_str().unwrap_or("localhost");
-    if !https || local_port(url.port()) {
-        format!("ws://{hostname}:7880")
-    } else if let Some(port) = url.port() {
-        format!("wss://{hostname}:{port}/livekit")
+    let scheme = if https && !local_port(url.port()) {
+        "wss"
     } else {
-        format!("wss://{hostname}/livekit")
+        "ws"
+    };
+    if let Some(port) = url.port() {
+        format!("{scheme}://{hostname}:{port}/livekit")
+    } else {
+        format!("{scheme}://{hostname}/livekit")
     }
+}
+
+async fn livekit_signal(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+) -> Response {
+    let Some(path) = request
+        .uri()
+        .path_and_query()
+        .and_then(|path| path.as_str().strip_prefix("/livekit/"))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let upstream_url = format!("{}/{path}", app.cfg.livekit.internal);
+    let client = &app.cfg.livekit.client;
+    let mut upstream = client
+        .get(upstream_url)
+        .header("x-forwarded-for", peer.ip().to_string());
+    for name in [
+        header::CONNECTION,
+        header::UPGRADE,
+        header::SEC_WEBSOCKET_KEY,
+        header::SEC_WEBSOCKET_VERSION,
+        header::SEC_WEBSOCKET_PROTOCOL,
+        header::SEC_WEBSOCKET_EXTENSIONS,
+        header::AUTHORIZATION,
+        header::ORIGIN,
+    ] {
+        for value in request.headers().get_all(&name) {
+            upstream = upstream.header(&name, value);
+        }
+    }
+    let Ok(Ok(upstream)) = timeout(Duration::from_secs(5), upstream.send()).await else {
+        return (StatusCode::BAD_GATEWAY, "本机 LiveKit 语音服务不可用").into_response();
+    };
+    let status = upstream.status();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+        let mut response = (status, Body::from_stream(upstream.bytes_stream())).into_response();
+        if let Some(value) = content_type {
+            response.headers_mut().insert(header::CONTENT_TYPE, value);
+        }
+        return response;
+    }
+
+    let mut response = status.into_response();
+    for name in [
+        header::CONNECTION,
+        header::UPGRADE,
+        header::SEC_WEBSOCKET_ACCEPT,
+        header::SEC_WEBSOCKET_PROTOCOL,
+        header::SEC_WEBSOCKET_EXTENSIONS,
+    ] {
+        for value in upstream.headers().get_all(&name) {
+            response.headers_mut().append(&name, value.clone());
+        }
+    }
+    // Tunnel the WebSocket after both HTTP upgrades so LiveKit keeps control
+    // of the binary messages, close frames and reconnect protocol.
+    let downstream = hyper::upgrade::on(&mut request);
+    let stop = app.stop.clone();
+    tokio::spawn(async move {
+        let forward = async {
+            if let (Ok(downstream), Ok(mut upstream)) = tokio::join!(downstream, upstream.upgrade())
+            {
+                let mut downstream = hyper_util::rt::TokioIo::new(downstream);
+                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+            }
+        };
+        tokio::select! {
+            _ = stop.cancelled() => {},
+            _ = forward => {},
+        }
+    });
+    response
 }
 
 async fn health(

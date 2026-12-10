@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "syncstage-desktop"
-version = "5.0.3"
+version = "5.0.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2040,6 +2040,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "hmac",
+ "hyper",
+ "hyper-util",
  "igd-next",
  "jpeg-encoder",
  "md-5",

@@ -56,6 +56,7 @@ interface SideInteractionDockProps {
   danmakuOpacity: number;
   onChangeDanmakuOpacity: (v: number) => void;
   voiceConnected: boolean;
+  voiceConnectionError: boolean;
   micEnabled: boolean;
   micArmed: boolean;
   pttMode: boolean;
@@ -106,6 +107,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   danmakuOpacity,
   onChangeDanmakuOpacity,
   voiceConnected,
+  voiceConnectionError,
   micEnabled,
   micArmed,
   pttMode,
@@ -550,7 +552,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     ? e2eePassphrase
                       ? '🔒 LiveKit 帧级 E2EE 已连接'
                       : '🟢 LiveKit 已连接'
-                    : '🟡 连接中...'}
+                    : voiceConnectionError ? '🔴 语音未连接' : '🟡 连接中...'}
                 </span>
                 <span className="text-[11px] text-emerald-400">{denoiseStatus}</span>
               </div>

@@ -189,9 +189,9 @@ async fn resolve_inner(
             cookie
         };
     let result = ytdlp(binary, target.as_str(), fallback_cookie).await;
-    if let (Err(error), Some(_)) = (&result, native_error) {
+    if let (Err(error), Some(cause)) = (&result, native_error) {
         return Err(anyhow!(
-            "Native resolution failed and yt-dlp could not resolve the stream: {error}"
+            "原生解析失败（{cause}），备用 yt-dlp 解析也失败（{error}）"
         ));
     }
     Ok(decorate(result?, &original, platform))

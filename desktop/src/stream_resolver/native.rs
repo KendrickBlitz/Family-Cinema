@@ -5,12 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::read::MultiGzDecoder;
 use md5::{Digest, Md5};
 use reqwest::{
     Client, RequestBuilder, Response, Url,
-    header::{COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT},
+    header::{CONTENT_ENCODING, COOKIE, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT},
 };
 use serde_json::{Value, json};
+use std::io::Read;
 
 pub(super) async fn resolve(
     client: &Client,
@@ -49,14 +51,28 @@ fn headers(request: RequestBuilder, referer: &str, cookie: &str) -> RequestBuild
 }
 
 async fn bytes(mut response: Response) -> Result<Vec<u8>> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
     response = response.error_for_status()?;
+    let gzip = response
+        .headers()
+        .get(CONTENT_ENCODING)
+        .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"));
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
-            body.len() + chunk.len() <= 8 * 1024 * 1024,
+            body.len() + chunk.len() <= MAX_BYTES,
             "Platform response too large"
         );
         body.extend_from_slice(&chunk);
+    }
+    if gzip {
+        let mut decoded = Vec::new();
+        MultiGzDecoder::new(body.as_slice())
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut decoded)
+            .context("Invalid gzip response from streaming platform")?;
+        ensure!(decoded.len() <= MAX_BYTES, "Platform response too large");
+        return Ok(decoded);
     }
     Ok(body)
 }
@@ -357,7 +373,9 @@ impl Douyu<'_> {
             ("iar", "0"),
             ("ver", "Douyu_new"),
         ]);
-        let value = read_json(request).await?;
+        let value = read_json(request)
+            .await
+            .context("无法读取斗鱼播放接口响应")?;
         ensure!(
             value["error"] == 0 && value["data"].is_object(),
             "Douyu play API rejected the request"
@@ -366,27 +384,106 @@ impl Douyu<'_> {
     }
 }
 
+fn douyu_numeric_room(info: &Value) -> Option<u64> {
+    ["rid", "room_id"]
+        .into_iter()
+        .find_map(|field| number(&info[field]).filter(|id| (1..=999_999_999_999).contains(id)))
+}
+
+fn douyu_page_room(html: &str) -> Option<Value> {
+    for marker in ["id=\"vike_pageContext\"", "id='vike_pageContext'"] {
+        if let Some((_, tag)) = html.split_once(marker)
+            && let Some((_, contents)) = tag.split_once('>')
+            && let Some((json, _)) = contents.split_once("</script>")
+            && let Some(context) = value_prefix(json)
+            && let Some(info) = context.pointer("/pageProps/room/roomInfo/roomInfo")
+            && douyu_numeric_room(info).is_some()
+        {
+            return Some(info.clone());
+        }
+    }
+
+    // The desktop room page also streams metadata as JSON-encoded Next.js data.
+    // Decode the string fragments in their original order without executing scripts.
+    let mut flight = String::new();
+    for (offset, marker) in html.match_indices("self.__next_f.push(") {
+        if let Some(packet) = value_prefix(&html[offset + marker.len()..])
+            && packet[0].as_u64() == Some(1)
+            && let Some(data) = packet[1].as_str()
+        {
+            flight.push_str(data);
+        }
+    }
+    flight
+        .match_indices("\"roomInfo\"")
+        .find_map(|(offset, key)| {
+            let value = flight[offset + key.len()..]
+                .trim_start()
+                .strip_prefix(':')?;
+            let payload = value_prefix(value)?;
+            let info = payload.get("room")?;
+            douyu_numeric_room(info)?;
+            Some(info.clone())
+        })
+}
+
+async fn douyu_room_page(client: &Client, referer: &str, cookie: &str) -> Result<Value> {
+    let mut url = Url::parse(referer)?;
+    let origin = url.origin();
+    for _ in 0..3 {
+        let response = headers(client.get(url.clone()), referer, cookie)
+            .send()
+            .await?;
+        if !response.status().is_redirection() {
+            let body = bytes(response).await?;
+            return douyu_page_room(&String::from_utf8_lossy(&body))
+                .context("斗鱼网页中找不到房间信息");
+        }
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .context("Missing room redirect")?;
+        url = url.join(location.to_str()?)?;
+        ensure!(
+            url.origin() == origin && url.username().is_empty() && url.password().is_none(),
+            "Unexpected Douyu room redirect"
+        );
+    }
+    anyhow::bail!("Too many Douyu room redirects")
+}
+
 async fn douyu(client: &Client, room: &str, referer: &str, cookie: &str) -> Result<Value> {
-    let info = read_json(headers(
-        client.get(format!("https://www.douyu.com/betard/{room}")),
-        referer,
-        cookie,
-    ))
-    .await?;
-    let info = &info["room"];
-    let room = number(&info["room_id"])
-        .map(|room| room.to_string())
-        .or_else(|| room.parse::<u64>().ok().map(|room| room.to_string()))
-        .context("Missing Douyu numeric room ID")?;
-    let live = number(&info["show_status"]) != Some(2);
-    let mut result = make_result(
-        "Douyu",
-        &room,
-        &info["room_name"],
-        &info["nickname"],
-        referer,
-        live,
-    );
+    let info = match douyu_room_page(client, referer, cookie).await {
+        Ok(info) => info,
+        Err(page_error) => {
+            let legacy = read_json(headers(
+                client.get(format!("https://www.douyu.com/betard/{room}")),
+                referer,
+                cookie,
+            ))
+            .await
+            .with_context(|| {
+                format!("斗鱼直播间网页解析失败（{page_error:#}），备用房间接口也读取失败")
+            })?;
+            legacy["room"].clone()
+        }
+    };
+    let room = douyu_numeric_room(&info)
+        .context("斗鱼网页未提供真实房间号")?
+        .to_string();
+    let live = ["show_status", "showStatus"]
+        .into_iter()
+        .find_map(|field| number(&info[field]))
+        != Some(2);
+    let title = info
+        .get("room_name")
+        .or_else(|| info.get("roomName"))
+        .unwrap_or(&Value::Null);
+    let author = info
+        .get("nickname")
+        .or_else(|| info.get("owner_name"))
+        .unwrap_or(&Value::Null);
+    let mut result = make_result("Douyu", &room, title, author, referer, live);
     if !live {
         return Ok(result);
     }
@@ -407,7 +504,8 @@ async fn douyu(client: &Client, room: &str, referer: &str, cookie: &str) -> Resu
         referer,
         &cookie,
     ))
-    .await?;
+    .await
+    .context("无法读取斗鱼播放参数")?;
     ensure!(
         enc["error"] == 0,
         "Douyu signature API rejected the request"
@@ -634,6 +732,26 @@ async fn douyin(client: &Client, room: &str, referer: &str, cookie: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_canonical_douyu_room_from_next_fragments() {
+        let first = json!([1, "1:{\"roomInfo\":{\"room\":{\"room_id\":697"]);
+        let second = json!([1, "9222,\"vipId\":6657,\"show_status\":1}}}"]);
+        let html = format!(
+            "<script>self.__next_f.push({first})</script><script>self.__next_f.push({second})</script>"
+        );
+        let info = douyu_page_room(&html).unwrap();
+        assert_eq!(douyu_numeric_room(&info), Some(6979222));
+        assert_eq!(info["vipId"], 6657);
+    }
+
+    #[test]
+    fn reads_canonical_douyu_room_from_vike() {
+        let html = r#"<script type="application/json" id="vike_pageContext">{"pageProps":{"room":{"roomInfo":{"roomInfo":{"rid":"6979222","vipId":6657}}}}}</script>"#;
+        let info = douyu_page_room(html).unwrap();
+        assert_eq!(douyu_numeric_room(&info), Some(6979222));
+        assert!(douyu_page_room("<title>提示信息 -斗鱼</title>").is_none());
+    }
 
     #[test]
     fn parses_embedded_huya_stream_and_adds_bitrate() {
