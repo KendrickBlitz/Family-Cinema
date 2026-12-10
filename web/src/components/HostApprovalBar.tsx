@@ -32,6 +32,8 @@ import {
   Users,
   Lightbulb,
   LightbulbOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
@@ -104,8 +106,11 @@ interface HostApprovalBarProps {
   sidePanelOpen: boolean;
   onToggleSidePanel: () => void;
   onAdjustSecondaryOffset: (nextOffset: number) => Promise<void>;
+  onFineNudge?: (deltaSec: number) => void;
   onAutoAlign: () => Promise<void>;
   autoAlignProgress: number | null;
+  primaryMuted?: boolean;
+  onTogglePrimaryMute?: () => void;
   onLeaveRoom: () => void;
   onNotify: (msg: string) => void;
   updateButton?: UpdateButtonProps;
@@ -167,8 +172,11 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   sidePanelOpen,
   onToggleSidePanel,
   onAdjustSecondaryOffset,
+  onFineNudge,
   onAutoAlign,
   autoAlignProgress,
+  primaryMuted,
+  onTogglePrimaryMute,
   onLeaveRoom,
   onNotify,
   updateButton,
@@ -486,8 +494,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const nudgeSecondaryOffset = (delta: number) => {
     if (!roomState?.secondaryStream) return;
     const next = Math.max(
-      -60,
-      Math.min(60, Number(((roomState.secondaryStream.offsetSec || 0) + delta).toFixed(2)))
+      -90,
+      Math.min(90, Number(((roomState.secondaryStream.offsetSec || 0) + delta).toFixed(2)))
     );
     onAdjustSecondaryOffset(next);
     onNotify(`副路解说偏移已调整至 ${next >= 0 ? '+' : ''}${next}s`);
@@ -704,6 +712,21 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                 className="rounded p-0.5 text-amber-300 hover:bg-zinc-700">
                 <PictureInPicture2 className="h-3.5 w-3.5" />
               </button>
+              {onTogglePrimaryMute && (
+                <button
+                  type="button"
+                  onClick={onTogglePrimaryMute}
+                  title={primaryMuted ? '恢复主画面声音' : '静音主画面（仅听副路解说）'}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition ${
+                    primaryMuted
+                      ? 'bg-rose-600/80 text-white hover:bg-rose-500'
+                      : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                  }`}
+                >
+                  {primaryMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                  {primaryMuted ? '主流已静音' : '静音主流'}
+                </button>
+              )}
             </div>
           )}
 
@@ -725,10 +748,30 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               >
                 -0.5s
               </button>
+              {onFineNudge && (
+                <button
+                  type="button"
+                  onClick={() => onFineNudge(-0.1)}
+                  title="无感微调主流放慢 0.1 秒（不跳关键帧）"
+                  className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-amber-200"
+                >
+                  -0.1s
+                </button>
+              )}
               <span className="font-mono text-amber-300 px-1">
                 {roomState.secondaryStream.offsetSec >= 0 ? '+' : ''}
                 {roomState.secondaryStream.offsetSec}s
               </span>
+              {onFineNudge && (
+                <button
+                  type="button"
+                  onClick={() => onFineNudge(0.1)}
+                  title="无感微调主流加快 0.1 秒（不跳关键帧）"
+                  className="rounded bg-zinc-900 hover:bg-zinc-800 px-1.5 py-0.5 text-amber-200"
+                >
+                  +0.1s
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => nudgeSecondaryOffset(0.5)}
@@ -745,12 +788,16 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               </button>
               <button
                 type="button"
-                disabled={autoAlignProgress !== null}
                 onClick={onAutoAlign}
-                className="inline-flex items-center gap-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-60 px-2 py-0.5 font-medium text-white ml-0.5"
+                title={autoAlignProgress !== null ? '点击取消自动对齐' : '自动对齐主副路计时或画面（画面匹配支持 ±75 秒）'}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium text-white ml-0.5 ${
+                  autoAlignProgress !== null
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-amber-600 hover:bg-amber-500'
+                }`}
               >
                 <Wand2 className="w-3 h-3" />
-                {autoAlignProgress !== null ? `${autoAlignProgress}%` : '自动对齐'}
+                {autoAlignProgress !== null ? `${autoAlignProgress}% 取消` : '自动对齐'}
               </button>
             </div>
           )}

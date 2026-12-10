@@ -374,7 +374,7 @@ impl RoomStore {
     pub fn offset(&mut self, offset: f64) {
         if self.state.secondary_stream.is_object() {
             self.state.secondary_stream["offsetSec"] =
-                json!((offset * 100.).round().clamp(-6000., 6000.) / 100.);
+                json!((offset * 100.).round().clamp(-9000., 9000.) / 100.);
         }
     }
 

@@ -519,34 +519,45 @@ async fn douyu(client: &Client, room: &str, referer: &str, cookie: &str) -> Resu
         enc: enc["data"].clone(),
     };
     let first = api.play(0, "").await?;
-    let rates = std::iter::once(0)
+    let rates: Vec<u64> = std::iter::once(0)
         .chain(
             list(&first["multirates"])
                 .iter()
                 .filter_map(|rate| number(&rate["rate"]).filter(|rate| *rate != 0)),
         )
-        .take(8);
+        .take(5)
+        .collect();
     let cdns: Vec<_> = std::iter::once("")
         .chain(
             list(&first["cdnsWithName"])
                 .iter()
                 .filter_map(|cdn| nonempty(&cdn["cdn"])),
         )
-        .take(4)
+        .take(3)
         .collect();
-    let requests = rates
-        .flat_map(|rate| cdns.iter().copied().map(move |cdn| (rate, cdn)))
-        .filter(|&(rate, cdn)| rate != 0 || !cdn.is_empty());
+    let requests: Vec<(u64, String)> = rates
+        .into_iter()
+        .flat_map(|rate| {
+            cdns.iter()
+                .copied()
+                .map(move |cdn| (rate, cdn.to_owned()))
+        })
+        .filter(|(rate, cdn)| *rate != 0 || !cdn.is_empty())
+        .collect();
     let api = &api;
-    let extra = futures_util::future::join_all(requests.map(|(rate, cdn)| async move {
-        (
-            rate,
-            tokio::time::timeout(std::time::Duration::from_secs(6), api.play(rate, cdn))
-                .await
-                .unwrap_or_else(|error| Err(error.into())),
-        )
-    }))
-    .await;
+    use futures_util::StreamExt;
+    let extra: Vec<_> = futures_util::stream::iter(requests)
+        .map(|(rate, cdn)| async move {
+            (
+                rate,
+                tokio::time::timeout(std::time::Duration::from_secs(6), api.play(rate, &cdn))
+                    .await
+                    .unwrap_or_else(|error| Err(error.into())),
+            )
+        })
+        .buffer_unordered(3)
+        .collect()
+        .await;
     for (rate, data) in std::iter::once((0, Ok(first.clone()))).chain(extra) {
         let Ok(data) = data else {
             continue;

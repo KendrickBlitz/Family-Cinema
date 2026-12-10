@@ -5,6 +5,34 @@ import type { Socket } from 'socket.io-client';
 import type { RoomStateSnapshot, StreamIdentity, StreamSlot } from '../types';
 import { streamTransport, unwrapProxyUrl } from '../utils/streamSelection';
 import { monitorStream } from '../utils/streamReconnect';
+import { planHlsDelay } from '../utils/hlsDelay';
+
+const LIVE_HLS_FORWARD_BUFFER = { primary: 105, secondary: 105 };
+
+function bufferedWindow(video: HTMLVideoElement) {
+  const ranges = video.buffered;
+  if (!ranges || ranges.length === 0) return { start: 0, end: 0 };
+  const now = video.currentTime;
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (now >= start - 0.5 && now <= end + 0.5) return { start, end };
+  }
+  const last = ranges.length - 1;
+  return { start: ranges.start(last), end: ranges.end(last) };
+}
+
+function setPlaying(media: HTMLMediaElement, playing: boolean) {
+  if (playing && media.paused) media.play().catch(() => {});
+  if (!playing && !media.paused) media.pause();
+}
+
+interface HlsDelayState {
+  target: number;
+  holding: boolean;
+  heldAt: number | null;
+  locked?: boolean;
+}
 
 export interface LiveTimeshiftState {
   windowStart: number;
@@ -61,6 +89,10 @@ export function useSyncPlayer({
   const flvRef = useRef<Mpegts.Player | null>(null);
   const secHlsRef = useRef<Hls | null>(null);
   const secFlvRef = useRef<Mpegts.Player | null>(null);
+  const hlsDelays = useRef<Partial<Record<StreamSlot, HlsDelayState>>>({});
+  const fineNudgeRef = useRef<{ remainingSec: number; timer: number; lastWallMs: number } | null>(null);
+  const primaryVolumeRef = useRef(primaryVolume);
+  primaryVolumeRef.current = primaryVolume;
   const stopSource = useRef<Partial<Record<StreamSlot, () => void>>>({});
   const exhaustedRef = useRef(onStreamExhausted);
   exhaustedRef.current = onStreamExhausted;
@@ -115,19 +147,17 @@ export function useSyncPlayer({
   const secondaryNativeDelay = nativeDelayFor(
     roomState?.secondaryStream?.streamUrl || '', secondaryProtocol, secondaryDelay
   );
+  const primaryLongHls = primaryDelay > 2 && primaryNativeDelay === 0 &&
+    streamTransport(roomState?.streamUrl || '', primaryProtocol) === 'hls';
+  const secondaryLongHls = secondaryDelay > 2 && secondaryNativeDelay === 0 &&
+    streamTransport(roomState?.secondaryStream?.streamUrl || '', secondaryProtocol) === 'hls';
   const localLiveTimeshiftRef = useRef<boolean>(false);
   const localLivePausedRef = useRef<boolean>(false);
   const [liveTimeshift, setLiveTimeshift] = useState<LiveTimeshiftState>(EMPTY_LIVE_TIMESHIFT);
 
   // 安全获取直播流的可回播区间 [start, end]（FLV 严格限制在内存 buffered 区间内，HLS 结合 backBuffer + seekable）
   const getLiveWindow = useCallback((video: HTMLVideoElement, flv = Boolean(flvRef.current)): { start: number; end: number } => {
-    let bufStart = NaN;
-    let bufEnd = NaN;
-    if (video.buffered && video.buffered.length > 0) {
-      const lastIdx = video.buffered.length - 1;
-      bufStart = video.buffered.start(lastIdx);
-      bufEnd = video.buffered.end(lastIdx);
-    }
+    const { start: bufStart, end: bufEnd } = bufferedWindow(video);
 
     if (flv) {
       if (Number.isFinite(bufStart) && Number.isFinite(bufEnd) && bufEnd > bufStart) {
@@ -146,7 +176,7 @@ export function useSyncPlayer({
 
     const candidatesEnd = [seekEnd, bufEnd].filter((v) => Number.isFinite(v) && v > 0);
     const end = candidatesEnd.length > 0 ? Math.max(...candidatesEnd) : 0;
-    const candidatesStart = [seekStart, bufStart].filter((v) => Number.isFinite(v) && v >= 0);
+    const candidatesStart = [seekStart, bufEnd > bufStart ? bufStart : NaN].filter((v) => Number.isFinite(v) && v >= 0);
     const rawStart = candidatesStart.length > 0 ? Math.min(...candidatesStart) : 0;
     if (end <= rawStart) return { start: 0, end: 0 };
     const margin = end - rawStart > 1.5 ? 0.3 : 0;
@@ -204,6 +234,7 @@ export function useSyncPlayer({
     setDanmakuDelayMs((previous) => ({ ...previous, [slot]: null }));
 
     const clearMedia = () => {
+      delete hlsDelays.current[slot];
       hlsPlayer.current?.destroy();
       hlsPlayer.current = null;
       flvPlayer.current?.destroy();
@@ -229,7 +260,7 @@ export function useSyncPlayer({
     let active = true;
     let monitor: ReturnType<typeof monitorStream> | undefined;
     const shouldPlay = () => Boolean(roomStateRef.current?.isPlaying) &&
-      (!isPrimary || !localLivePausedRef.current);
+      !hlsDelays.current[slot]?.holding && (!isPrimary || !localLivePausedRef.current);
     const exhausted = (detail: string) => {
       cleanup();
       if (!exhaustedRef.current?.(slot, url)) setError(`${label}拉流失败（${detail}），可尝试一键恢复或切换线路。`);
@@ -240,10 +271,30 @@ export function useSyncPlayer({
       else exhausted(detail);
     };
     const onError = () => { if (el.error) fail(el.error.message || '媒体加载失败'); };
+    const onSeeking = () => {
+      const delay = hlsDelays.current[slot];
+      if (!delay) return;
+      const { start, end } = getLiveWindow(el, false);
+      // hls.js can seek to the sliding playlist after the delayed position leaves it,
+      // especially during the transition from a hold back to playback.
+      if (delay.holding && delay.heldAt !== null) {
+        if (delay.heldAt >= start && delay.heldAt < end && Math.abs(el.currentTime - delay.heldAt) >= 0.05) {
+          el.currentTime = delay.heldAt;
+        }
+      } else if (hlsPlayer.current && end - start >= delay.target - 0.5) {
+        const targetTime = Math.max(start + 0.1, end - delay.target);
+        if (el.currentTime > targetTime + 2) el.currentTime = targetTime;
+      }
+    };
+    const onCanPlay = () => {
+      if (active && shouldPlay() && el.paused) el.play().catch(() => {});
+    };
     const cleanup = () => {
       active = false;
       monitor?.dispose();
       el.removeEventListener('error', onError);
+      el.removeEventListener('seeking', onSeeking);
+      el.removeEventListener('canplay', onCanPlay);
       clearMedia();
       delete stopSource.current[slot];
     };
@@ -254,10 +305,14 @@ export function useSyncPlayer({
       clearMedia();
       try {
         const requestReferer = referer || unwrapProxyUrl(url).referer || undefined;
+        const useLocalHlsDvr = isLive && transport === 'hls' && !nativeDelay &&
+          Boolean(window.syncstageDesktop?.buildHlsDvrUrl);
         const playbackUrl = nativeDelay
           ? window.syncstageDesktop!.buildTimeshiftUrl!(resolvedUrl, nativeDelay, requestReferer)
-          : resolvedUrl;
-        if (requestReferer && !nativeDelay) {
+          : useLocalHlsDvr
+            ? window.syncstageDesktop!.buildHlsDvrUrl!(resolvedUrl, requestReferer)
+            : resolvedUrl;
+        if (requestReferer && !nativeDelay && !useLocalHlsDvr) {
           window.syncstageDesktop?.setRefererRule({ url: resolvedUrl, referer: requestReferer });
           window.postMessage({ type: 'SYNCSTAGE_SET_REFERER', url: resolvedUrl, referer: requestReferer }, '*');
         }
@@ -288,12 +343,13 @@ export function useSyncPlayer({
           }
         } else if (transport === 'hls' && Hls.isSupported()) {
           const hls = new Hls({
-            lowLatencyMode: isLive,
+            lowLatencyMode: isLive && !useLocalHlsDvr,
             enableWorker: true,
-            backBufferLength: isLive ? (isPrimary ? 180 : 60) : 30,
-            maxBufferLength: isLive ? (isPrimary ? 20 : 15) : 30,
-            maxMaxBufferLength: isLive ? 180 : 60,
-            liveSyncDurationCount: 3,
+            backBufferLength: isLive ? 180 : 30,
+            maxBufferLength: useLocalHlsDvr ? 30 : isLive ? LIVE_HLS_FORWARD_BUFFER[slot] : 30,
+            maxMaxBufferLength: useLocalHlsDvr ? 60 : isLive ? 180 : 60,
+            maxBufferSize: isLive ? 120 * 1000 * 1000 : 60 * 1000 * 1000,
+            liveSyncDurationCount: useLocalHlsDvr ? 2 : 3,
             liveMaxLatencyDurationCount: Infinity,
           });
           hlsPlayer.current = hls;
@@ -317,11 +373,13 @@ export function useSyncPlayer({
 
     stopSource.current[slot] = cleanup;
     el.addEventListener('error', onError);
+    el.addEventListener('seeking', onSeeking);
+    el.addEventListener('canplay', onCanPlay);
     if (transport !== 'native') {
       monitor = monitorStream({ video: el, reconnect: () => void connect(), exhausted, shouldPlay, nativeDelay });
     }
     void connect();
-  }, [serverUrl, authToken]);
+  }, [serverUrl, authToken, getLiveWindow]);
 
 
   // 关键：从 roomStateRef 读取最新状态，绝不把 isPlaying 或整个 nasMovie 对象放进依赖，防止暂停/继续或成员更新触发整片重载
@@ -571,18 +629,23 @@ export function useSyncPlayer({
     roomState?.secondaryStream?.referer,
   ]);
 
-  // 4. Auto-Ducking 语音自动闪避（覆盖主画面、DASH 主音轨与副路解说）
+  // 4. Auto-Ducking 语音自动闪避（覆盖主画面、DASH 主音轨与副路解说，vol=0 时同时置 muted=true 确保彻底静音）
   useEffect(() => {
     const factor = autoDucking && isSomeoneSpeaking ? 0.35 : 1.0;
     const primaryVol = Math.max(0, Math.min(1, primaryVolume * factor));
+    const primaryMuted = primaryVolume <= 0.001;
     if (videoRef.current) {
       videoRef.current.volume = primaryVol;
+      videoRef.current.muted = primaryMuted;
     }
     if (primaryAudioRef.current) {
       primaryAudioRef.current.volume = primaryVol;
+      primaryAudioRef.current.muted = primaryMuted;
     }
+    const secVol = Math.max(0, Math.min(1, secondaryVolume * factor));
     if (secondaryAudioRef.current) {
-      secondaryAudioRef.current.volume = Math.max(0, Math.min(1, secondaryVolume * factor));
+      secondaryAudioRef.current.volume = secVol;
+      secondaryAudioRef.current.muted = secondaryVolume <= 0.001;
     }
   }, [
     videoRef,
@@ -592,9 +655,158 @@ export function useSyncPlayer({
     secondaryVolume,
     autoDucking,
     isSomeoneSpeaking,
-  identities,
-  onStreamExhausted,
+    roomState?.streamUrl,
+    roomState?.primaryAudioUrl,
+    roomState?.secondaryStream?.streamUrl,
+    primaryRecovery,
+    secondaryRecovery,
+    identities,
+    onStreamExhausted,
   ]);
+
+  const cancelFineNudge = useCallback(() => {
+    const active = fineNudgeRef.current;
+    if (!active) return;
+    window.clearInterval(active.timer);
+    fineNudgeRef.current = null;
+    if (videoRef.current) videoRef.current.playbackRate = 1.0;
+  }, [videoRef]);
+
+  useEffect(() => () => cancelFineNudge(), [cancelFineNudge, roomState?.streamUrl, roomState?.sourceMode]);
+
+  /**
+   * Smoothly eliminate sub-2s residual A/V error on primary via playbackRate without keyframe seeks.
+   * Mirrors Fy1Sync's rateNudge: silent primary unlocks 0.75x-1.25x; audible primary stays in 0.95x-1.05x.
+   */
+  const applyFineNudge = useCallback((residualSec: number): boolean => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(residualSec) || Math.abs(residualSec) < 0.04) {
+      cancelFineNudge();
+      return false;
+    }
+    const clamped = Math.max(-2.5, Math.min(2.5, residualSec));
+    if (fineNudgeRef.current) {
+      window.clearInterval(fineNudgeRef.current.timer);
+      fineNudgeRef.current = null;
+    }
+    const state = { remainingSec: clamped, timer: 0, lastWallMs: performance.now() };
+    const step = () => {
+      const el = videoRef.current;
+      if (!el || fineNudgeRef.current !== state) {
+        window.clearInterval(state.timer);
+        return;
+      }
+      const now = performance.now();
+      const dt = Math.min(0.25, Math.max(0, (now - state.lastWallMs) / 1000));
+      state.lastWallMs = now;
+      if (el.paused || el.seeking || el.readyState < 2) {
+        return;
+      }
+      const prevRate = el.playbackRate || 1.0;
+      const shifted = dt * (prevRate - 1.0);
+      const nextRemaining = state.remainingSec - shifted;
+      if (
+        Math.abs(nextRemaining) <= 0.025 ||
+        Math.sign(nextRemaining) !== Math.sign(state.remainingSec)
+      ) {
+        window.clearInterval(state.timer);
+        fineNudgeRef.current = null;
+        el.playbackRate = 1.0;
+        return;
+      }
+      state.remainingSec = nextRemaining;
+
+      const silent = primaryVolumeRef.current <= 0.001 || el.muted;
+      const maxDelta = silent ? 0.24 : 0.05;
+      const minDelta = silent ? 0.06 : 0.02;
+      // Guard live forward headroom when speeding up so we never stall against the live edge.
+      if (nextRemaining > 0) {
+        const { end } = getLiveWindow(el, Boolean(flvRef.current));
+        const headroom = end - el.currentTime;
+        if (end > 0 && headroom < 0.6) {
+          window.clearInterval(state.timer);
+          fineNudgeRef.current = null;
+          el.playbackRate = 1.0;
+          return;
+        }
+      }
+      const gain = silent ? 1.2 : 0.25;
+      const mag = Math.max(minDelta, Math.min(maxDelta, Math.abs(nextRemaining) * gain));
+      const rate = Number((1.0 + (nextRemaining > 0 ? mag : -mag)).toFixed(3));
+      if (Math.abs(el.playbackRate - rate) > 0.002) {
+        el.playbackRate = rate;
+      }
+    };
+    state.timer = window.setInterval(step, 80);
+    fineNudgeRef.current = state;
+    step();
+    return true;
+  }, [videoRef, cancelFineNudge, getLiveWindow]);
+
+  const isPrimarySettled = useCallback(() => {
+    const el = videoRef.current;
+    if (!el || el.paused || el.seeking || el.readyState < 2) return false;
+    return !hlsDelays.current.primary?.holding;
+  }, [videoRef]);
+
+  const syncLongHls = useCallback((slot: StreamSlot, el: HTMLVideoElement, target: number,
+    playing: boolean, forceSeek: boolean) => {
+    const hls = slot === 'primary' ? hlsRef.current : secHlsRef.current;
+    const isLocalDvr = Boolean(window.syncstageDesktop?.buildHlsDvrUrl);
+    if (hls && !isLocalDvr) {
+      // A paused playhead still needs new fragments beyond the default forward-buffer cap
+      // when there is no local DVR playlist backing seekable ranges.
+      hls.config.maxBufferLength = Math.max(LIVE_HLS_FORWARD_BUFFER[slot], target + 15);
+    }
+    const previous = hlsDelays.current[slot];
+    // For local DVR HLS, `getLiveWindow` exposes the full 150s seekable DVR window;
+    // for raw remote HLS without DVR, fall back to the local MSE buffered range.
+    const { start, end } = hls && !isLocalDvr ? bufferedWindow(el) : getLiveWindow(el, false);
+    const targetChanged = Boolean(previous && Math.abs(previous.target - target) > 0.5);
+
+    // Once locked in on local DVR, stop fighting the 2-second stair-stepped live edge `end`.
+    // Keep 1.0x (or yield to active fine rate-nudge) unless target changes or we near DVR eviction.
+    if (
+      isLocalDvr &&
+      previous?.locked &&
+      !forceSeek &&
+      !targetChanged &&
+      end > start &&
+      el.currentTime >= start + 1.5
+    ) {
+      if (!(slot === 'primary' && fineNudgeRef.current)) {
+        el.playbackRate = 1.0;
+      }
+      setPlaying(el, playing);
+      return target - (end - el.currentTime);
+    }
+
+    const plan = planHlsDelay(el.currentTime, start, end, target, previous?.heldAt ?? null,
+      forceSeek || targetChanged);
+    const seek = plan.time !== null && Math.abs(el.currentTime - plan.time) > 0.05;
+    const locked = isLocalDvr && !plan.hold && (seek || (plan.drift !== null && Math.abs(plan.drift) <= 2.2));
+    hlsDelays.current[slot] = { target, holding: plan.hold, heldAt: plan.hold ? plan.time : null, locked };
+    if (plan.hold) setPlaying(el, false);
+    if (plan.time !== null && seek) {
+      if (slot === 'primary') cancelFineNudge();
+      el.currentTime = plan.time;
+    }
+    if (!(slot === 'primary' && fineNudgeRef.current)) {
+      el.playbackRate = plan.hold || seek || locked || plan.drift === null || Math.abs(plan.drift) <= 0.6
+        ? 1.0
+        : Math.max(0.96, Math.min(1.12, 1 - plan.drift * 0.06));
+    }
+    if (!plan.hold) setPlaying(el, playing);
+    return plan.drift;
+  }, [getLiveWindow, cancelFineNudge]);
+
+  const releaseLongHls = useCallback((slot: StreamSlot) => {
+    if (!hlsDelays.current[slot]) return false;
+    delete hlsDelays.current[slot];
+    const hls = slot === 'primary' ? hlsRef.current : secHlsRef.current;
+    if (hls) hls.config.maxBufferLength = LIVE_HLS_FORWARD_BUFFER[slot];
+    return true;
+  }, []);
 
   // 5. 定时平滑同步（兼容 VOD 直链、NAS 原盘/实时转码管道、以及 Live 直播）
   const syncNow = useCallback(
@@ -609,14 +821,7 @@ export function useSyncPlayer({
 
       const isLiveMode = roomState.sourceMode === 'direct_stream' && roomState.mode === 'live';
 
-      // 直播本地回播模式下，尊重用户本机的播放/暂停与回播位置，不被定时同步强行打断
-      if (!isLiveMode || !localLiveTimeshiftRef.current) {
-        if (roomState.isPlaying && video.paused) {
-          video.play().catch(() => {});
-        } else if (!roomState.isPlaying && !video.paused) {
-          video.pause();
-        }
-      }
+      if (!isLiveMode) setPlaying(video, roomState.isPlaying);
 
       if (roomState.mode === 'vod' || roomState.sourceMode === 'nas_movie') {
         const serverNow = Date.now() + clockOffsetRef.current;
@@ -683,6 +888,28 @@ export function useSyncPlayer({
         }
       } else {
         const { start: winStart, end: winEnd } = getLiveWindow(video);
+        const secEl = roomState.secondaryStream ? secondaryAudioRef.current : null;
+        const primaryBaseline = Boolean(window.syncstageDesktop?.buildHlsDvrUrl) &&
+          streamTransport(roomState.streamUrl, primaryProtocol) === 'hls'
+          ? Math.min(roomState.targetLiveLatencySec || 4, 4)
+          : (roomState.targetLiveLatencySec || 8);
+        const targetPrimary = primaryBaseline + primaryDelay - primaryNativeDelay;
+        // Only apply the sliding-playlist cap to short delays.
+        const seekable = video.seekable;
+        const seekableSpan = seekable.length ? seekable.end(seekable.length - 1) - seekable.start(0) : 0;
+        const safeTargetLat = primaryLongHls ? targetPrimary
+          : seekableSpan > 2 ? Math.min(targetPrimary, Math.max(2.5, seekableSpan * 0.65))
+          : Math.min(targetPrimary, 4);
+        const secondaryBaseline = Boolean(window.syncstageDesktop?.buildHlsDvrUrl) &&
+          streamTransport(roomState.secondaryStream?.streamUrl || '', secondaryProtocol) === 'hls'
+          ? 4 : 2;
+        const desiredSecLat = secondaryBaseline + secondaryDelay - secondaryNativeDelay;
+        const secondaryReleased = !secondaryLongHls && releaseLongHls('secondary');
+        if (secEl && secondaryLongHls) {
+          syncLongHls('secondary', secEl, Math.max(1.5, desiredSecLat), roomState.isPlaying, forceHardSeek);
+        } else if (secEl && secondaryReleased) {
+          setPlaying(secEl, roomState.isPlaying);
+        }
 
         // 本地回播状态：跳过自动追帧，只保护不掉出已回收的后向缓冲起点
         if (localLiveTimeshiftRef.current && !forceHardSeek) {
@@ -704,89 +931,69 @@ export function useSyncPlayer({
           return;
         }
 
-        let currentLatency: number | null = null;
-        if (hlsRef.current && typeof hlsRef.current.latency === 'number') {
-          currentLatency = hlsRef.current.latency;
-        } else if (winEnd > 0) {
-          currentLatency = winEnd - video.currentTime;
-        } else if (video.seekable && video.seekable.length > 0) {
-          const liveEdge = video.seekable.end(video.seekable.length - 1);
-          if (Number.isFinite(liveEdge) && liveEdge > 0) {
-            currentLatency = liveEdge - video.currentTime;
+        if (primaryLongHls) {
+          const drift = syncLongHls('primary', video, targetPrimary, roomState.isPlaying, forceHardSeek);
+          if (drift !== null) setDriftMs(Math.round(drift * 1000));
+        } else {
+          const primaryReleased = releaseLongHls('primary');
+          const currentLatency = hlsRef.current?.latency ?? (winEnd > 0 ? winEnd - video.currentTime : null);
+          if (currentLatency !== null) {
+            const drift = safeTargetLat - currentLatency;
+            setDriftMs(Math.round(drift * 1000));
+            if ((forceHardSeek || primaryReleased) && winEnd > winStart) {
+              const latency = primaryReleased ? safeTargetLat : Math.min(safeTargetLat, 2.0);
+              video.currentTime = Math.max(winStart, winEnd - latency);
+              video.playbackRate = 1.0;
+            } else if (!fineNudgeRef.current && Math.abs(drift) > 0.6) {
+              const forwardBuf = bufferedWindow(video).end - video.currentTime;
+              const rawAdjust = Math.max(-0.04, Math.min(0.12, -drift * 0.06));
+              const adjust = rawAdjust < 0 && forwardBuf < 2.5 ? 0 : rawAdjust;
+              video.playbackRate = Number((1.0 + adjust).toFixed(3));
+            } else if (!fineNudgeRef.current) {
+              video.playbackRate = 1.0;
+            }
           }
+          setPlaying(video, roomState.isPlaying);
         }
 
-        if (currentLatency !== null) {
-          // 保护短滑动窗口直播源（如 B 站 fMP4 HLS 窗口仅 4~6 秒）：
-          // 目标延迟绝不超过当前可用 seekable 窗口的 65%，避免人为减速掉出播放列表尾部造成反复卡顿
-          let seekableSpan = 0;
-          if (video.seekable && video.seekable.length > 0) {
-            seekableSpan =
-              video.seekable.end(video.seekable.length - 1) - video.seekable.start(0);
+        const primaryAudio = primaryAudioRef.current;
+        if (primaryAudio && roomState.primaryAudioUrl) {
+          if (Math.abs(primaryAudio.currentTime - video.currentTime) > 0.16) {
+            primaryAudio.currentTime = video.currentTime;
           }
-          const targetPrimary = (roomState.targetLiveLatencySec || 8) + primaryDelay - primaryNativeDelay;
-          const safeTargetLat =
-            seekableSpan > 2
-              ? Math.min(targetPrimary, Math.max(2.5, seekableSpan * 0.65))
-              : Math.min(targetPrimary, 4);
+          primaryAudio.playbackRate = video.playbackRate;
+          setPlaying(primaryAudio, roomState.isPlaying && !video.paused);
+        }
 
-          const drift = safeTargetLat - currentLatency;
-          setDriftMs(Math.round(drift * 1000));
-
-          if (forceHardSeek && winEnd > winStart) {
-            const targetEdge = Math.max(winStart, winEnd - Math.min(safeTargetLat, 2.0));
-            video.currentTime = targetEdge;
-            video.playbackRate = 1.0;
-          } else if (Math.abs(drift) > 0.6) {
-            // 仅在有足够前向缓冲时才微减速，防止缓冲耗尽卡顿
-            let forwardBuf = 0;
-            if (video.buffered && video.buffered.length > 0) {
-              forwardBuf = video.buffered.end(video.buffered.length - 1) - video.currentTime;
-            }
-            const rawAdjust = Math.max(-0.04, Math.min(0.12, -drift * 0.06));
-            const adjust = rawAdjust < 0 && forwardBuf < 2.5 ? 0 : rawAdjust;
-            video.playbackRate = Number((1.0 + adjust).toFixed(3));
-          } else {
-            video.playbackRate = 1.0;
-          }
-
-          // 若直播流也存在独立伴随音轨则同步锁步
-          const primaryAudio = primaryAudioRef.current;
-          if (primaryAudio && roomState.primaryAudioUrl) {
-            if (Math.abs(primaryAudio.currentTime - video.currentTime) > 0.16) {
-              primaryAudio.currentTime = video.currentTime;
-            }
-            primaryAudio.playbackRate = video.playbackRate;
-            if (roomState.isPlaying && !video.paused && primaryAudio.paused) {
-              primaryAudio.play().catch(() => {});
-            } else if ((!roomState.isPlaying || video.paused) && !primaryAudio.paused) {
-              primaryAudio.pause();
-            }
-          }
-
-          // 同步副路解说直播流（按房主设定的 offsetSec 实时对齐主画面，支持 ±0.5s/±5s 与视觉自动对齐）
-          const secEl = secondaryAudioRef.current;
-          if (secEl && roomState.secondaryStream) {
-            if (roomState.isPlaying && secEl.paused) secEl.play().catch(() => {});
-            if (!roomState.isPlaying && !secEl.paused) secEl.pause();
-            const { start: secStart, end: secEnd } = getLiveWindow(secEl, Boolean(secFlvRef.current));
-            const secSpan = secEnd - secStart;
-            if (secSpan > 0) {
-              const secLatency = secHlsRef.current?.latency || secEnd - secEl.currentTime;
-              const desiredSecLat = safeTargetLat + primaryNativeDelay + liveOffset - secondaryNativeDelay;
-              const safeSecLat =
-                secSpan > 2
-                  ? Math.max(1.5, Math.min(desiredSecLat, Math.max(2.0, secSpan * 0.85)))
-                  : Math.max(1.5, Math.min(desiredSecLat, 15));
+        if (secEl && !secondaryLongHls) {
+          setPlaying(secEl, roomState.isPlaying);
+          const isSecFlv = Boolean(secFlvRef.current);
+          const { start: secStart, end: secEnd } = getLiveWindow(secEl, isSecFlv);
+          const secSpan = secEnd - secStart;
+          if (secSpan > 0) {
+            const secLatency = secHlsRef.current?.latency ?? (secEnd - secEl.currentTime);
+            // When secondary does NOT need delay (secondaryDelay === 0, e.g. Douyu commentary
+            // is the slower stream), NEVER hard-seek live FLV backwards to chase targetLiveLatencySec.
+            // Backward-seeking mpegts.js live FLV flushes MSE audio decoders and causes silence/stalls.
+            if (secondaryDelay <= 0.05) {
+              if (secLatency > 12 && secEnd > secStart + 2) {
+                secEl.currentTime = Math.max(secStart + 0.2, secEnd - 1.5);
+                secEl.playbackRate = 1.0;
+              } else if (secLatency > 4.5) {
+                secEl.playbackRate = 1.04;
+              } else {
+                secEl.playbackRate = 1.0;
+              }
+            } else {
+              const safeSecLat = secSpan > 2
+                ? Math.max(1.5, Math.min(desiredSecLat, Math.max(2.0, secSpan * 0.85)))
+                : Math.max(1.5, Math.min(desiredSecLat, 15));
               const secDrift = safeSecLat - secLatency;
-              if (secSpan > 1.2 && (forceHardSeek || Math.abs(secDrift) > 2.2)) {
+              if (!isSecFlv && secSpan > 1.2 && (forceHardSeek || secondaryReleased || Math.abs(secDrift) > 2.2)) {
                 secEl.currentTime = Math.max(secStart + 0.2, Math.min(secEnd - 0.8, secEnd - safeSecLat));
                 secEl.playbackRate = 1.0;
               } else if (Math.abs(secDrift) > 0.35) {
-                let secFwd = 0;
-                if (secEl.buffered && secEl.buffered.length > 0) {
-                  secFwd = secEl.buffered.end(secEl.buffered.length - 1) - secEl.currentTime;
-                }
+                const secFwd = bufferedWindow(secEl).end - secEl.currentTime;
                 const rawSecAdj = Math.max(-0.08, Math.min(0.14, -secDrift * 0.08));
                 const secAdj = rawSecAdj < 0 && secFwd < 2.0 ? 0 : rawSecAdj;
                 secEl.playbackRate = Number((1.0 + secAdj).toFixed(3));
@@ -798,7 +1005,9 @@ export function useSyncPlayer({
         }
       }
     },
-    [videoRef, primaryAudioRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt, getLiveWindow, liveOffset, primaryDelay, primaryNativeDelay, secondaryNativeDelay]
+    [videoRef, primaryAudioRef, secondaryAudioRef, roomState, clientIsLan, loadNasMovieAt, getLiveWindow,
+      liveOffset, primaryDelay, primaryNativeDelay, secondaryNativeDelay, primaryLongHls, secondaryLongHls,
+      syncLongHls, releaseLongHls]
   );
 
   // 本地直播进度条拖拽回播（仅影响本机播放位置，不打扰房间内其他观众）
@@ -816,6 +1025,7 @@ export function useSyncPlayer({
       const behind = Math.max(0, end - clamped);
       const backToLive = behind <= 2.2 && !localLivePausedRef.current;
 
+      releaseLongHls('primary');
       localLiveTimeshiftRef.current = !backToLive;
       video.currentTime = clamped;
       video.playbackRate = 1.0;
@@ -839,7 +1049,7 @@ export function useSyncPlayer({
         localPaused: localLivePausedRef.current,
       });
     },
-    [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay]
+    [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay, releaseLongHls]
   );
 
   // 本地直播暂停/继续（暂停时自动进入回播状态，方便慢看精彩瞬间）
@@ -850,7 +1060,9 @@ export function useSyncPlayer({
       return;
     }
     const { start, end } = getLiveWindow(video);
-    if (!video.paused) {
+    const wasHeld = hlsDelays.current.primary?.holding;
+    releaseLongHls('primary');
+    if (!video.paused || wasHeld) {
       localLivePausedRef.current = true;
       localLiveTimeshiftRef.current = true;
       video.pause();
@@ -874,7 +1086,7 @@ export function useSyncPlayer({
       isTimeshifting: localLiveTimeshiftRef.current,
       localPaused: localLivePausedRef.current,
     });
-  }, [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay]);
+  }, [videoRef, primaryAudioRef, getLiveWindow, primaryNativeDelay, releaseLongHls]);
 
   // 立即跳至最新实时直播前沿（同时用于「仅自己回实时」和服务端广播的「全员刷新至最新」）
   const jumpToLiveEdge = useCallback(
@@ -895,6 +1107,10 @@ export function useSyncPlayer({
       const { start, end } = getLiveWindow(video);
       if (allowReload && (video.readyState < 2 || end <= start || primaryError)) {
         recoverStream('primary');
+        return;
+      }
+      if (primaryLongHls || secondaryLongHls) {
+        syncNow(true);
         return;
       }
 
@@ -937,7 +1153,8 @@ export function useSyncPlayer({
       });
       setDriftMs(0);
     },
-    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, primaryError, recoverStream, liveOffset, primaryNativeDelay, secondaryNativeDelay]
+    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, primaryError, recoverStream, liveOffset,
+      primaryNativeDelay, secondaryNativeDelay, primaryLongHls, secondaryLongHls]
   );
 
   // 高频（500ms）更新点播进度条与直播回播窗口，让进度条滑动丝滑顺畅
@@ -1054,6 +1271,9 @@ export function useSyncPlayer({
     jumpToLiveEdge,
     streamError: primaryError || secondaryError,
     recoverStream,
+    applyFineNudge,
+    cancelFineNudge,
+    isPrimarySettled,
     nativeDelaySec: { primary: primaryNativeDelay, secondary: secondaryNativeDelay },
     danmakuDelayMs,
   };

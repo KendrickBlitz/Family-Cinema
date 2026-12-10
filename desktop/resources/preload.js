@@ -41,6 +41,16 @@
     return `${mediaBase}/timeshift?${query}`;
   }
 
+  function buildHlsDvrUrl(url, referer) {
+    const source = new URL(url);
+    if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) {
+      throw new TypeError('Expected an HTTP(S) URL without credentials');
+    }
+    const query = new URLSearchParams({ url: source.href });
+    if (referer) query.set('referer', referer);
+    return `${mediaBase}/hls-dvr/index.m3u8?${query}`;
+  }
+
   let prepared = null;
   let audio = null;
   const sessions = new Map();
@@ -231,6 +241,7 @@
     listCaptureSources: () => invoke('listCaptureSources', {}),
     prepareCapture,
     probeHardwareCodecs: () => invoke('probeHardwareCodecs'),
+    ocrHudImage: imageBase64 => invoke('ocrHudImage', { imageBase64 }),
     probeHevcEncoder: () => invoke('probeHevcEncoder'),
     onWindowMinimized(callback) {
       minimizeListeners.add(callback);
@@ -270,6 +281,7 @@
     savePlatformCookie: (platform, cookie) => invoke('savePlatformCookie', { platform, cookie }),
     clearPlatformCookie: platform => invoke('clearPlatformCookie', { platform }),
     buildTimeshiftUrl,
+    buildHlsDvrUrl,
     getTimeshiftProxyUrl: params => invoke('getTimeshiftProxyUrl', params),
     startLiveDanmaku: params => invoke('startLiveDanmaku', params),
     stopLiveDanmaku: slot => invoke('stopLiveDanmaku', { slot }),

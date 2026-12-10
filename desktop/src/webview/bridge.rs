@@ -191,6 +191,16 @@ pub(super) fn dispatch(
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result),
+            "ocrHudImage" => tokio::task::spawn_blocking(move || {
+                let image = call.params["imageBase64"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing HUD image"))?;
+                let text = crate::ocr::recognize_base64_image(image)?;
+                Ok(json!({"ok": true, "text": text}))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result),
             "resolveStreamLocal" => {
                 stream_resolver::resolve_local(
                     &client,

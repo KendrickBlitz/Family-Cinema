@@ -2,6 +2,8 @@
 
 mod capture;
 mod danmaku;
+mod hls_dvr;
+mod ocr;
 mod webview {
     pub(crate) mod bridge;
     mod controller;

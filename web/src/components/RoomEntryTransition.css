@@ -1,0 +1,183 @@
+/* ===== Lobby 4-way exit (Stage 1: UI clears out, leaving backdrop + ASCII) ===== */
+.lobby-home[data-entry-exiting='true'] {
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.lobby-home[data-entry-exiting='true'] .lobby-header {
+  transform: translate3d(0, -130%, 0);
+  opacity: 0;
+  transition: transform 340ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+}
+
+.lobby-home[data-entry-exiting='true'] .lobby-intro {
+  transform: translate3d(-96px, -64px, 0) scale(0.95);
+  opacity: 0;
+  transition: transform 340ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 260ms ease;
+}
+
+.lobby-home[data-entry-exiting='true'] .lobby-panel {
+  transform: translate3d(-120%, 24px, 0) scale(0.96);
+  opacity: 0;
+  transition: transform 360ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+}
+
+.lobby-home[data-entry-exiting='true'] .lobby-screen {
+  transform: translate3d(130%, 48px, 0) scale(0.94);
+  opacity: 0;
+  transition: transform 360ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+}
+
+.lobby-home[data-entry-exiting='true'] .lobby-version {
+  transform: translate3d(0, 180%, 0);
+  opacity: 0;
+  transition: transform 280ms ease-in, opacity 240ms ease;
+}
+
+/* Hide original lobby ASCII canvas & team ASCII emblems once the fullscreen 3D-dive canvas takes over */
+.lobby-home[data-entry-diving='true'] .lobby-ascii-wordmark,
+.lobby-home[data-entry-diving='true'] .lobby-team-theme__emblem {
+  opacity: 0;
+}
+
+/* ===== Fullscreen Transition Veil (Stages 2–4: Falling -> Blackout -> Waking) ===== */
+.room-entry-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  pointer-events: auto;
+  overflow: hidden;
+  user-select: none;
+}
+
+.room-entry-veil--passthrough {
+  pointer-events: none;
+}
+
+.room-entry-veil__canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.room-entry-veil__darkness {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  will-change: opacity;
+}
+
+/* Waking eyelid + soft radial focus vignette (pure GPU compositor, ZERO backdrop-filter thrash) */
+.room-entry-veil__wake {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse 68% 54% at 50% 50%, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.96) 100%);
+  will-change: opacity;
+}
+
+.room-entry-veil__eyelid-top,
+.room-entry-veil__eyelid-bottom {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 62%;
+  will-change: transform, opacity;
+}
+
+.room-entry-veil__eyelid-top {
+  top: 0;
+  background: linear-gradient(to bottom, #000 0%, #000 66%, rgba(0, 0, 0, 0) 100%);
+}
+
+.room-entry-veil__eyelid-bottom {
+  bottom: 0;
+  background: linear-gradient(to top, #000 0%, #000 66%, rgba(0, 0, 0, 0) 100%);
+}
+
+/* Smooth single-shot GPU blur-to-sharp wake animation on the 3D theater stage */
+.room-shell[data-entry-stage='blackout'] .room-stage-main {
+  filter: blur(14px) brightness(0.35);
+}
+
+.room-shell[data-entry-stage='waking'] .room-stage-main {
+  animation: room-stage-wakeup 860ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: filter;
+}
+
+@keyframes room-stage-wakeup {
+  0% {
+    filter: blur(14px) brightness(0.35);
+  }
+  34% {
+    filter: blur(4px) brightness(0.86);
+  }
+  44% {
+    filter: blur(7px) brightness(0.76);
+  }
+  100% {
+    filter: blur(0px) brightness(1);
+  }
+}
+
+.room-entry-veil__skip {
+  position: absolute;
+  bottom: 20px;
+  right: 24px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.32);
+  pointer-events: none;
+}
+
+/* ===== Theater Room UI Reveal (Stage 4: hidden during waking, Stage 5: emerge from edges) ===== */
+.room-stage-shell {
+  transition: filter 180ms linear;
+}
+
+.room-ui-top,
+.room-ui-side {
+  transition:
+    transform 460ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 420ms ease-out;
+  will-change: transform, opacity;
+}
+
+.room-ui-side {
+  transition-delay: 70ms;
+}
+
+/* Keep top & side UI in normal flex flow so Theater3DStage NEVER resizes or jumps aspect ratio */
+.room-shell[data-entry-ui='hidden'] .room-ui-top {
+  transform: translate3d(0, -110%, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition: none;
+}
+
+.room-shell[data-entry-ui='hidden'] .room-ui-side {
+  transform: translate3d(110%, 0, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition: none;
+}
+
+.room-shell[data-entry-ui='revealing'] .room-ui-top {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+}
+
+.room-shell[data-entry-ui='revealing'] .room-ui-side {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-ui-top,
+  .room-ui-side {
+    transition: opacity 260ms ease;
+    transform: none !important;
+  }
+}

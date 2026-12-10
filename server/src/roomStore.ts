@@ -422,7 +422,7 @@ export class TheaterRoomStore {
           streamUrl: payload.streamUrl.trim(),
           streamTitle: payload.streamTitle?.trim() || '副路解说音轨',
           referer: payload.referer?.trim() || '',
-          offsetSec: Math.max(-60, Math.min(60, Number((payload.offsetSec || 0).toFixed(2)))),
+          offsetSec: Math.max(-90, Math.min(90, Number((payload.offsetSec || 0).toFixed(2)))),
           pip: payload.pip
             ? {
                 enabled: Boolean(payload.pip.enabled),
@@ -457,8 +457,8 @@ export class TheaterRoomStore {
   adjustSecondaryOffset(offsetSec: number) {
     if (this.state.secondaryStream) {
       this.state.secondaryStream.offsetSec = Math.max(
-        -60,
-        Math.min(60, Number(offsetSec.toFixed(2)))
+        -90,
+        Math.min(90, Number(offsetSec.toFixed(2)))
       );
     }
   }

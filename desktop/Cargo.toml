@@ -1,6 +1,6 @@
 [package]
 name = "syncstage-desktop"
-version = "5.0.5"
+version = "5.0.6"
 edition = "2024"
 
 [[bin]]
@@ -33,6 +33,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
+  "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams",
   "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_System_Memory",
   "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",

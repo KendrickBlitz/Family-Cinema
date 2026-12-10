@@ -35,6 +35,7 @@ pub struct Loopback {
     lan_media_client: Client,
     rules: Arc<Mutex<Rules>>,
     timeshift: Arc<tokio::sync::Semaphore>,
+    hls_dvr: crate::hls_dvr::HlsDvrManager,
 }
 
 pub fn is_private_lan_host(host: &str) -> bool {
@@ -144,6 +145,7 @@ pub async fn start(dist: PathBuf) -> Result<Loopback> {
         media_token: Uuid::new_v4().simple().to_string(),
         rules: Default::default(),
         timeshift: Arc::new(tokio::sync::Semaphore::new(2)),
+        hls_dvr: crate::hls_dvr::HlsDvrManager::new(),
     };
     let ui_app = Router::new()
         .route("/__internal/referer", post(set_rule))
@@ -161,6 +163,18 @@ pub async fn start(dist: PathBuf) -> Result<Loopback> {
         .route(
             "/media/{token}/timeshift",
             get(timeshift_request).options(media_preflight),
+        )
+        .route(
+            "/media/{token}/hls-dvr/index.m3u8",
+            get(hls_dvr_playlist).options(media_preflight),
+        )
+        .route(
+            "/media/{token}/hls-dvr/seg/{session_id}/{seq}",
+            get(hls_dvr_segment).options(media_preflight),
+        )
+        .route(
+            "/media/{token}/hls-dvr/init/{session_id}/{init_id}",
+            get(hls_dvr_init).options(media_preflight),
         )
         .layer(middleware::from_fn(move |req, next| {
             check_host(media_host.clone(), req, next)
@@ -317,7 +331,15 @@ fn media_platform(host: &str) -> Option<Platform> {
         ("huya", &["huya.com", "msstatic.com", "huyacdn.com"]),
         (
             "douyu",
-            &["douyucdn.cn", "douyucdn2.cn", "douyucdn.com", "douyu.tv"],
+            &[
+                "douyucdn.cn",
+                "douyucdn2.cn",
+                "douyucdn.com",
+                "douyuscdn.com",
+                "douyu.tv",
+                "edgesrv.com",
+                "akmcdn.org",
+            ],
         ),
         (
             "douyin",
@@ -427,6 +449,80 @@ async fn timeshift_request(
     }
 }
 
+async fn hls_dvr_playlist(
+    State(app): State<Loopback>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<MediaQuery>,
+) -> Response {
+    if !media_authorized(&app, &token, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cors = [
+        (ACCESS_CONTROL_ALLOW_ORIGIN, app.origin.as_str()),
+        (CACHE_CONTROL, "no-store"),
+    ];
+    let Ok(url) = http_url(&query.url) else {
+        return (StatusCode::BAD_REQUEST, cors).into_response();
+    };
+    let referer = query.referer.and_then(|raw| http_url(&raw).ok());
+    match app.hls_dvr.playlist(&app, url, referer).await {
+        Ok(body) => (
+            cors,
+            [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+            body,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::BAD_GATEWAY, cors).into_response(),
+    }
+}
+
+async fn hls_dvr_segment(
+    State(app): State<Loopback>,
+    axum::extract::Path((token, session_id, seq)): axum::extract::Path<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    if !media_authorized(&app, &token, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cors = [
+        (ACCESS_CONTROL_ALLOW_ORIGIN, app.origin.as_str()),
+        (CACHE_CONTROL, "public, max-age=300"),
+    ];
+    match app.hls_dvr.segment(&session_id, seq) {
+        Some((ct, bytes)) => (
+            cors,
+            [(CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp2t")))],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, cors).into_response(),
+    }
+}
+
+async fn hls_dvr_init(
+    State(app): State<Loopback>,
+    axum::extract::Path((token, session_id, init_id)): axum::extract::Path<(String, String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    if !media_authorized(&app, &token, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cors = [
+        (ACCESS_CONTROL_ALLOW_ORIGIN, app.origin.as_str()),
+        (CACHE_CONTROL, "public, max-age=300"),
+    ];
+    match app.hls_dvr.init_segment(&session_id, init_id) {
+        Some((ct, bytes)) => (
+            cors,
+            [(CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp4")))],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, cors).into_response(),
+    }
+}
+
 async fn relay(
     app: &Loopback,
     method: Method,
@@ -525,7 +621,7 @@ async fn relay(
     Ok(response.body(Body::from_stream(upstream.bytes_stream()))?)
 }
 
-async fn media_upstream(
+pub(crate) async fn media_upstream(
     app: &Loopback,
     method: &Method,
     mut url: Url,

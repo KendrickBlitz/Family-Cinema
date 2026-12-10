@@ -68,6 +68,7 @@ interface Window {
     onVoiceKey?: (callback: (key: number, down: boolean) => void) => () => void;
     probeHevcEncoder?: () => Promise<string | null>;
     probeHardwareCodecs?: () => Promise<{hevc: string | null; av1: string | null}>;
+    ocrHudImage?: (imageBase64: string) => Promise<{ ok: true; text: string }>;
     onWindowMinimized?: (callback: (minimized: boolean) => void) => () => void;
     startEncodedCapture?: (params: {sessionId: string; sourceId: string; codec: 'h265' | 'av1';
       width: number; height: number; fps: number; bitrate: number},
@@ -106,6 +107,7 @@ interface Window {
     savePlatformCookie?: (platform: import('./types').PlatformKey, cookie: import('./types').PlatformCookieInput) => Promise<import('./types').PlatformLoginResult>;
     clearPlatformCookie?: (platform: import('./types').PlatformKey) => Promise<import('./types').PlatformLoginResult>;
     buildTimeshiftUrl?: (url: string, delaySec: number, referer?: string) => string;
+    buildHlsDvrUrl?: (url: string, referer?: string) => string;
     getTimeshiftProxyUrl?: (params: { url: string; delaySec: number; referer?: string }) => Promise<string>;
     startLiveDanmaku?: (params: {
       slot: import('./types').StreamSlot;

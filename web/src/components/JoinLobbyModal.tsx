@@ -15,6 +15,8 @@ import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
 import { normalizeServerAddress } from '../utils/serverAddress';
 import './LobbyHome.css';
 
+import type { RoomEntryPhase } from './RoomEntryTransition';
+
 interface JoinLobbyModalProps {
   onAuthenticated: (bundle: AuthSessionBundle) => void;
   favoriteTeam?: FavoriteTeam;
@@ -22,6 +24,7 @@ interface JoinLobbyModalProps {
   onOpenVoice: () => void;
   appVersion?: string;
   update?: UpdateButtonProps;
+  entryPhase?: RoomEntryPhase;
 }
 
 type EndpointSlot = 'lan' | 'home_wan' | 'cloud';
@@ -91,7 +94,7 @@ function ConnectionChoices({ slot, onChange, title }: {
   );
 }
 
-export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update }: JoinLobbyModalProps) {
+export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update, entryPhase = 'idle' }: JoinLobbyModalProps) {
   const desktop = window.syncstageDesktop;
   const desktopMode = Boolean(desktop?.startLocalServer);
   const openFirewallPorts = desktop?.openFirewallPorts;
@@ -429,8 +432,16 @@ export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOp
   const hostNeedsPassword = task === 'host' && (!localCreate || (slot === 'lan' && localServer?.external));
   const submitLabel = task === 'guest' ? '请求加入' : localCreate ? '创建并进入房间' : '以房主身份进入';
 
+  const entryExiting = entryPhase === 'exiting' || entryPhase === 'falling' || entryPhase === 'blackout';
+  const entryDiving = entryPhase === 'falling' || entryPhase === 'blackout';
+
   return (
-    <div className="lobby-home" data-themed={Boolean(favoriteTeam)}>
+    <div
+      className="lobby-home"
+      data-themed={Boolean(favoriteTeam)}
+      data-entry-exiting={entryExiting}
+      data-entry-diving={entryDiving}
+    >
       <LobbyTeamBackdrop team={favoriteTeam} />
       {!favoriteTeam && <LobbyAsciiWordmark anchor={wordmarkAnchor} />}
       <header className="lobby-header">
@@ -602,7 +613,7 @@ export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOp
                 <div className="lobby-screen__frame"><Film size={38} strokeWidth={1.15} /></div>
                 <div className="lobby-screen__seats"><i /><i /><i /><i /><i /></div>
               </div>
-            ) : <div className="lobby-screen__wordmark" ref={wordmarkAnchor} aria-hidden="true" />}
+            ) : <div className="lobby-screen__wordmark" data-wordmark-anchor="true" ref={wordmarkAnchor} aria-hidden="true" />}
             <button type="button" className="lobby-screen__voice" aria-label="打开麦克风和语音设置" aria-haspopup="dialog" onClick={onOpenVoice}>
               <span className="lobby-screen__voice-icon"><Mic size={19} /></span>
               <span><strong>语音设置</strong><small>选择麦克风，调整语音</small></span>

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { JoinLobbyModal } from './components/JoinLobbyModal';
+import { RoomEntryTransition, type EmblemSnapshot, type RoomEntryPhase, type WordmarkRect } from './components/RoomEntryTransition';
 import { FavoriteTeamDialog } from './components/FavoriteTeamDialog';
 import { HostApprovalBar } from './components/HostApprovalBar';
 import { UpdateModal } from './components/UpdateModal';
@@ -12,11 +13,12 @@ import { ObsScreenShareModal } from './components/ObsScreenShareModal';
 import { SecondaryPipOverlay, SecondaryVideoCanvas, type PipPlacement } from './components/SecondaryPipOverlay';
 import { CameraCropModal } from './components/CameraCropModal';
 import { StageSplitDivider } from './components/StageSplitDivider';
+import { useAutoAlignBuffer } from './hooks/useAutoAlignBuffer';
 import { useLiveDanmaku } from './hooks/useLiveDanmaku';
 import { useRoomStreamSelection } from './hooks/useRoomStreamSelection';
 import { useSyncPlayer } from './hooks/useSyncPlayer';
 import { useVoiceAndScreen } from './hooks/useVoiceAndScreen';
-import { runVisualAutoAlign } from './utils/autoAlign';
+import { measureFineVisualResidual, runVisualAutoAlign } from './utils/autoAlign';
 import { applyFavoriteTeam, findFavoriteTeam, loadFavoriteTeam, rememberFavoriteTeam } from './utils/favoriteTeams';
 import {
   base64ToArrayBuffer,
@@ -45,6 +47,76 @@ import {
 export default function App() {
   const [auth, setAuth] = useState<AuthSessionBundle | null>(null);
   const [favoriteTeam, setFavoriteTeam] = useState(loadFavoriteTeam);
+  const [entryPhase, setEntryPhase] = useState<RoomEntryPhase>('idle');
+  const [entryWordmarkRect, setEntryWordmarkRect] = useState<WordmarkRect | null>(null);
+  const [entryAudioGain, setEntryAudioGain] = useState(1);
+  const entryWakeRef = useRef(1);
+  const pendingAuthRef = useRef<AuthSessionBundle | null>(null);
+
+  const handleStartRoomEntry = useCallback((bundle: AuthSessionBundle) => {
+    const emblemEls = Array.from(document.querySelectorAll<HTMLElement>('.lobby-team-theme__emblem'));
+    const emblems: EmblemSnapshot[] = emblemEls
+      .map((emEl) => {
+        const text = emEl.textContent || '';
+        if (!text.trim()) return null;
+        const r = emEl.getBoundingClientRect();
+        const style = window.getComputedStyle(emEl);
+        const fontSize = parseFloat(style.fontSize) || 14;
+        const lineHeight = parseFloat(style.lineHeight) || fontSize * 0.87;
+        let rotationRad = 0;
+        let scale = 1;
+        if (style.transform && style.transform !== 'none') {
+          try {
+            const m = new DOMMatrix(style.transform);
+            rotationRad = Math.atan2(m.b, m.a);
+            scale = Math.hypot(m.a, m.b) || 1;
+          } catch {}
+        }
+        return {
+          text,
+          centerX: r.left + r.width * 0.5,
+          centerY: r.top + r.height * 0.5,
+          width: r.width,
+          height: r.height,
+          fontSize,
+          lineHeight,
+          rotationRad,
+          scale,
+          color: style.color || '#22212a',
+          opacity: parseFloat(style.opacity) || 0.7,
+        };
+      })
+      .filter((item): item is EmblemSnapshot => item !== null);
+
+    const el = document.querySelector('[data-wordmark-anchor="true"]');
+    const rect = el?.getBoundingClientRect();
+    setEntryWordmarkRect(
+      rect && rect.width > 20 && rect.height > 20
+        ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height, themed: Boolean(favoriteTeam), emblems }
+        : { left: window.innerWidth * 0.24, top: window.innerHeight * 0.34, width: window.innerWidth * 0.52, height: window.innerHeight * 0.24, themed: Boolean(favoriteTeam), emblems }
+    );
+    pendingAuthRef.current = bundle;
+    entryWakeRef.current = 0;
+    setEntryAudioGain(0);
+    setEntryPhase('exiting');
+  }, [favoriteTeam]);
+
+  const handleMountTheater = useCallback(() => {
+    if (pendingAuthRef.current) {
+      setAuth(pendingAuthRef.current);
+      pendingAuthRef.current = null;
+    }
+  }, []);
+
+  const handleEntryComplete = useCallback(() => {
+    if (pendingAuthRef.current) {
+      setAuth(pendingAuthRef.current);
+      pendingAuthRef.current = null;
+    }
+    entryWakeRef.current = 1;
+    setEntryAudioGain(1);
+    setEntryPhase('idle');
+  }, []);
   const [showFavoriteTeam, setShowFavoriteTeam] = useState(false);
   const [socket, setSocket] = useState<Socket | null>(null);
   const [rawRoomState, setRawRoomState] = useState<RoomStateSnapshot | null>(null);
@@ -70,7 +142,7 @@ export default function App() {
     setShowAvatarNames(show);
     try { localStorage.setItem('syncstage_avatar_names', String(show)); } catch {}
   };
-  const [sidePanelOpen, setSidePanelOpen] = useState(true);
+  const [sidePanelOpen, setSidePanelOpen] = useState(false);
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
   const [danmakuOpacity, setDanmakuOpacity] = useState(0.9);
   const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
@@ -92,6 +164,23 @@ export default function App() {
   const [viewerCrop, setViewerCrop] = useState<{ source: string; pip: SecondaryPipConfig } | null>(null);
 
   const [primaryVolume, setPrimaryVolume] = useState(0.85);
+  const lastPrimaryVolumeRef = useRef(0.85);
+  const handleChangePrimaryVolume = useCallback((vol: number) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+    if (clamped > 0.001) lastPrimaryVolumeRef.current = clamped;
+    setPrimaryVolume(clamped);
+  }, []);
+  const handleTogglePrimaryMute = useCallback(() => {
+    setPrimaryVolume((prev) => {
+      if (prev > 0.001) {
+        lastPrimaryVolumeRef.current = prev;
+        return 0;
+      }
+      return lastPrimaryVolumeRef.current || 0.85;
+    });
+  }, []);
+  const autoAlignAbortRef = useRef<AbortController | null>(null);
+  const autoAlignedActiveRef = useRef(false);
   const [secondaryVolume, setSecondaryVolume] = useState(0.9);
   const [masterVoiceVolume, setMasterVoiceVolume] = useState(1.0);
   const [sfxVolume, setSfxVolume] = useState<number>(() => {
@@ -297,8 +386,8 @@ export default function App() {
     primaryAudioRef,
     members: roomState?.members || [],
     myUserId: auth?.user.userId || null,
-    masterVoiceVolume,
-    screenAudioVolume: primaryVolume,
+    masterVoiceVolume: masterVoiceVolume * entryAudioGain,
+    screenAudioVolume: primaryVolume * entryAudioGain,
     spatialAudioEnabled,
     cinemaAudioEnabled,
     autoDucking,
@@ -321,13 +410,63 @@ export default function App() {
     secondaryAudioRef,
     socket,
     roomState: roomStreams.playbackRoom,
-    primaryVolume,
-    secondaryVolume,
+    primaryVolume: primaryVolume * entryAudioGain,
+    secondaryVolume: secondaryVolume * entryAudioGain,
     autoDucking,
     isSomeoneSpeaking: voice.isSomeoneSpeaking,
     identities: roomStreams.identities,
     onStreamExhausted: roomStreams.tryFallback,
   });
+  const alignmentRoom = roomStreams.playbackRoom;
+  const alignmentPrimaryUrl = alignmentRoom?.sourceMode === 'direct_stream' ? alignmentRoom.streamUrl : '';
+  const alignmentSecondaryUrl = alignmentRoom?.secondaryStream?.streamUrl ?? '';
+  const alignmentOffset = alignmentRoom?.secondaryStream?.offsetSec ?? 0;
+  const alignHistory = useAutoAlignBuffer(
+    directVideoRef, secondaryAudioRef, alignmentPrimaryUrl, alignmentSecondaryUrl, alignmentOffset,
+  );
+  useEffect(() => {
+    autoAlignedActiveRef.current = false;
+    return () => autoAlignAbortRef.current?.abort();
+  }, [alignmentPrimaryUrl, alignmentSecondaryUrl]);
+
+  // 后台静默防漂移：自动对齐成功后每 25 秒低开销复测一次 15 FPS 残差，超 140ms 自动无感变速拉回
+  useEffect(() => {
+    if (!alignmentPrimaryUrl || !alignmentSecondaryUrl || alignmentRoom?.mode !== 'live') return;
+    let disposed = false;
+    let activeCtrl: AbortController | null = null;
+    const timer = window.setInterval(async () => {
+      if (disposed || !autoAlignedActiveRef.current || autoAlignAbortRef.current || activeCtrl) return;
+      if (!syncPlayerRef.current.isPrimarySettled()) return;
+      const ctrl = new AbortController();
+      activeCtrl = ctrl;
+      try {
+        const fine = await measureFineVisualResidual(
+          directVideoRef.current,
+          secondaryAudioRef.current,
+          { durationMs: 2400, maxLagSec: 2.0, signal: ctrl.signal }
+        );
+        if (
+          !disposed &&
+          !ctrl.signal.aborted &&
+          fine.ok &&
+          fine.confidence >= 0.80 &&
+          fine.margin >= 0.05 &&
+          Math.abs(fine.residualSec) >= 0.14 &&
+          Math.abs(fine.residualSec) <= 1.8
+        ) {
+          syncPlayerRef.current.applyFineNudge(fine.residualSec);
+        }
+      } finally {
+        if (activeCtrl === ctrl) activeCtrl = null;
+      }
+    }, 25_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      activeCtrl?.abort();
+    };
+  }, [alignmentPrimaryUrl, alignmentSecondaryUrl, alignmentRoom?.mode]);
+
   const liveDanmaku = useLiveDanmaku(roomStreams.identities, syncPlayer.danmakuDelayMs);
   const secondary = roomState?.sourceMode === 'direct_stream' && roomState.secondaryStream?.streamUrl
     ? roomState.secondaryStream : null;
@@ -343,6 +482,7 @@ export default function App() {
     setSplitRatio(50);
     setPipPlacement({});
     setViewerCrop(null);
+    setSidePanelOpen(false);
     liveDanmaku.setEnabled(false);
   }, [auth?.token, liveDanmaku.setEnabled]);
 
@@ -703,6 +843,10 @@ export default function App() {
   const handleLeaveRoom = () => {
     socket?.emit('room:leave_explicit');
     socket?.disconnect();
+    pendingAuthRef.current = null;
+    setEntryPhase('idle');
+    entryWakeRef.current = 1;
+    setEntryAudioGain(1);
     setAuth(null);
     setRawRoomState(null);
     setMessages([]);
@@ -724,7 +868,7 @@ export default function App() {
 
   const handleAdjustSecondaryOffset = async (nextOffset: number) => {
     if (!socket || !roomState?.secondaryStream) return;
-    const offsetSec = Math.max(-60, Math.min(60, Number(nextOffset.toFixed(2))));
+    const offsetSec = Math.max(-90, Math.min(90, Number(nextOffset.toFixed(2))));
     if (!e2eePassphrase && !roomState.encryptedMediaEnvelope) {
       socket.emit('sync:set_secondary_offset', { offsetSec });
     } else {
@@ -748,24 +892,87 @@ export default function App() {
   };
 
   const handleAutoAlign = useCallback(async () => {
-    if (!socket || !roomState?.secondaryStream || autoAlignProgress !== null) return;
+    if (!socket || !roomState?.secondaryStream) return;
+    if (autoAlignAbortRef.current) {
+      autoAlignAbortRef.current.abort();
+      return;
+    }
+    const ctrl = new AbortController();
+    autoAlignAbortRef.current = ctrl;
     setAutoAlignProgress(0);
-    showToast('🎯 正在后台比对主画面与副路解说帧（约 5 秒）...');
+    showToast('🎯 阶段 1/2：正在识别计时或比对历史画面指纹（支持 ±75 秒，再点可取消）…');
     try {
       const result = await runVisualAutoAlign(
         directVideoRef.current,
         secondaryAudioRef.current,
-        (pct) => setAutoAlignProgress(pct)
+        alignHistory,
+        (pct) => setAutoAlignProgress(Math.min(75, Math.round(pct * 0.75))),
+        ctrl.signal
       );
-      if (result.ok) {
-        const nextOffset = (roomState.secondaryStream.offsetSec || 0) + result.deltaSec;
-        await handleAdjustSecondaryOffset(nextOffset);
+      if (!result.ok || ctrl.signal.aborted) {
+        showToast(result.message);
+        return;
       }
-      showToast(result.message);
+
+      const didCoarseSeek = Math.abs(result.deltaSec) >= 2.0;
+      if (didCoarseSeek) {
+        await handleAdjustSecondaryOffset(alignmentOffset + result.deltaSec);
+        showToast(`${result.message}，正在等待画面落地并启动 15 FPS 毫秒精修…`);
+      } else if (Math.abs(result.deltaSec) >= 0.08) {
+        showToast(`${result.message}，正在进行 15 FPS 毫秒精修…`);
+      }
+
+      // Stage 2: wait for coarse seek / DVR hold to settle, then run 15 FPS sub-100ms fine verification.
+      setAutoAlignProgress(80);
+      const settleDeadline = performance.now() + 18_000;
+      const minSettleMs = didCoarseSeek ? 1800 : 300;
+      const stage2Start = performance.now();
+      while (!ctrl.signal.aborted && performance.now() < settleDeadline) {
+        if (
+          performance.now() - stage2Start >= minSettleMs &&
+          syncPlayerRef.current.isPrimarySettled() &&
+          secondaryAudioRef.current &&
+          !secondaryAudioRef.current.paused &&
+          !secondaryAudioRef.current.seeking
+        ) {
+          break;
+        }
+        await new Promise((r) => window.setTimeout(r, 250));
+      }
+      if (ctrl.signal.aborted) return;
+
+      setAutoAlignProgress(90);
+      const fine = await measureFineVisualResidual(
+        directVideoRef.current,
+        secondaryAudioRef.current,
+        { durationMs: 3200, maxLagSec: 2.6, signal: ctrl.signal }
+      );
+      if (ctrl.signal.aborted) return;
+
+      autoAlignedActiveRef.current = true;
+      setAutoAlignProgress(100);
+      if (fine.ok) {
+        const signedRes = `${fine.residualSec >= 0 ? '+' : ''}${fine.residualSec.toFixed(2)}s`;
+        if (Math.abs(fine.residualSec) < 0.07) {
+          showToast('🎯 毫秒级精修完成：主副画面已精准锁死（误差 < 70ms）');
+        } else if (Math.abs(fine.residualSec) <= 2.4) {
+          syncPlayerRef.current.applyFineNudge(fine.residualSec);
+          showToast(`🎯 精修测得残差 ${signedRes}，正在无感变速收口至 ±50ms…`);
+        } else {
+          await handleAdjustSecondaryOffset(alignmentOffset + result.deltaSec + fine.residualSec);
+          showToast(`🎯 精修二次修正 ${signedRes}`);
+        }
+      } else if (!didCoarseSeek && Math.abs(result.deltaSec) >= 0.08) {
+        syncPlayerRef.current.applyFineNudge(result.deltaSec);
+        showToast(result.message);
+      } else {
+        showToast(`${result.message}（已完成粗对齐，后续将后台自动防漂移）`);
+      }
     } finally {
+      if (autoAlignAbortRef.current === ctrl) autoAlignAbortRef.current = null;
       setAutoAlignProgress(null);
     }
-  }, [socket, roomState?.secondaryStream, autoAlignProgress, handleAdjustSecondaryOffset, showToast]);
+  }, [socket, roomState?.secondaryStream, alignHistory, alignmentOffset, handleAdjustSecondaryOffset, showToast]);
 
   const updateButton = window.syncstageDesktop?.checkForUpdate ? {
     version: update?.latestVersion,
@@ -799,6 +1006,18 @@ export default function App() {
     }} />
   );
 
+  const entryOverlay = (
+    <RoomEntryTransition
+      phase={entryPhase}
+      wordmarkRect={entryWordmarkRect}
+      wakeProgressRef={entryWakeRef}
+      onPhaseChange={setEntryPhase}
+      onMountTheater={handleMountTheater}
+      onAudioGain={setEntryAudioGain}
+      onComplete={handleEntryComplete}
+    />
+  );
+
   if (!auth) {
     const appVersion = window.syncstageDesktop?.appVersion;
     return (
@@ -807,7 +1026,8 @@ export default function App() {
         {voiceSettingsDialog}
         {favoriteTeamDialog}
         <div>
-          <JoinLobbyModal onAuthenticated={setAuth} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
+          <JoinLobbyModal onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
+            entryPhase={entryPhase}
             onOpenVoice={() => setShowVoiceSettings(true)} onOpenTeam={() => setShowFavoriteTeam(true)} />
           {toastBanner && (
             <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
@@ -815,6 +1035,7 @@ export default function App() {
             </p>
           )}
         </div>
+        {entryOverlay}
       </>
     );
   }
@@ -826,13 +1047,23 @@ export default function App() {
   const splitHorizontal = layoutMode === 'split_tb';
   const tracks = splitRatio + '% minmax(0, 1fr)';
 
+  const entryUiState =
+    entryPhase === 'blackout' || entryPhase === 'waking'
+      ? 'hidden'
+      : entryPhase === 'ui_reveal'
+        ? 'revealing'
+        : 'visible';
+
   const room = (
     <div
       onClick={() => voice.unlockAudio()}
-      className="flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
+      data-entry-ui={entryUiState}
+      data-entry-stage={entryPhase}
+      className="room-shell flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
     >
       <audio ref={bgmAudioRef} className="hidden" />
 
+      <div className="room-ui-top">
       <HostApprovalBar
         serverUrl={auth.serverUrl}
         token={auth.token}
@@ -873,12 +1104,19 @@ export default function App() {
         sidePanelOpen={sidePanelOpen}
         onToggleSidePanel={() => setSidePanelOpen((open) => !open)}
         onAdjustSecondaryOffset={handleAdjustSecondaryOffset}
+        onFineNudge={(deltaSec) => {
+          syncPlayer.applyFineNudge(deltaSec);
+          showToast(`微调 ${deltaSec >= 0 ? '+' : ''}${deltaSec.toFixed(1)}s（无感变速收口）`);
+        }}
         onAutoAlign={handleAutoAlign}
         autoAlignProgress={autoAlignProgress}
+        primaryMuted={primaryVolume <= 0.001}
+        onTogglePrimaryMute={handleTogglePrimaryMute}
         onLeaveRoom={handleLeaveRoom}
         onNotify={showToast}
         updateButton={updateButton}
       />
+      </div>
 
       <ObsScreenShareModal
         open={showObsModal}
@@ -900,12 +1138,11 @@ export default function App() {
       />
 
       <div className="relative flex flex-1 min-h-0 overflow-hidden">
-        <main ref={stageMainRef} className="relative flex-1 h-full bg-black overflow-hidden">
+        <main ref={stageMainRef} className="room-stage-main relative flex-1 h-full bg-black overflow-hidden">
           {/* 严禁使用 display:none 或极小 2x2 尺寸，保持 64x36 避免 Chromium 对 WebRTC 远端解码降帧；screenShareVideoRef 必须 muted+autoPlay */}
           <video
             ref={directVideoRef}
             playsInline
-            autoPlay
             aria-hidden="true"
             className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
           />
@@ -921,7 +1158,6 @@ export default function App() {
           <video
             ref={secondaryAudioRef}
             playsInline
-            autoPlay
             aria-hidden="true"
             className="fixed left-0 top-0 w-16 h-9 opacity-[0.002] pointer-events-none z-0"
           />
@@ -949,6 +1185,7 @@ export default function App() {
               onToggleFullscreen={toggleFullscreen}
               onChangeCameraMode={setCameraMode}
               onPickSeat={handlePickSeat}
+              entryWakeRef={entryWakeRef}
             />
             {split && (
               <div className="min-h-0 min-w-0 overflow-hidden bg-black">
@@ -986,6 +1223,7 @@ export default function App() {
           )}
         </main>
 
+        <div className="room-ui-side flex h-full shrink-0">
         <SideInteractionDock
           collapsed={!sidePanelOpen}
           currentTeam={currentTeam}
@@ -1030,7 +1268,7 @@ export default function App() {
           memberVolumes={voice.memberVolumes}
           onChangeMemberVolume={voice.setIndividualVolume}
           primaryVolume={primaryVolume}
-          onChangePrimaryVolume={setPrimaryVolume}
+          onChangePrimaryVolume={handleChangePrimaryVolume}
           secondaryVolume={secondaryVolume}
           onChangeSecondaryVolume={setSecondaryVolume}
           masterVoiceVolume={masterVoiceVolume}
@@ -1038,8 +1276,9 @@ export default function App() {
           sfxVolume={sfxVolume}
           onChangeSfxVolume={handleChangeSfxVolume}
         />
+        </div>
       </div>
     </div>
   );
-  return <>{updateDialog}{voiceSettingsDialog}{favoriteTeamDialog}{room}</>;
+  return <>{updateDialog}{voiceSettingsDialog}{favoriteTeamDialog}{room}{entryOverlay}</>;
 }

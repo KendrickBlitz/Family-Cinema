@@ -37,6 +37,7 @@ interface Theater3DStageProps {
   onToggleFullscreen: () => void;
   onChangeCameraMode: (mode: TheaterCameraMode) => void;
   onPickSeat: (seatId: number) => void;
+  entryWakeRef?: React.RefObject<number>;
 }
 
 interface ScreenDanmakuItem {
@@ -141,6 +142,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   onToggleFullscreen,
   onChangeCameraMode,
   onPickSeat,
+  entryWakeRef,
 }) => {
   const setRenderPausedRef = useRef<((paused: boolean) => void) | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -161,6 +163,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
     danmakuOpacity,
+    entryWakeRef,
   });
   stateRef.current = {
     activeVideoRef, decodedScreenRef,
@@ -177,6 +180,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
     danmakuOpacity,
+    entryWakeRef,
   };
 
   const lookOffsetRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
@@ -1128,14 +1132,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           3.05 - (mySeatPos[1] + 0.86),
           -8.8 - mySeatPos[2]
         ).normalize();
+        const wakeLag = Math.max(0, 1 - (cur.entryWakeRef?.current ?? 1));
         const { pitch, yaw } = lookOffsetRef.current;
-        baseDir.applyEuler(lookRotation.set(pitch, yaw, 0));
+        baseDir.applyEuler(lookRotation.set(pitch - wakeLag * 0.16, yaw, 0));
         targetLookAt.copy(targetCamPos).add(baseDir.multiplyScalar(8));
       }
 
-      const targetFov = cur.cameraMode === 'audience'
+      const wakeFovBoost = Math.max(0, 1 - (cur.entryWakeRef?.current ?? 1)) * 7;
+      const targetFov = (cur.cameraMode === 'audience'
         ? THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * Math.atan2(4.8, 6.2 * camera.aspect)), 56, 100)
-        : 56;
+        : 56) + wakeFovBoost;
       if (Math.abs(camera.fov - targetFov) > 0.01) {
         camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 9, dt);
         camera.updateProjectionMatrix();
