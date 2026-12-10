@@ -3,6 +3,8 @@ mod nas_library;
 mod room_store;
 mod socket_events;
 mod soundboard;
+mod turn_signal;
+mod turn_tcp;
 mod types;
 
 use anyhow::{Result, bail, ensure};
@@ -17,6 +19,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
+    serve::ListenerExt,
 };
 use futures_util::StreamExt;
 use livekit_api::LiveKit;
@@ -44,6 +47,7 @@ use types::*;
 
 pub struct Settings {
     pub port: u16,
+    pub public_mode: bool,
     pub deploy_mode: String,
     pub host_password: String,
     pub jwt_secret: String,
@@ -101,6 +105,9 @@ struct Shared {
 }
 
 pub use livekit_api::LiveKit as LiveKitSettings;
+pub(crate) use turn_tcp::{
+    PORT as LIVEKIT_TURN_TCP_PORT, SIGNAL_DOMAIN as LIVEKIT_TURN_SIGNAL_DOMAIN,
+};
 
 fn setting<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key)
@@ -126,12 +133,13 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
     );
     let sounds = SoundboardStore::new(&cfg.data, cfg.assets.as_deref());
     let (nas, sounds) = tokio::try_join!(nas, sounds)?;
-    let room = Mutex::new(RoomStore::new(
+    let mut room = RoomStore::new(
         &cfg.deploy_mode,
         e2ee,
         limit,
         setting("RECONNECT_GRACE_SEC", 60),
-    ));
+    );
+    room.state.public_mode = cfg.public_mode;
     let stop = CancellationToken::new();
     let app = Arc::new(Shared {
         cfg,
@@ -139,7 +147,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         limit,
         sound_limit,
         client,
-        room,
+        room: Mutex::new(room),
         nas,
         sounds,
         io,
@@ -205,6 +213,10 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         .with_state(app.clone());
 
     let shutdown = stop.clone();
+    let listener =
+        turn_tcp::RoomListener::new(listener, app.cfg.public_mode, stop.clone()).tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
     let task = tokio::spawn(async move {
         let ticks = tokio::spawn(socket_events::ticks(app.clone(), shutdown.clone()));
         let _ = axum::serve(
@@ -373,6 +385,17 @@ async fn livekit_signal(
         return StatusCode::NOT_FOUND.into_response();
     };
     let upstream_url = format!("{}/{path}", app.cfg.livekit.internal);
+    let shared_turn = (app.cfg.public_mode
+        && app.cfg.port != LIVEKIT_TURN_TCP_PORT
+        && header_text(request.headers(), "x-forwarded-proto") != "https")
+        .then(|| {
+            header_text(request.headers(), header::HOST)
+                .parse::<axum::http::uri::Authority>()
+                .ok()
+        })
+        .flatten()
+        .filter(|authority| authority.port_u16().unwrap_or(80) == app.cfg.port)
+        .map(|authority| format!("turn:{}:{}?transport=tcp", authority.host(), app.cfg.port));
     let client = &app.cfg.livekit.client;
     let mut upstream = client
         .get(upstream_url)
@@ -387,6 +410,10 @@ async fn livekit_signal(
         header::AUTHORIZATION,
         header::ORIGIN,
     ] {
+        // The message relay terminates WebSocket framing and does not negotiate compression.
+        if shared_turn.is_some() && name == header::SEC_WEBSOCKET_EXTENSIONS {
+            continue;
+        }
         for value in request.headers().get_all(&name) {
             upstream = upstream.header(&name, value);
         }
@@ -416,8 +443,8 @@ async fn livekit_signal(
             response.headers_mut().append(&name, value.clone());
         }
     }
-    // Tunnel the WebSocket after both HTTP upgrades so LiveKit keeps control
-    // of the binary messages, close frames and reconnect protocol.
+    // In public rooms, publish the authenticated embedded TURN address through
+    // the same port the viewer used for signalling.
     let downstream = hyper::upgrade::on(&mut request);
     let stop = app.stop.clone();
     tokio::spawn(async move {
@@ -425,7 +452,11 @@ async fn livekit_signal(
             if let (Ok(downstream), Ok(mut upstream)) = tokio::join!(downstream, upstream.upgrade())
             {
                 let mut downstream = hyper_util::rt::TokioIo::new(downstream);
-                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                if let Some(turn_url) = shared_turn {
+                    turn_signal::forward(downstream, upstream, &turn_url).await;
+                } else {
+                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                }
             }
         };
         tokio::select! {

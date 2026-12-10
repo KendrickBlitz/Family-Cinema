@@ -56,7 +56,8 @@ interface SideInteractionDockProps {
   danmakuOpacity: number;
   onChangeDanmakuOpacity: (v: number) => void;
   voiceConnected: boolean;
-  voiceConnectionError: boolean;
+  voiceConnectionError: string;
+  onRetryVoiceConnection: () => void;
   micEnabled: boolean;
   micArmed: boolean;
   pttMode: boolean;
@@ -69,6 +70,7 @@ interface SideInteractionDockProps {
   denoiseStatus: string;
   onSwitchDenoise: (m: DenoiseMode) => void;
   activeSpeakers: string[];
+  mediaParticipants: string[];
   spatialAudioEnabled: boolean;
   onToggleSpatialAudio: (v: boolean) => void;
   cinemaAudioEnabled: boolean;
@@ -108,6 +110,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onChangeDanmakuOpacity,
   voiceConnected,
   voiceConnectionError,
+  onRetryVoiceConnection,
   micEnabled,
   micArmed,
   pttMode,
@@ -120,6 +123,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   denoiseStatus,
   onSwitchDenoise,
   activeSpeakers,
+  mediaParticipants,
   spatialAudioEnabled,
   onToggleSpatialAudio,
   cinemaAudioEnabled,
@@ -552,10 +556,15 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     ? e2eePassphrase
                       ? '🔒 LiveKit 帧级 E2EE 已连接'
                       : '🟢 LiveKit 已连接'
-                    : voiceConnectionError ? '🔴 语音未连接' : '🟡 连接中...'}
+                    : voiceConnectionError ? '🔴 ' + voiceConnectionError : '🟡 连接中...'}
                 </span>
                 <span className="text-[11px] text-emerald-400">{denoiseStatus}</span>
               </div>
+              {voiceConnectionError && !voiceConnected && (
+                <button type="button" onClick={onRetryVoiceConnection} className="text-cyan-300 hover:text-cyan-100">
+                  重新连接实时音视频
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -745,6 +754,9 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                         <span className="text-[10px] text-zinc-400">
                           {m.isLan ? '🏠内网' : '🌐外网'} · {m.seatId ? `${m.seatId}座` : '未入座'}
                         </span>
+                        {voiceConnected && m.userId !== user.userId && !mediaParticipants.includes(m.userId) && (
+                          <span className="text-[10px] text-amber-300">实时音视频未连通</span>
+                        )}
                       </div>
 
                       {user.role === 'host' && m.userId !== user.userId && (

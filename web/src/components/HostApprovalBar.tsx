@@ -52,7 +52,7 @@ import type {
 import type { LiveTimeshiftState } from '../hooks/useSyncPlayer';
 import { computeE2eeFingerprint } from '../utils/e2eeCrypto';
 import { DEFAULT_PIP } from '../types';
-import { PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
+import { BilibiliLoginButton, PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
 import { currentStreamOption, formatRoomInput, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
 import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
 import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
@@ -73,6 +73,7 @@ interface HostApprovalBarProps {
   wanEgressMbps: number;
   onSyncNow: () => void;
   resolvedStreams: ResolvedStreams;
+  playbackRoom: RoomStateSnapshot | null;
   onApplyMedia: (clear: EncryptedMediaClearPayload, mode: StreamMode, latency: number, catalog: ResolvedStreams) => Promise<boolean>;
   onStopPlayback: () => Promise<boolean>;
   onSwitchQuality: (slot: StreamSlot, optionId: string) => void;
@@ -142,6 +143,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   wanEgressMbps,
   onSyncNow,
   resolvedStreams,
+  playbackRoom,
   onApplyMedia,
   onStopPlayback,
   onSwitchQuality,
@@ -665,19 +667,20 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               <RefreshCw className="h-3 w-3" /> 断流一键恢复
             </button>
           )}
-          {isHost && roomState?.sourceMode === 'direct_stream' && (['primary', 'secondary'] as const).map((slot) => {
+          {playbackRoom?.sourceMode === 'direct_stream' && (['primary', 'secondary'] as const).map((slot) => {
             const result = resolvedStreams[slot];
-            if (!result || result.options.length < 2) return null;
+            if (!result || result.options.length < (isHost ? 2 : 1)) return null;
             const primary = slot === 'primary';
-            const label = (primary ? '主路' : '副路') + '画质/线路';
+            const label = (isHost ? '' : '本机') + (primary ? '主路' : '副路') + '画质/线路';
             const selected = currentStreamOption(result,
-              primary ? roomState.streamUrl : roomState.secondaryStream?.streamUrl || '',
-              primary ? roomState.primaryAudioUrl || '' : undefined);
+              primary ? playbackRoom.streamUrl : playbackRoom.secondaryStream?.streamUrl || '',
+              primary ? playbackRoom.primaryAudioUrl || '' : undefined);
             return (
               <label key={slot} className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px]">
                 {label}
                 <select value={selected?.id || ''} onChange={(event) => onSwitchQuality(slot, event.target.value)}
                   className="max-w-[9rem] truncate bg-zinc-900 text-zinc-100">
+                  {!isHost && <option value="">房主线路</option>}
                   {result.options.map((option) => (
                     <option key={option.id} value={option.id}>
                       {option.lineName && !option.label.includes(option.lineName)
@@ -805,7 +808,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           </button>
         </div>
 
-        {/* 右侧：敲门审核、投屏、选流与侧栏 */}
+        {/* 右侧：敲门审核、平台登录、投屏、选流与侧栏 */}
         <div className="flex items-center gap-2">
           {isHost && (
             <>
@@ -900,6 +903,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               )}
             </>
           )}
+
+          {!isHost && <BilibiliLoginButton onNotify={onNotify} />}
 
           {canShare && (
             <button

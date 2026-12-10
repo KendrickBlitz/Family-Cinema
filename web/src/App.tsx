@@ -289,6 +289,7 @@ export default function App() {
     livekitToken: auth?.livekitToken || null,
     e2eePassphrase,
     e2eeRequired: Boolean(rawRoomState?.e2eeRequired),
+    publicRoom: Boolean(rawRoomState?.publicMode || rawRoomState?.deployMode === 'cloud'),
     socket,
     screenVideoRef: screenShareVideoRef,
     screenSharerIdentity: roomState?.screenSharerIdentity,
@@ -319,7 +320,7 @@ export default function App() {
     primaryAudioRef,
     secondaryAudioRef,
     socket,
-    roomState,
+    roomState: roomStreams.playbackRoom,
     primaryVolume,
     secondaryVolume,
     autoDucking,
@@ -840,6 +841,7 @@ export default function App() {
         user={auth.user}
         socket={socket}
         roomState={roomState}
+        playbackRoom={roomStreams.playbackRoom}
         knocks={knocks}
         driftMs={syncPlayer.driftMs}
         currentMediaTime={syncPlayer.currentMediaTime}
@@ -1005,6 +1007,7 @@ export default function App() {
           onChangeDanmakuOpacity={setDanmakuOpacity}
           voiceConnected={voice.connected}
           voiceConnectionError={voice.connectionError}
+          onRetryVoiceConnection={voice.retryConnection}
           micEnabled={voice.micEnabled}
           onToggleMic={voice.toggleMic}
           micArmed={voice.settings.mode === 'ptt' || voice.manual}
@@ -1017,6 +1020,7 @@ export default function App() {
           denoiseStatus={voice.denoiseStatus}
           onSwitchDenoise={voice.switchDenoiseMode}
           activeSpeakers={voice.activeSpeakers}
+          mediaParticipants={voice.mediaParticipants}
           spatialAudioEnabled={spatialAudioEnabled}
           onToggleSpatialAudio={handleToggleSpatialAudio}
           cinemaAudioEnabled={cinemaAudioEnabled}

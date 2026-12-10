@@ -135,6 +135,7 @@ pub struct NasMovie {
 #[serde(rename_all = "camelCase")]
 pub struct RoomSnapshot {
     pub deploy_mode: String,
+    pub public_mode: bool,
     pub e2ee_required: bool,
     pub home_upload_limit_mbps: f64,
     pub wan_egress_mbps: f64,
@@ -148,6 +149,8 @@ pub struct RoomSnapshot {
     pub mode: String,
     pub referer: String,
     pub encrypted_media_envelope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identities: Option<Value>,
     pub nas_movie: Option<NasMovie>,
     pub secondary_stream: Value,
     pub screen_transform: Value,

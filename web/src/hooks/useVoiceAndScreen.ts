@@ -2,6 +2,8 @@ import { receiveScreen, type DecodedScreen } from '../utils/webcodecsScreen';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import {
   ExternalE2EEKeyProvider,
+  ConnectionError,
+  ConnectionErrorReason,
   isE2EESupported,
   Room,
   RoomEvent,
@@ -75,6 +77,7 @@ interface UseVoiceAndScreenParams {
   livekitToken: string | null;
   e2eePassphrase: string;
   e2eeRequired: boolean;
+  publicRoom?: boolean;
   socket: Socket | null;
   screenSharerIdentity?: string | null;
   screenVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -95,6 +98,7 @@ export function useVoiceAndScreen({
   livekitToken,
   e2eePassphrase,
   e2eeRequired,
+  publicRoom = false,
   socket,
   screenVideoRef,
   screenSharerIdentity,
@@ -119,6 +123,7 @@ export function useVoiceAndScreen({
   const cinemaEngineRef = useRef<CinemaAudioEngine | null>(null);
   const nativeShareRef = useRef<NativeShare | null>(null);
   const decodedScreenRef = useRef<DecodedScreen | null>(null);
+  const remoteScreenTrackRef = useRef<RemoteTrack | null>(null);
   const sharerRef = useRef(screenSharerIdentity);
   sharerRef.current = screenSharerIdentity;
   const [screenNotice, setScreenNotice] = useState('');
@@ -136,9 +141,12 @@ export function useVoiceAndScreen({
   const screenMixerRef = useRef<ScreenShareAudioMixer | null>(null);
 
   const [connected, setConnected] = useState(false);
-  const [connectionError, setConnectionError] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
+  const retryConnection = () => setConnectionAttempt((attempt) => attempt + 1);
   const voiceInput = useVoiceInput(roomRef, connected);
   const resetVoiceInput = voiceInput.reset;
+  const suspendVoiceInput = voiceInput.suspend;
   const voiceOutputId = useRef(voiceInput.settings.output);
   voiceOutputId.current = voiceInput.settings.output;
   const [outputError, setOutputError] = useState('');
@@ -223,6 +231,7 @@ export function useVoiceAndScreen({
   } | null>(null);
 
   const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
+  const [mediaParticipants, setMediaParticipants] = useState<string[]>([]);
   const [isSomeoneSpeaking, setIsSomeoneSpeaking] = useState(false);
   const [memberVolumes, setMemberVolumes] = useState<Record<string, number>>({});
 
@@ -448,7 +457,7 @@ export function useVoiceAndScreen({
 
   useEffect(() => {
     if (!livekitUrl || !livekitToken) return;
-    setConnectionError(false);
+    setConnectionError('');
 
     let cancelled = false;
     let e2eeWorker: Worker | null = null;
@@ -502,47 +511,63 @@ export function useVoiceAndScreen({
       } else if (pub.source === Track.Source.ScreenShare && track.kind === Track.Kind.Video) {
         if (participant.identity === sharerRef.current) decodedScreenRef.current = null;
         if (screenVideoRef.current) {
-          screenVideoRef.current.muted = true;
-          screenVideoRef.current.autoplay = true;
-          screenVideoRef.current.playsInline = true;
-          track.attach(screenVideoRef.current);
-          screenVideoRef.current.play().catch(() => {});
+          const video = screenVideoRef.current;
+          if (remoteScreenTrackRef.current !== track) remoteScreenTrackRef.current?.detach(video);
+          remoteScreenTrackRef.current = track;
+          video.muted = true;
+          video.autoplay = true;
+          video.playsInline = true;
+          if (!track.attachedElements.includes(video)) track.attach(video);
+          video.play().catch(() => {});
         }
       } else if (pub.source === Track.Source.ScreenShareAudio && track.kind === Track.Kind.Audio) {
         attachScreenAudioTrack(participant.identity, track);
       }
     };
 
-    room.on(RoomEvent.Connected, () => {
-      if (cancelled) return;
-      setConnected(true);
-      setConnectionError(false);
+    const reportMediaParticipants = () => {
+      if (!cancelled) setMediaParticipants([...room.remoteParticipants.keys()]);
+    };
+    room.on(RoomEvent.ParticipantConnected, reportMediaParticipants);
+    room.on(RoomEvent.ParticipantDisconnected, reportMediaParticipants);
+
+    const restoreSubscriptions = () => {
+      reportMediaParticipants();
       // 迟到进房 / 重连兜底：扫描房间里已存在且已订阅的远端轨道，防止漏挂投屏画面或语音
       for (const participant of room.remoteParticipants.values()) {
         for (const pub of participant.trackPublications.values()) {
-
           if (pub.isSubscribed && pub.track) {
             handleSubscribedTrack(pub.track, pub, participant);
           }
         }
       }
+      if (audioCtxRef.current) ensureAudioContext();
+    };
+
+    room.on(RoomEvent.Connected, () => {
+      if (cancelled) return;
+      setConnected(true);
+      setConnectionError('');
+      restoreSubscriptions();
     });
     room.on(RoomEvent.Reconnecting, () => {
       if (cancelled) return;
       setConnected(false);
-      setConnectionError(false);
-      resetVoiceInput();
+      setConnectionError('');
+      suspendVoiceInput();
     });
     room.on(RoomEvent.Reconnected, () => {
       if (cancelled) return;
       setConnected(true);
-      setConnectionError(false);
+      setConnectionError('');
+      restoreSubscriptions();
     });
     room.on(RoomEvent.Disconnected, () => {
       if (cancelled) return;
       void closeNativeShare();
       setConnected(false);
-      setConnectionError(true);
+      setConnectionError('实时音视频连接已断开');
+      setMediaParticipants([]);
       setLocalPreview(null);
       setE2eeMediaActive(false);
       resetVoiceInput();
@@ -584,7 +609,8 @@ export function useVoiceAndScreen({
             disposeVoice(pipe);
             remoteAudioMap.current.delete(participant.identity);
           }
-        } else if (pub.source === Track.Source.ScreenShare) {
+        } else if (pub.source === Track.Source.ScreenShare && remoteScreenTrackRef.current === track) {
+          remoteScreenTrackRef.current = null;
           if (screenVideoRef.current) {
             screenVideoRef.current.srcObject = null;
           }
@@ -626,7 +652,12 @@ export function useVoiceAndScreen({
         }
       } catch (err) {
         if (!cancelled) {
-          setConnectionError(true);
+          const detail = err instanceof Error ? err.message : '';
+          const media = /could not establish pc connection/i.test(detail);
+          const signal = err instanceof ConnectionError &&
+            (err.reason === ConnectionErrorReason.ServerUnreachable || err.reason === ConnectionErrorReason.WebSocket);
+          setConnectionError(media ? '已连接信令，实时音视频通道未建立' :
+            signal ? '无法连接实时音视频服务' : '实时音视频连接失败');
           console.error('LiveKit 音视频连接失败:', err);
         }
       }
@@ -636,7 +667,10 @@ export function useVoiceAndScreen({
       cancelled = true;
       resetVoiceInput();
       setConnected(false);
+      setMediaParticipants([]);
       stopReceiving();
+      if (remoteScreenTrackRef.current && screenVideoRef.current) remoteScreenTrackRef.current.detach(screenVideoRef.current);
+      remoteScreenTrackRef.current = null;
       void closeNativeShare();
       for (const pipe of remoteAudioMap.current.values()) {
         disposeVoice(pipe);
@@ -670,6 +704,7 @@ export function useVoiceAndScreen({
   }, [
     livekitUrl,
     livekitToken,
+    connectionAttempt,
     e2eePassphrase,
     e2eeRequired,
     cleanupScreenMixer,
@@ -677,7 +712,9 @@ export function useVoiceAndScreen({
     attachRemoteMicTrack,
     attachScreenAudioTrack,
     detachScreenAudioTrack,
+    ensureAudioContext,
     resetVoiceInput,
+    suspendVoiceInput,
     screenVideoRef,
   ]);
 
@@ -690,12 +727,13 @@ export function useVoiceAndScreen({
     ): Promise<{ ok: boolean; error?: string; notice?: string }> => {
       const room = roomRef.current;
       if (!room || !connected) {
-        return { ok: false, error: 'LiveKit 音视频引擎未连接，请确认服务器已开启 LiveKit (端口 7880)' };
+        return { ok: false, error: '实时音视频尚未连接，请在语音分栏查看连接状态' };
       }
 
       const e2eeOn = Boolean(e2eePassphrase);
       const codecCaps = await probeVideoCodecCapabilities(e2eeOn);
-      const codecPlan = resolvePublishVideoCodec(config.videoCodec || 'h264', codecCaps, e2eeOn);
+      const hasWanViewer = membersRef.current.some((member) => member.userId !== myUserIdRef.current && !member.isLan);
+      const codecPlan = resolvePublishVideoCodec(config.videoCodec || 'h264', codecCaps, e2eeOn, publicRoom || hasWanViewer);
 
       let newStream: MediaStream | null = null;
       let replacedOldTracks = false;
@@ -1016,7 +1054,7 @@ export function useVoiceAndScreen({
         };
       }
     },
-    [connected, e2eePassphrase, livekitUrl, livekitToken, closeNativeShare, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
+    [connected, e2eePassphrase, publicRoom, livekitUrl, livekitToken, closeNativeShare, releaseCurrentLocalScreenTracks, screenVideoRef, stopScreenShare]
   );
 
   useEffect(() => { if (!screenSharerIdentity) setScreenNotice(''); }, [screenSharerIdentity, livekitToken]);
@@ -1057,6 +1095,7 @@ export function useVoiceAndScreen({
   return {
     connected,
     connectionError,
+    retryConnection,
     e2eeMediaActive,
     e2eeError,
     ...voiceInput,
@@ -1073,6 +1112,7 @@ export function useVoiceAndScreen({
     screenCaptureInfo,
     denoiseStatus: voiceInput.status,
     activeSpeakers,
+    mediaParticipants,
     isSomeoneSpeaking: audibleSpeaker,
     memberVolumes,
     setIndividualVolume,

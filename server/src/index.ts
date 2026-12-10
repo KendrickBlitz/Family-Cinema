@@ -24,6 +24,7 @@ import type {
   ApprovedSession,
   FanAvatar,
   NasWanProfile,
+  RoomStateSnapshot,
   ScreenTransformConfig,
   SecondaryAudioStream,
   SoundCategory,
@@ -803,6 +804,7 @@ async function main() {
         referer?: string;
         targetLiveLatencySec?: number;
         encryptedMediaEnvelope?: string | null;
+        identities?: RoomStateSnapshot['identities'];
       }) => {
         if (session.role !== 'host') return;
         if (CLOUD_FORCE_E2EE && !payload?.encryptedMediaEnvelope) {

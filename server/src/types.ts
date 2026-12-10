@@ -119,6 +119,13 @@ export interface RoomStateSnapshot {
   referer?: string;
   // 零知识端到端加密信封：开启 E2EE 时 streamUrl/streamTitle/referer/secondaryStream 在服务端均为空或占位符，真实内容仅存于此 AES-256-GCM 密文中
   encryptedMediaEnvelope?: string | null;
+  identities?: Partial<Record<'primary' | 'secondary', {
+    originalUrl: string;
+    platformKey?: string;
+    roomId?: string | null;
+    isLive: boolean;
+    protocol: string;
+  }>>;
   nasMovie: ActiveNasMovieState | null;
   secondaryStream: SecondaryAudioStream | null;
   screenTransform: ScreenTransformConfig;

@@ -9,6 +9,7 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("SyncStage3D.PlatformLogin");
+const WM_FINISH_LOGIN: u32 = WM_APP + 1;
 type Completion = Box<dyn FnOnce(Result<Value>)>;
 
 struct Login {
@@ -16,6 +17,7 @@ struct Login {
     controller: Option<ICoreWebView2Controller>,
     complete: Completion,
     closing: bool,
+    result: Option<Result<Value>>,
 }
 
 thread_local! {
@@ -71,6 +73,7 @@ pub(super) fn open_platform_login(
                 controller: None,
                 complete,
                 closing: false,
+                result: None,
             },
         )
     });
@@ -88,7 +91,7 @@ pub(super) fn open_platform_login(
                         create_controller(hwnd, env.context("Missing login WebView2 environment")?)
                     });
                     if let Err(error) = result {
-                        finish(hwnd, Err(error));
+                        finish_after_callback(hwnd, Err(error));
                     }
                 }
                 Ok(())
@@ -131,7 +134,7 @@ fn create_controller(hwnd: HWND, env: ICoreWebView2Environment) -> Result<()> {
                         )
                     });
                     if let Err(error) = result {
-                        finish(hwnd, Err(error));
+                        finish_after_callback(hwnd, Err(error));
                     }
                     Ok(())
                 },
@@ -217,12 +220,28 @@ fn collect(hwnd: HWND, platform: Platform, controller: ICoreWebView2Controller) 
                         cookies::save(platform, &Value::Array(entries))
                     }
                 });
-                finish(hwnd, result);
+                finish_after_callback(hwnd, result);
             }
             Ok(())
         })))?;
     }
     Ok(())
+}
+
+fn finish_after_callback(hwnd: HWND, result: Result<Value>) {
+    let queued = WINDOWS.with(|windows| {
+        let mut windows = windows.borrow_mut();
+        if let Some(login) = windows.get_mut(&(hwnd.0 as usize)) {
+            login.result = Some(result);
+            true
+        } else {
+            false
+        }
+    });
+    if queued {
+        // Closing the controller in its own WebView2 callback can invalidate the callback.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_FINISH_LOGIN, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 fn finish(hwnd: HWND, result: Result<Value>) {
@@ -246,6 +265,17 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_FINISH_LOGIN => {
+            let result = WINDOWS.with(|windows| {
+                windows
+                    .borrow_mut()
+                    .get_mut(&(hwnd.0 as usize))
+                    .and_then(|login| login.result.take())
+            });
+            if let Some(result) = result {
+                finish(hwnd, result);
+            }
+        }
         WM_CLOSE => {
             let target = WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();

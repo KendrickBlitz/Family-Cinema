@@ -217,6 +217,7 @@ impl LocalManager {
                 .with_context(|| format!("无法监听端口 {}", cfg.port))?;
             let settings = server::Settings {
                 port: cfg.port,
+                public_mode: cfg.public_mode,
                 deploy_mode: cfg.deploy_mode.clone(),
                 host_password: cfg.host_password.clone(),
                 jwt_secret: cfg.jwt_secret.clone(),
@@ -415,14 +416,31 @@ fn builtin_assets() -> Option<PathBuf> {
 }
 
 fn livekit_yaml(cfg: &Config, public_ip: &str, turn: &str) -> String {
+    let room_turn = cfg.public_mode && cfg.port != server::LIVEKIT_TURN_TCP_PORT;
     let mut yaml = String::from(
         "port: 7880\nbind_addresses: [\"\"]\nrtc:\n  udp_port: 7882\n  tcp_port: 7881\n",
     );
     if !public_ip.is_empty() {
         yaml.push_str(&format!("  node_ip: {}\n", json!(public_ip)));
     }
+    if room_turn {
+        // The embedded TURN server and the SFU share a host, so relayed
+        // media can reach an internal ICE candidate without NAT loopback.
+        yaml.push_str("  advertise_internal_ip: true\n");
+    }
     yaml.push_str("  use_external_ip: false\n  enable_loopback_candidate: true\n  congestion_control:\n    enabled: true\n");
-    if !public_ip.is_empty() {
+    if room_turn {
+        let udp_port = if public_ip.is_empty() { 0 } else { 3478 };
+        let mut hosts = config::lan_ips();
+        hosts.push(Ipv4Addr::LOCALHOST);
+        hosts.sort_unstable();
+        hosts.dedup();
+        let local: Vec<_> = hosts.iter().map(|host| format!("{host}/32")).collect();
+        yaml.push_str(&format!(
+            "turn:\n  enabled: true\n  domain: {}\n  udp_port: {udp_port}\n  tls_port: {}\n  external_tls: true\n  bind_addresses: [\"0.0.0.0\"]\n  allow_restricted_peer_cidrs: {}\n",
+            json!(server::LIVEKIT_TURN_SIGNAL_DOMAIN), server::LIVEKIT_TURN_TCP_PORT, json!(local),
+        ));
+    } else if !public_ip.is_empty() {
         yaml.push_str(&format!(
             "turn:\n  enabled: true\n  domain: {}\n  udp_port: 3478\n",
             json!(turn)
@@ -579,19 +597,24 @@ mod tests {
 
     #[test]
     fn livekit_public_config_advertises_node_and_turn() -> Result<()> {
-        let cfg: Config = serde_json::from_value(json!({
+        let mut cfg: Config = serde_json::from_value(json!({
             "port": 3001, "hostPassword": "host", "moviesDir": "", "deployMode": "home_hybrid",
             "publicMode": true, "customPublicHost": "https://room.example:8443/path",
             "dataDir": "", "jwtSecret": "jwt", "livekitApiKey": "APItest", "livekitApiSecret": "secret",
         }))?;
         let domain = config::public_host(&cfg.custom_public_host).unwrap();
+        cfg.public_mode = false;
         let lan = livekit_yaml(&cfg, "", &domain);
         assert!(!lan.contains("node_ip:") && !lan.contains("turn:"));
+        cfg.public_mode = true;
         let public = livekit_yaml(&cfg, "203.0.113.42", &domain);
         assert!(public.contains("node_ip: \"203.0.113.42\""));
         assert!(
-            public.contains("turn:\n  enabled: true\n  domain: \"room.example\"\n  udp_port: 3478")
+            public.contains("domain: \"syncstage.invalid\"\n  udp_port: 3478\n  tls_port: 3478")
         );
+        assert!(public.contains("advertise_internal_ip: true"));
+        let no_ip = livekit_yaml(&cfg, "", &domain);
+        assert!(no_ip.contains("udp_port: 0\n  tls_port: 3478"));
         assert_ne!(public, livekit_yaml(&cfg, "203.0.113.43", &domain));
         Ok(())
     }

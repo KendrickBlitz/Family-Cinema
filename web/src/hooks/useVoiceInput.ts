@@ -56,13 +56,17 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
     setPtt(false);
   }, [setPtt]);
 
-  const reset = useCallback(() => {
+  const suspend = useCallback(() => {
     connectedRef.current = false;
     silence();
     setPtt(false);
+  }, [setPtt, silence]);
+
+  const reset = useCallback(() => {
+    suspend();
     setMicActive(false);
     stopTest();
-  }, [setMicActive, setPtt, silence, stopTest]);
+  }, [setMicActive, stopTest, suspend]);
 
   const needsCapture = !captureFailed && (testing || (connected && !deafened &&
     (settings.mode === 'ptt' || manual || held)));
@@ -224,7 +228,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
 
   return {
     settings, updateSettings, denoiseMode, switchDenoiseMode, status, level, detectorLevel, denoiseLevels, testing, graph,
-    micEnabled, manual, held, deafened, captureFailed, reset, silence, setPtt, setMicActive,
+    micEnabled, manual, held, deafened, captureFailed, reset, suspend, silence, setPtt, setMicActive,
     toggleMic: () => setMicActive(!manualRef.current), toggleDeafen, startTest, stopTest,
     retry: () => setCaptureFailed(false),
   };

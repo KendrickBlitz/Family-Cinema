@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import type {
   EncryptedMediaClearPayload, ResolvedStreamResult, RoomStateSnapshot, StreamIdentity, StreamMode, StreamSlot,
 } from '../types';
 import { encryptJsonPayload } from '../utils/e2eeCrypto';
+import { useViewerStream } from './useViewerStream';
 import {
   currentStreamOption, roomFromUrl, streamIdentity, streamTransport, unwrapProxyUrl, wrapProxyUrl,
 } from '../utils/streamSelection';
@@ -77,6 +78,32 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
     }
   }
 
+  const viewerPrimary = useViewerStream(!host && directRoom?.streamUrl ? identities.primary : undefined, sessionId);
+  const viewerSecondary = useViewerStream(!host && directRoom?.secondaryStream?.streamUrl ? identities.secondary : undefined, sessionId);
+  const viewPrimary = viewerPrimary.option;
+  const viewSecondary = viewerSecondary.option;
+  const primaryReferer = viewerPrimary.result?.referer;
+  const secondaryReferer = viewerSecondary.result?.referer;
+  const playbackRoom = useMemo(() => {
+    if (!directRoom || (!viewPrimary && !viewSecondary)) return roomState;
+    return {
+      ...directRoom,
+      ...(viewPrimary && {
+        streamUrl: viewPrimary.url,
+        primaryAudioUrl: viewPrimary.audioUrl || '',
+        referer: viewPrimary.referer || primaryReferer || directRoom.referer,
+      }),
+      ...(viewSecondary && directRoom.secondaryStream && {
+        secondaryStream: {
+          ...directRoom.secondaryStream, streamUrl: viewSecondary.url,
+          referer: viewSecondary.referer || secondaryReferer || directRoom.secondaryStream.referer,
+        },
+      }),
+    };
+  }, [roomState, directRoom, viewPrimary, viewSecondary, primaryReferer, secondaryReferer]);
+  if (viewPrimary && viewerPrimary.result) identities.primary = streamIdentity(viewerPrimary.result, viewPrimary);
+  if (viewSecondary && viewerSecondary.result) identities.secondary = streamIdentity(viewerSecondary.result, viewSecondary);
+
   const schedule = (work: (connection: Socket) => Promise<void>) => {
     const operation = queue.current.then(async () => {
       if (!(socket?.connected && host && socket === latest.current.socket && sessionId === latest.current.sessionId)) {
@@ -107,6 +134,7 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
         primaryAudioUrl: encryptedMediaEnvelope ? '' : clear.primaryAudioUrl || '',
         streamTitle: encryptedMediaEnvelope ? '' : clear.streamTitle,
         referer: encryptedMediaEnvelope ? '' : clear.referer,
+        identities: encryptedMediaEnvelope ? undefined : clear.identities,
         mode, targetLiveLatencySec: latency, encryptedMediaEnvelope,
       });
       if (stopping) {
@@ -163,6 +191,10 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
   });
 
   const select = (slot: StreamSlot, id: string, automatic = false) => {
+    if (!host) {
+      (slot === 'primary' ? viewerPrimary : viewerSecondary).select(id);
+      return Promise.resolve(true);
+    }
     const result = resolved[slot];
     const option = result?.options.find((item) => item.id === id);
     if (!result || !option) return Promise.resolve(false);
@@ -190,6 +222,9 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
 
   const tryFallback = (slot: StreamSlot, failedUrl: string) => {
     const url = slot === 'primary' ? directRoom?.streamUrl : directRoom?.secondaryStream?.streamUrl;
+    if (!host) {
+      return (slot === 'primary' ? viewerPrimary : viewerSecondary).tryFallback(failedUrl, url || '');
+    }
     const result = resolved[slot];
     const failed = slot === 'primary' ? primary : secondary;
     if (!host || !socket?.connected || directUrl === stoppedUrl.current || failedUrl !== url || !result || !failed) return false;
@@ -206,5 +241,16 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
     return true;
   };
 
-  return { resolved, identities, apply, stop, patch, select, tryFallback, resetFallback };
+  const recover = () => {
+    resetFallback();
+    if (!host) {
+      viewerPrimary.refresh();
+      viewerSecondary.refresh();
+    }
+  };
+
+  return {
+    playbackRoom, resolved: host ? resolved : { primary: viewerPrimary.result, secondary: viewerSecondary.result },
+    identities, apply, stop, patch, select, tryFallback, resetFallback: recover,
+  };
 }

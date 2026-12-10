@@ -1,8 +1,36 @@
 import { useEffect, useState } from 'react';
+import { Loader2, LogIn } from 'lucide-react';
 import type { PlatformKey, PlatformLoginStatus } from '../types';
 import { PLATFORM_LABELS } from '../utils/streamSelection';
 
 export type PlatformSelection = PlatformKey | '';
+
+export function BilibiliLoginButton({ onNotify }: { onNotify: (message: string) => void }) {
+  const openLogin = window.syncstageDesktop?.openPlatformLogin;
+  const [opening, setOpening] = useState(false);
+  if (!openLogin) return null;
+
+  return (
+    <button type="button" disabled={opening}
+      title="打开 B 站登录窗口，登录完成后关闭窗口以保存"
+      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 disabled:opacity-60"
+      onClick={async () => {
+        setOpening(true);
+        try {
+          const result = await openLogin('bilibili');
+          if (!result.ok) throw new Error('Unable to open Bilibili login');
+          onNotify(result.loggedIn ? 'B 站凭据已保存到本机' : '已关闭 B 站登录窗口，本次未保存凭据');
+        } catch {
+          onNotify('B 站登录操作失败，请重试');
+        } finally {
+          setOpening(false);
+        }
+      }}>
+      {opening ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <LogIn className="h-3.5 w-3.5" aria-hidden="true" />}
+      {opening ? 'B 站登录中…' : '登录 B 站'}
+    </button>
+  );
+}
 
 export function PlatformSelector({ value, onChange }: {
   value: PlatformSelection;

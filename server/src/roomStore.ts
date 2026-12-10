@@ -360,6 +360,7 @@ export class TheaterRoomStore {
     referer?: string;
     targetLiveLatencySec?: number;
     encryptedMediaEnvelope?: string | null;
+    identities?: RoomStateSnapshot['identities'];
   }) {
     const isEncrypted = Boolean(payload.encryptedMediaEnvelope);
     this.state = {
@@ -376,6 +377,7 @@ export class TheaterRoomStore {
       mode: payload.mode,
       referer: isEncrypted ? '' : payload.referer?.trim() || '',
       encryptedMediaEnvelope: payload.encryptedMediaEnvelope || null,
+      identities: isEncrypted ? undefined : payload.identities,
       isPlaying: true,
       baseMediaTime: 0,
       baseServerTime: Date.now(),
@@ -393,6 +395,7 @@ export class TheaterRoomStore {
       screenSharerName: null,
       nasMovie: movie,
       encryptedMediaEnvelope: null,
+      identities: undefined,
       streamUrl: `/api/nas/stream/${movie.ticket}`,
       primaryAudioUrl: '',
       streamTitle: `🗄️ NAS: ${movie.filename}`,

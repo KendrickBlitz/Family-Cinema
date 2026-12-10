@@ -47,6 +47,7 @@ impl RoomStore {
             drift_dirty: false,
             state: RoomSnapshot {
                 deploy_mode: deploy_mode.into(),
+                public_mode: false,
                 e2ee_required,
                 home_upload_limit_mbps: limit,
                 wan_egress_mbps: 0.,
@@ -60,6 +61,7 @@ impl RoomStore {
                 mode: "live".into(),
                 referer: String::new(),
                 encrypted_media_envelope: None,
+                identities: None,
                 nas_movie: None,
                 secondary_stream: Value::Null,
                 screen_transform: json!({"aspectMode":"contain","cropTop":0,"cropBottom":0,"cropLeft":0,"cropRight":0}),
@@ -323,6 +325,8 @@ impl RoomStore {
             (_, other) => other.into(),
         };
         self.state.encrypted_media_envelope = encrypted.then(|| envelope.into());
+        self.state.identities = (!encrypted && payload["identities"].is_object())
+            .then(|| payload["identities"].clone());
         self.state.mode = nonempty(&payload["mode"], "live").into();
         self.state.target_live_latency_sec = number(
             &payload["targetLiveLatencySec"],
@@ -336,6 +340,7 @@ impl RoomStore {
         self.state.stream_title = format!("🗄️ NAS: {}", movie.filename);
         self.state.nas_movie = Some(movie);
         self.state.encrypted_media_envelope = None;
+        self.state.identities = None;
         self.state.primary_audio_url.clear();
         self.state.referer.clear();
         self.state.mode = "vod".into();
@@ -495,8 +500,12 @@ mod tests {
     #[test]
     fn encrypted_stream_masks_plaintext_and_drift_is_edge_triggered() {
         let mut store = RoomStore::new("cloud", true, 30., 60);
-        store.direct(&json!({"mode":"vod","streamUrl":"secret","encryptedMediaEnvelope":"cipher"}));
+        let identities = json!({"primary":{"originalUrl":"https://www.douyu.com/6657"}});
+        store.direct(&json!({"mode":"live","identities":identities}));
+        assert_eq!(store.state.identities.as_ref(), Some(&identities));
+        store.direct(&json!({"mode":"vod","streamUrl":"secret","identities":identities,"encryptedMediaEnvelope":"cipher"}));
         assert!(store.state.stream_url.is_empty());
+        assert!(store.state.identities.is_none());
         assert_eq!(
             store.state.encrypted_media_envelope.as_deref(),
             Some("cipher")

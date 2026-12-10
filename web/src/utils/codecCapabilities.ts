@@ -156,13 +156,15 @@ async function probeVideoCodecCapabilitiesUncached(
 export function resolvePublishVideoCodec(
   requested: ScreenShareVideoCodec,
   caps: CodecCapabilityMap,
-  e2eeActive: boolean
+  e2eeActive: boolean,
+  preferCompatible = false,
 ): {
   primary: VideoCodec;
   backup: BackupVideoCodec;
   fallbackNotice?: string;
 } {
   if (requested === 'auto') {
+    if (preferCompatible) return { primary: 'h264', backup: 'vp8' };
     // 仅当本机既支持 H.265 硬编又支持 H.265 接收（避免 WebView2 本机预览触发回退重连）时默认选 H.265，否则直连 H.264 秒开
     if (caps.h265.selectable && caps.h265.hardwareEncode && (caps.h265.nativeEncode ? caps.h265.webcodecsDecode : caps.h265.webrtcRecv)) {
       return { primary: 'h265', backup: 'h264' };

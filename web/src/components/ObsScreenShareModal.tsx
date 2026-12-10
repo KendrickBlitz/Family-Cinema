@@ -520,7 +520,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                   AV1（极省流 40% · 需40系/Arc硬编）{codecCaps ? ` · ${codecCaps.av1.badge}` : ''}
                 </option>
                 <option value="auto">
-                  自动优选（有 H.265 硬编则用 H.265，否则 H.264）
+                  自动优选（公网优先 H.264，局域网优先硬编）
                 </option>
                 <option value="vp9" disabled={Boolean(codecCaps && !codecCaps.vp9.selectable)}>
                   VP9（备用开源编码）{codecCaps ? ` · ${codecCaps.vp9.badge}` : ''}
@@ -529,7 +529,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               <p className="text-[10px] text-zinc-400 leading-relaxed">
                 {codecCaps && videoCodec !== 'auto'
                   ? codecCaps[videoCodec].note
-                  : '优先使用本机报告为高能效的 H.265，否则使用 H.264。观众无法播放时可切换至 H.264。'}
+                  : '公网房优先使用兼容性更好的 H.264。局域网可在设备支持时自动使用 H.265 硬编。'}
               </p>
             </div>
           </div>
