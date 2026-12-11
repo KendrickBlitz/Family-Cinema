@@ -151,8 +151,19 @@ pub async fn start(dist: PathBuf) -> Result<Loopback> {
         .route("/__internal/referer", post(set_rule))
         .fallback_service(ServeDir::new(dist))
         .layer(DefaultBodyLimit::max(32 * 1024))
-        .layer(middleware::from_fn(move |req, next| {
-            check_host(ui_host.clone(), req, next)
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let host = ui_host.clone();
+            async move {
+                let entry_page = matches!(req.uri().path(), "/" | "/index.html");
+                let mut response = check_host(host, req, next).await;
+                if entry_page {
+                    // Updates replace web-dist, including the filenames referenced by the entry page.
+                    response
+                        .headers_mut()
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                response
+            }
         }))
         .with_state(app.clone());
     let media_app = Router::new()
@@ -715,6 +726,34 @@ pub(crate) fn rewrite_playlist(input: &str, rewrite: impl Fn(&str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desktop_entry_page_disables_caching() -> Result<()> {
+        let dist = tempfile::tempdir()?;
+        std::fs::write(
+            dist.path().join("index.html"),
+            "<script src=\"/app.js\"></script>",
+        )?;
+        std::fs::write(dist.path().join("app.js"), "console.log('app')")?;
+        let app = start(dist.path().into()).await?;
+        for path in ["/", "/index.html", "/?v=5.0.5"] {
+            let response = app
+                .client
+                .get(format!("{}{path}", app.origin))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        }
+        let script = app
+            .client
+            .get(format!("{}/app.js", app.origin))
+            .send()
+            .await?;
+        assert_eq!(script.status(), StatusCode::OK);
+        assert!(!script.headers().contains_key(CACHE_CONTROL));
+        Ok(())
+    }
 
     #[test]
     fn referer_rules_match_domain_labels_and_evict_the_least_recently_used() {

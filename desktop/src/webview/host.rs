@@ -612,7 +612,12 @@ pub fn run(
                 danmaku: Default::default(),
             })))
         });
-        view.Navigate(&HSTRING::from(format!("{}/", app.origin)))?;
+        // Older versions may have already cached the unversioned entry page.
+        view.Navigate(&HSTRING::from(format!(
+            "{}/?v={}",
+            app.origin,
+            env!("CARGO_PKG_VERSION")
+        )))?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         let mut message = MSG::default();
         loop {
