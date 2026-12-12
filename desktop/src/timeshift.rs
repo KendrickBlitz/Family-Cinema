@@ -58,7 +58,8 @@ impl Tag {
                 Some(0)
             }
             (9, [flags, 0, ..]) if matches!(flags & 15, 7 | 12) => Some(1),
-            (9, [flags, 0, ..]) if flags & 0x80 != 0 => Some(1),
+            // Enhanced-RTMP/FLV (IsExHeader = 0x80): low 4 bits == 0 indicates PacketTypeSequenceStart (bytes 1..5 are FourCC)
+            (9, [flags, ..]) if flags & 0x80 != 0 && (flags & 15) == 0 => Some(1),
             (8, [flags, 0, ..]) if flags >> 4 == 10 => Some(2),
             _ => None,
         }
@@ -146,16 +147,21 @@ impl Ring {
 
     fn push(&mut self, mut tag: Tag) -> bool {
         let raw = tag.timestamp();
-        if let Some(previous) = self.last_raw {
-            let step = raw.wrapping_sub(previous) as i32;
-            if step >= 0 {
-                self.latest += step as u64;
-            }
-            if step >= 0 || step < -1000 {
+        // 直播 CDN 常在流中途重新插入 timestamp=0 的 onMetaData 或编码头，切勿覆盖 last_raw 引发时间轴暴跳
+        let is_midstream_zero_config =
+            raw == 0 && self.latest > 0 && (tag.bytes[0] == 18 || tag.config().is_some());
+        if !is_midstream_zero_config {
+            if let Some(previous) = self.last_raw {
+                let step = raw.wrapping_sub(previous) as i32;
+                if step >= 0 {
+                    self.latest += step as u64;
+                }
+                if step >= 0 || step < -1000 {
+                    self.last_raw = Some(raw);
+                }
+            } else {
                 self.last_raw = Some(raw);
             }
-        } else {
-            self.last_raw = Some(raw);
         }
         tag.time = self.latest;
         self.bytes += tag.cost();
@@ -431,5 +437,24 @@ mod tests {
         ring.push(tag(8, 3, &[0xaf, 1]));
         assert_eq!(ring.latest, 5);
         assert_eq!(ring.anchor(0), Some(5));
+    }
+
+    #[test]
+    fn preserves_enhanced_rtmp_headers_and_ignores_midstream_zero_metadata_timestamps() {
+        let mut ring = Ring::new(true);
+        ring.push(tag(18, 0, b"\x02\x00\x0aonMetaData"));
+        // Enhanced-RTMP HEVC sequence start (IsExHeader=1, FrameType=1 keyframe, PacketType=0)
+        ring.push(tag(9, 0, &[0x90, b'h', b'v', b'c', b'1', 0x01]));
+        ring.push(tag(9, 1000, &[0x91, b'h', b'v', b'c', b'1', 0x02]));
+        // Mid-stream script metadata tag arriving with timestamp=0 must not jump latest or reset wrap tracking.
+        ring.push(tag(18, 0, b"\x02\x00\x0aonMetaData"));
+        // Enhanced-RTMP inter-frame (IsExHeader=1, FrameType=2 inter, PacketType=1 coded frames)
+        ring.push(tag(9, 2000, &[0xa1, b'h', b'v', b'c', b'1', 0x03]));
+        assert_eq!(ring.latest, 2000);
+        assert_eq!(ring.anchor(0), Some(1000));
+        assert_eq!(
+            ring.config[1].as_ref().unwrap().payload(),
+            &[0x90, b'h', b'v', b'c', b'1', 0x01]
+        );
     }
 }

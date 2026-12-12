@@ -564,12 +564,21 @@ pub fn run(
                     && trusted(&com_string(|p| args.Source(p))?, &origin)
                 {
                     let raw = com_string(|p| args.WebMessageAsJson(p))?;
-                    if raw.len() <= 256 * 1024
+                    if raw.len() <= 768 * 1024
                         && let Ok(call) = serde_json::from_str::<super::bridge::Call>(&raw)
-                        && (raw.len() <= 64 * 1024 || call.method == "savePlatformCookie")
                         && let Some(view) = sender
                     {
-                        if let Some(result) = capture.borrow_mut().handle(
+                        let limit = match call.method.as_str() {
+                            "ocrHudImage" => 768 * 1024,
+                            "savePlatformCookie" => 256 * 1024,
+                            _ => 64 * 1024,
+                        };
+                        if raw.len() > limit {
+                            calls.send(Event::Reply(super::bridge::reply(
+                                call.id,
+                                Err(anyhow::anyhow!("Desktop message too large")),
+                            )));
+                        } else if let Some(result) = capture.borrow_mut().handle(
                             &view,
                             &calls,
                             &call.method,

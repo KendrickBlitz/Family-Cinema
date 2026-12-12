@@ -75,6 +75,7 @@ export async function recordVoicePreview(
       }
     });
   } finally {
+    try { recorder.port.postMessage('stop'); } catch {}
     if (beforeConnected) before.disconnect(stereo);
     if (afterConnected) after.disconnect(stereo);
     stereo.disconnect();

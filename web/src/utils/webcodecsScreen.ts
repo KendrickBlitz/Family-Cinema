@@ -73,9 +73,10 @@ export class ScreenDecoder {
       this.height = frame.height;
       const ctx = this.surface.canvas.getContext('2d', { alpha: false });
       if (!ctx) throw Error('Canvas context unavailable');
-      this.decoder = new VideoDecoder({
+      const instance = new VideoDecoder({
         output: (picture) => {
           try {
+            if (this.decoder !== instance) return;
             const c = this.surface.canvas;
             if (c.width !== picture.displayWidth || c.height !== picture.displayHeight) {
               c.width = picture.displayWidth;
@@ -89,11 +90,13 @@ export class ScreenDecoder {
           }
         },
         error: () => {
+          if (this.decoder !== instance) return;
           this.reset();
           this.recover();
         },
       });
-      this.decoder.configure({
+      this.decoder = instance;
+      instance.configure({
         ...config(codec),
         codedWidth: frame.width,
         codedHeight: frame.height,

@@ -94,10 +94,17 @@ export function SecondaryPipOverlay({
     } else {
       schedule({
         ...placement,
-        freeX: clamp((drag.left + event.clientX - drag.x) / Math.max(1, travelX), 0, 1),
-        freeY: clamp((drag.top + event.clientY - drag.y) / Math.max(1, travelY), 0, 1),
+        freeX: travelX > 0 ? clamp((drag.left + event.clientX - drag.x) / travelX, 0, 1) : 0,
+        freeY: travelY > 0 ? clamp((drag.top + event.clientY - drag.y) / travelY, 0, 1) : 0,
       });
     }
+  };
+  const cancelDrag = (event: PointerEvent<HTMLElement>) => {
+    if (gesture.current?.id !== event.pointerId) return;
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+    gesture.current = latest.current = null;
+    setPreview(null);
   };
   const stop = (event: PointerEvent<HTMLElement>) => {
     if (gesture.current?.id !== event.pointerId) return;
@@ -114,7 +121,7 @@ export function SecondaryPipOverlay({
       className="group absolute z-20 overflow-hidden rounded-xl border border-amber-500/70 bg-black shadow-2xl">
       <div className="flex items-center bg-zinc-950 text-[10px] text-amber-200">
         <div className="min-w-0 flex-1 cursor-move touch-none select-none truncate px-2 py-1"
-          onPointerDown={(event) => start(event, 'move')} onPointerMove={move} onLostPointerCapture={stop}>
+          onPointerDown={(event) => start(event, 'move')} onPointerMove={move} onPointerCancel={cancelDrag} onLostPointerCapture={stop}>
           {secondaryStream.streamTitle || '副路解说小窗'}
         </div>
         <span className="px-1 font-mono text-zinc-400">{secondaryStream.offsetSec > 0 ? '+' : ''}{secondaryStream.offsetSec}s</span>
@@ -127,7 +134,7 @@ export function SecondaryPipOverlay({
           className="rounded bg-zinc-950/90 px-2 py-1 text-[10px] hover:bg-zinc-800">重置到角落</button>
       </div>
       <span aria-hidden="true" onPointerDown={(event) => start(event, 'resize')}
-        onPointerMove={move} onLostPointerCapture={stop}
+        onPointerMove={move} onPointerCancel={cancelDrag} onLostPointerCapture={stop}
         className="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize touch-none rounded-tl border-l border-t border-amber-400 bg-zinc-950/90" />
     </section>
   );

@@ -218,10 +218,27 @@ fn collect(hwnd: HWND, platform: Platform, controller: ICoreWebView2Controller) 
                         let domain = super::host::com_string(|out| cookie.Domain(out))?;
                         entries.push(json!({"name":name,"value":value,"domain":domain}));
                     }
-                    if platform.key() == "youtube" && !entries.iter().any(|entry|
-                        matches!(entry["name"].as_str(), Some("SID" | "__Secure-1PSID" | "__Secure-3PSID"))
-                        && entry["value"].as_str().is_some_and(|value| !value.is_empty())) {
-                        anyhow::bail!("未确认 YouTube 登录成功，已保留原登录状态");
+                    let has_auth_cookie = |names: &[&str]| {
+                        entries.iter().any(|entry| {
+                            entry["name"]
+                                .as_str()
+                                .is_some_and(|n| names.contains(&n))
+                                && entry["value"]
+                                    .as_str()
+                                    .is_some_and(|value| !value.is_empty())
+                        })
+                    };
+                    let required: &[&str] = match platform.key() {
+                        "youtube" => &["SID", "__Secure-1PSID", "__Secure-3PSID"],
+                        "bilibili" => &["SESSDATA"],
+                        "huya" => &["yyuid", "udb_uid", "u_uid", "udb_passdata"],
+                        "douyu" => &["acf_auth", "acf_ltkid", "acf_uid"],
+                        "douyin" => &["sessionid", "sessionid_ss", "passport_auth_status", "sid_guard"],
+                        "twitch" => &["auth-token"],
+                        _ => &[],
+                    };
+                    if !required.is_empty() && !has_auth_cookie(required) {
+                        anyhow::bail!("未确认 {} 登录成功，已保留原登录状态", platform.key());
                     }
                     if entries.is_empty() {
                         Ok(json!({"ok":true,"platform":platform.key(),"loggedIn":false,"cookieCount":0}))

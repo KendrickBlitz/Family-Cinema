@@ -217,7 +217,12 @@ impl RoomStore {
         let s = self.sessions.iter_mut().find(|s| s.user.user_id == user)?;
         s.user.can_screen_share = s.host() || can_share;
         if !s.user.can_screen_share && self.state.screen_sharer_identity.as_deref() == Some(user) {
-            self.state.source_mode = "direct_stream".into();
+            self.state.source_mode = if self.state.nas_movie.is_some() {
+                "nas_movie"
+            } else {
+                "direct_stream"
+            }
+            .into();
             self.state.screen_sharer_identity = None;
             self.state.screen_sharer_name = None;
         }
@@ -226,6 +231,7 @@ impl RoomStore {
 
     pub fn pick_seat(&mut self, user: &str, seat: f64) -> bool {
         if !(1. ..=21.).contains(&seat)
+            || seat.fract() != 0.0
             || self
                 .sessions
                 .iter()
@@ -481,6 +487,7 @@ mod tests {
             Some(10.)
         );
         assert!(!store.pick_seat(&guest.user.user_id, 11.));
+        assert!(!store.pick_seat(&guest.user.user_id, 12.5));
         assert!(store.pick_seat(&guest.user.user_id, 21.));
         store.unbind(&guest.session_id, second);
         assert_eq!(
@@ -490,6 +497,20 @@ mod tests {
         store.share(&guest.user, true);
         store.set_permission(&guest.user.user_id, false).unwrap();
         assert_eq!(store.state.source_mode, "direct_stream");
+        store.movie(NasMovie {
+            ticket: "t1".into(),
+            filename: "a.mkv".into(),
+            duration_sec: 120.,
+            wan_profile: "original".into(),
+            needs_remux: false,
+            has_subtitle: false,
+            audio_track_index: 0,
+        });
+        store.set_permission(&guest.user.user_id, true).unwrap();
+        store.share(&guest.user, true);
+        assert_eq!(store.state.source_mode, "webrtc_screenshare");
+        store.set_permission(&guest.user.user_id, false).unwrap();
+        assert_eq!(store.state.source_mode, "nas_movie");
         store.unbind(&host.session_id, socket);
         store.unbind(&guest.session_id, second);
         store.prune(now() + 61_000);

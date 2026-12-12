@@ -89,6 +89,7 @@ interface UseVoiceAndScreenParams {
   screenAudioVolume: number;
   spatialAudioEnabled: boolean;
   cinemaAudioEnabled: boolean;
+  hasMediaElements?: boolean;
   autoDucking: boolean;
   levelMeterActive?: boolean;
 }
@@ -110,6 +111,7 @@ export function useVoiceAndScreen({
   screenAudioVolume,
   spatialAudioEnabled,
   cinemaAudioEnabled,
+  hasMediaElements = true,
   autoDucking,
   levelMeterActive = false,
 }: UseVoiceAndScreenParams) {
@@ -447,7 +449,14 @@ export function useVoiceAndScreen({
     } else {
       cinemaEngineRef.current?.setEnabled(false);
     }
-  }, [cinemaAudioEnabled, ensureCinemaEngine, directVideoRef, primaryAudioRef]);
+  }, [cinemaAudioEnabled, hasMediaElements, ensureCinemaEngine, directVideoRef, primaryAudioRef]);
+
+  useEffect(() => {
+    return () => {
+      cinemaEngineRef.current?.dispose();
+      cinemaEngineRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const factor = autoDucking && audibleSpeaker ? 0.35 : 1.0;
@@ -667,8 +676,25 @@ export function useVoiceAndScreen({
       cancelled = true;
       resetVoiceInput();
       setConnected(false);
+      setE2eeMediaActive(false);
+      setIsScreenSharing(false);
+      setScreenCaptureInfo(null);
+      setActiveSpeakers([]);
+      setIsSomeoneSpeaking(false);
       setMediaParticipants([]);
       stopReceiving();
+      if (statsTimerRef.current) {
+        window.clearInterval(statsTimerRef.current);
+        statsTimerRef.current = null;
+      }
+      if (publishedScreenVideoTrackRef.current) {
+        try { publishedScreenVideoTrackRef.current.stop(); } catch {}
+        publishedScreenVideoTrackRef.current = null;
+      }
+      if (publishedScreenAudioTrackRef.current) {
+        try { publishedScreenAudioTrackRef.current.stop(); } catch {}
+        publishedScreenAudioTrackRef.current = null;
+      }
       if (remoteScreenTrackRef.current && screenVideoRef.current) remoteScreenTrackRef.current.detach(screenVideoRef.current);
       remoteScreenTrackRef.current = null;
       void closeNativeShare();
@@ -687,8 +713,9 @@ export function useVoiceAndScreen({
         window.clearTimeout(speakCooldownTimer.current);
         speakCooldownTimer.current = null;
       }
-      cinemaEngineRef.current?.dispose();
-      cinemaEngineRef.current = null;
+      // Preserve CinemaAudioEngine across LiveKit reconnects: createMediaElementSource binds
+      // <video>/<audio> permanently to its AudioContext, so only detach LiveKit screen streams here.
+      cinemaEngineRef.current?.detachAllMediaStreams();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
@@ -737,6 +764,9 @@ export function useVoiceAndScreen({
 
       let newStream: MediaStream | null = null;
       let replacedOldTracks = false;
+      let mixCtx: AudioContext | null = null;
+      let unsubWasapi: (() => void) | undefined;
+      let startedWasapi = false;
       try {
         const effectiveAudioMode = config.audioMode;
         let audioNotice: string | undefined;
@@ -870,8 +900,6 @@ export function useVoiceAndScreen({
         setScreenAudioMutedState(config.audioMuted);
 
         let mixerSource: AudioNode | null = null;
-        let mixCtx: AudioContext | null = null;
-        let unsubWasapi: (() => void) | undefined;
 
         if (useDesktopNativeWasapi && window.syncstageDesktop?.startWasapiCapture && window.syncstageDesktop?.onWasapiPcm) {
           const capRes = await window.syncstageDesktop.startWasapiCapture({
@@ -879,6 +907,7 @@ export function useVoiceAndScreen({
             sourceId: config.audioWindowId ?? config.sourceId,
           });
           if (capRes.ok) {
+            startedWasapi = true;
             mixCtx = new AudioContext({ sampleRate: 48000 });
             if (mixCtx.state === 'suspended') {
               await mixCtx.resume().catch(() => {});
@@ -1042,6 +1071,15 @@ export function useVoiceAndScreen({
         socketRef.current?.emit('screenshare:announce', { active: true });
         return { ok: true, notice: [audioNotice, codecPlan.fallbackNotice].filter(Boolean).join(' · ') || undefined };
       } catch (err) {
+        if (unsubWasapi && screenMixerRef.current?.unsubWasapi !== unsubWasapi) {
+          try { unsubWasapi(); } catch {}
+        }
+        if (startedWasapi && (!screenMixerRef.current || screenMixerRef.current.ctx !== mixCtx)) {
+          window.syncstageDesktop?.stopWasapiCapture?.().catch(() => {});
+        }
+        if (mixCtx && screenMixerRef.current?.ctx !== mixCtx && mixCtx.state !== 'closed') {
+          mixCtx.close().catch(() => {});
+        }
         if (newStream) {
           newStream.getTracks().forEach((t) => t.stop());
         }

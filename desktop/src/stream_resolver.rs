@@ -59,9 +59,17 @@ fn quality_name(qn: u64) -> Option<&'static str> {
     }
 }
 fn detect_proto(url: &str, ext: &str) -> &'static str {
-    let url = url.to_ascii_lowercase();
+    let path = Url::parse(url)
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| {
+            url.split(['?', '#'])
+                .next()
+                .unwrap_or(url)
+                .to_ascii_lowercase()
+        });
+    let ext = ext.to_ascii_lowercase();
     for (suffix, name) in [("m3u8", "hls"), ("flv", "flv"), ("mp4", "mp4")] {
-        if url.contains(&format!(".{suffix}")) || suffix == ext {
+        if path.ends_with(&format!(".{suffix}")) || suffix == ext {
             return name;
         }
     }
@@ -98,11 +106,15 @@ pub(crate) fn room_input(raw: &str) -> Result<Url> {
     http_url(raw)
 }
 
-pub(crate) fn room_segment(url: &Url) -> Option<&str> {
+pub(crate) fn room_segment(url: &Url) -> Option<String> {
     let mut parts = url.path_segments()?.filter(|part| !part.is_empty());
     match parts.next()? {
-        "topic" => parts.next_back().or_else(|| parts.next()),
-        first => Some(first),
+        "topic" => url
+            .query_pairs()
+            .find(|(key, value)| key == "rid" && !value.trim().is_empty())
+            .map(|(_, value)| value.trim().to_owned())
+            .or_else(|| parts.next_back().map(str::to_owned)),
+        first => Some(first.to_owned()),
     }
 }
 
@@ -133,7 +145,9 @@ async fn resolve_inner(
         .unwrap_or_default();
     if ["m3u8", "flv", "ts", "mp4", "webm", "mp3", "aac"].contains(&ext.as_str()) {
         let proto = detect_proto(raw, &ext);
-        let title = percent_encoding::percent_decode_str(name).decode_utf8()?;
+        let title = percent_encoding::percent_decode_str(name)
+            .decode_utf8_lossy()
+            .into_owned();
         let result = json!({"platform":"Direct Stream","title":title,"isLive":matches!(proto,"hls"|"flv"),
             "options":[{"id":"direct_0","label":format!("直链原画 ({})", proto.to_ascii_uppercase()),"qualityLabel":"Source","url":raw,"protocol":proto}]});
         return Ok(decorate(result, &original, None));
@@ -209,7 +223,7 @@ fn decorate(mut result: Value, original: &Url, platform: Option<Platform>) -> Va
                 .query_pairs()
                 .find(|(key, _)| key == "v")
                 .map(|(_, value)| value.into_owned()),
-            Some(_) => room_segment(original).map(str::to_owned),
+            Some(_) => room_segment(original),
             None => None,
         };
         result["roomId"] = json!(id);
@@ -1060,8 +1074,11 @@ mod tests {
             ("https://cdn.test/play", "m3u8", "hls"),
             ("https://cdn.test/playlist.m3u8", "mp4", "hls"),
             ("https://cdn.test/clip.webm", "", "other"),
+            ("https://flv.cdn.test/video.mp4?format=.flv", "", "mp4"),
         ] {
             assert_eq!(detect_proto(url, ext), expected);
         }
+        let douyu_topic = Url::parse("https://www.douyu.com/topic/CS2Major?rid=6657").unwrap();
+        assert_eq!(room_segment(&douyu_topic).as_deref(), Some("6657"));
     }
 }
