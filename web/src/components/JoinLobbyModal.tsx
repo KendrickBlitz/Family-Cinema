@@ -25,6 +25,8 @@ interface JoinLobbyModalProps {
   appVersion?: string;
   update?: UpdateButtonProps;
   entryPhase?: RoomEntryPhase;
+  roomEntryAnimation: boolean;
+  onRoomEntryAnimationChange: (enabled: boolean) => void;
 }
 
 type EndpointSlot = 'lan' | 'home_wan' | 'cloud';
@@ -94,7 +96,10 @@ function ConnectionChoices({ slot, onChange, title }: {
   );
 }
 
-export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update, entryPhase = 'idle' }: JoinLobbyModalProps) {
+export function JoinLobbyModal({
+  onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update, entryPhase = 'idle',
+  roomEntryAnimation, onRoomEntryAnimationChange,
+}: JoinLobbyModalProps) {
   const desktop = window.syncstageDesktop;
   const desktopMode = Boolean(desktop?.startLocalServer);
   const openFirewallPorts = desktop?.openFirewallPorts;
@@ -624,6 +629,7 @@ export function JoinLobbyModal({ onAuthenticated, favoriteTeam, onOpenTeam, onOp
       </main>
       {appVersion && <span aria-label={'当前版本 ' + appVersion} className="lobby-version">v{appVersion}</span>}
       {showSettings && <LobbySettings avatar={avatar} team={favoriteTeam} appVersion={appVersion} update={update}
+        roomEntryAnimation={roomEntryAnimation} onRoomEntryAnimationChange={onRoomEntryAnimationChange}
         onClose={() => setShowSettings(false)} onSelectTeam={onOpenTeam} onAvatar={(field, color) => {
           setAvatar(previous => ({ ...previous, [field]: color }));
           try { localStorage.setItem('syncstage_lobby_' + field, color); } catch {}

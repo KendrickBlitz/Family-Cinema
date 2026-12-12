@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type { NativeDanmakuControls } from '../hooks/useLiveDanmaku';
+import { DanmakuPanel } from './DanmakuPanel';
 import type { FavoriteTeam } from '../utils/favoriteTeams';
 import { THEATER_REACTION_SHORTCUTS } from '../types';
 import type {
@@ -53,8 +54,6 @@ interface SideInteractionDockProps {
   danmakuEnabled: boolean;
   nativeDanmaku: NativeDanmakuControls;
   onToggleDanmaku: (v: boolean) => void;
-  danmakuOpacity: number;
-  onChangeDanmakuOpacity: (v: number) => void;
   voiceConnected: boolean;
   voiceConnectionError: string;
   onRetryVoiceConnection: () => void;
@@ -106,8 +105,6 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   danmakuEnabled,
   nativeDanmaku,
   onToggleDanmaku,
-  danmakuOpacity,
-  onChangeDanmakuOpacity,
   voiceConnected,
   voiceConnectionError,
   onRetryVoiceConnection,
@@ -433,18 +430,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 />
                 显示悬浮弹幕
               </label>
-              <div className="flex items-center gap-1.5 text-zinc-400">
-                <span>透明度</span>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={1}
-                  step={0.05}
-                  value={danmakuOpacity}
-                  onChange={(e) => onChangeDanmakuOpacity(Number(e.target.value))}
-                  className="w-20"
-                />
-              </div>
+              <DanmakuPanel enabled={danmakuEnabled} onToggle={onToggleDanmaku} />
             </div>
 
             {nativeDanmaku.available && <NativeDanmakuSettings controls={nativeDanmaku} />}

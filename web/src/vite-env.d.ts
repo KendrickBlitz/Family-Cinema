@@ -52,7 +52,7 @@ type DesktopUpdateCheck = DesktopUpdateInfo | { ok: false; currentVersion: strin
 
 interface DesktopUpdateProgress {
   kind: 'updateProgress';
-  phase: 'downloading' | 'verifying' | 'staging' | 'installing' | 'restarting';
+  phase: 'downloading' | 'verifying' | 'ready' | 'staging' | 'installing' | 'restarting';
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -98,6 +98,7 @@ interface Window {
     }) => Promise<{ ok: boolean; mode?: string; error?: string }>;
     stopWasapiCapture?: () => Promise<{ ok: boolean }>;
     onWasapiPcm?: (cb: (buf: Uint8Array) => void) => () => void;
+    discoverLive?: (source: string, query?: string) => Promise<unknown>;
     resolveStreamLocal?: (payload: {
       url: string;
       cookie?: string;
@@ -136,6 +137,9 @@ interface Window {
     stopLocalServer?: () => Promise<LocalServerStatus>;
     checkForUpdate?: () => Promise<DesktopUpdateCheck>;
     downloadAndInstallUpdate?: () => Promise<{ ok: true }>;
+    confirmStartup?: () => Promise<void>;
+    prepareUpdate?: (version: string) => Promise<{ ok: true; version: string }>;
+    installPreparedUpdate?: (version: string, reopen: boolean) => Promise<{ ok: true }>;
     onUpdateProgress?: (callback: (event: DesktopUpdateProgress) => void) => () => void;
     detectPublicIp?: () => Promise<{ ip: string }>;
     openFirewallPorts?: () => Promise<{ ok: boolean; error?: string }>;

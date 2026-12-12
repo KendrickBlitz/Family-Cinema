@@ -177,7 +177,7 @@ pub(super) fn dispatch(
     };
     let client = if matches!(
         call.method.as_str(),
-        "checkForUpdate" | "downloadAndInstallUpdate"
+        "checkForUpdate" | "downloadAndInstallUpdate" | "prepareUpdate"
     ) {
         app.update_client.clone()
     } else {
@@ -201,6 +201,11 @@ pub(super) fn dispatch(
             .await
             .map_err(anyhow::Error::from)
             .and_then(|result| result),
+            "discoverLive" => stream_resolver::discovery::discover(
+                &client,
+                call.params["source"].as_str().unwrap_or(""),
+                call.params["query"].as_str().unwrap_or("").trim(),
+            ).await,
             "resolveStreamLocal" => {
                 stream_resolver::resolve_local(
                     &client,
@@ -219,10 +224,33 @@ pub(super) fn dispatch(
             "startLocalServer" => local.start(&call.params).await,
             "stopLocalServer" => local.stop().await,
             "checkForUpdate" => Ok(updater::check_for_update(&client).await),
-            "downloadAndInstallUpdate" => {
-                updater::download_and_install_update(&client, &queue, &local)
+            "confirmStartup" => updater::confirm_startup(),
+            "prepareUpdate" => {
+                updater::prepare_update(&client, &queue, call.params["version"].as_str())
                     .await
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+            "installPreparedUpdate" => updater::install_prepared(
+                &queue,
+                &local,
+                call.params["version"].as_str().unwrap_or(""),
+                call.params["reopen"] != false,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+            "downloadAndInstallUpdate" => {
+                match updater::prepare_update(&client, &queue, None).await {
+                    Ok(info) => {
+                        updater::install_prepared(
+                            &queue,
+                            &local,
+                            info["version"].as_str().unwrap_or(""),
+                            true,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "pickMoviesFolder" => local.pick_movies(folder.as_deref()).await,
             "openFirewallPorts" => {

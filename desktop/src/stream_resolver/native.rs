@@ -50,7 +50,7 @@ fn headers(request: RequestBuilder, referer: &str, cookie: &str) -> RequestBuild
     }
 }
 
-async fn bytes(mut response: Response) -> Result<Vec<u8>> {
+pub(super) async fn bytes(mut response: Response) -> Result<Vec<u8>> {
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     response = response.error_for_status()?;
     let gzip = response

@@ -77,7 +77,11 @@ pub(super) fn open_platform_login(
             },
         )
     });
-    let profile = profile.with_file_name("platform-login-webview2");
+    let profile = profile.with_file_name(if platform.key() == "youtube" {
+        "youtube-login-webview2"
+    } else {
+        "platform-login-webview2"
+    });
     let options = super::controller::environment_options();
     let result = unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -213,6 +217,11 @@ fn collect(hwnd: HWND, platform: Platform, controller: ICoreWebView2Controller) 
                         let value = super::host::com_string(|out| cookie.Value(out))?;
                         let domain = super::host::com_string(|out| cookie.Domain(out))?;
                         entries.push(json!({"name":name,"value":value,"domain":domain}));
+                    }
+                    if platform.key() == "youtube" && !entries.iter().any(|entry|
+                        matches!(entry["name"].as_str(), Some("SID" | "__Secure-1PSID" | "__Secure-3PSID"))
+                        && entry["value"].as_str().is_some_and(|value| !value.is_empty())) {
+                        anyhow::bail!("未确认 YouTube 登录成功，已保留原登录状态");
                     }
                     if entries.is_empty() {
                         Ok(json!({"ok":true,"platform":platform.key(),"loggedIn":false,"cookieCount":0}))

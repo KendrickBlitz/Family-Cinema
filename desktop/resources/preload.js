@@ -273,9 +273,13 @@
     stopLocalServer: () => invoke('stopLocalServer', {}),
     checkForUpdate: () => invoke('checkForUpdate', {}),
     downloadAndInstallUpdate: () => invoke('downloadAndInstallUpdate', {}),
+    confirmStartup: () => invoke('confirmStartup'),
+    prepareUpdate: version => invoke('prepareUpdate', { version }),
+    installPreparedUpdate: (version, reopen) => invoke('installPreparedUpdate', { version, reopen }),
     onUpdateProgress: callback => subscribe('updateProgress', callback),
     detectPublicIp: () => invoke('detectPublicIp', {}),
     resolveStreamLocal: params => invoke('resolveStreamLocal', params),
+    discoverLive: (source, query = '') => invoke('discoverLive', {source, query}),
     openPlatformLogin: platform => invoke('openPlatformLogin', { platform }),
     getPlatformLoginStatus: () => invoke('getPlatformLoginStatus'),
     savePlatformCookie: (platform, cookie) => invoke('savePlatformCookie', { platform, cookie }),
@@ -285,7 +289,13 @@
     getTimeshiftProxyUrl: params => invoke('getTimeshiftProxyUrl', params),
     startLiveDanmaku: params => invoke('startLiveDanmaku', params),
     stopLiveDanmaku: slot => invoke('stopLiveDanmaku', { slot }),
-    onLiveDanmaku: callback => subscribe('liveDanmaku', callback),
+    onLiveDanmaku(callback) {
+      const single = subscribe('liveDanmaku', callback);
+      const batch = subscribe('liveDanmakuBatch', ({ slot, items }) => {
+        for (const item of items) callback({ kind: 'liveDanmaku', slot, item });
+      });
+      return () => { single(); batch(); };
+    },
     onLiveDanmakuStatus: callback => subscribe('liveDanmakuStatus', callback),
     pickMoviesFolder: () => invoke('pickMoviesFolder', {}),
     openExternalUrl: async url => { await invoke('openExternalUrl', { url }); },

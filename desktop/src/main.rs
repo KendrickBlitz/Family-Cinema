@@ -143,7 +143,9 @@ fn run() -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     let base = exe.parent().context("Missing executable directory")?;
-    updater::clean_backups(base);
+    if updater::begin_startup(base)? {
+        return Ok(());
+    }
     let resources = base.join("resources");
     let root = checkout(&exe);
     let dist = std::iter::once(resources.join("web-dist"))

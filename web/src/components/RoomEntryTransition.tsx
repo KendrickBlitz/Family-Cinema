@@ -288,12 +288,11 @@ function playTransitionAudio() {
     osc.start(now + 0.55);
     osc.stop(now + 1.6);
 
+    let stopped = false;
     return () => {
-      try {
-        noise.stop();
-        osc.stop();
-        void ctx.close();
-      } catch {}
+      if (stopped) return;
+      stopped = true;
+      void ctx.close().catch(() => {});
     };
   } catch {
     return () => {};
@@ -333,23 +332,15 @@ export function RoomEntryTransition({
 
   useEffect(() => {
     if (phase === 'idle') return;
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (reduced) {
-      wakeProgressRef.current = 1;
-      callbacksRef.current.onMountTheater();
-      callbacksRef.current.onAudioGain(1);
-      const timer = window.setTimeout(() => callbacksRef.current.onComplete(), 220);
-      return () => window.clearTimeout(timer);
-    }
-
     const stopAudio = playTransitionAudio();
     const vw0 = window.innerWidth;
     const vh0 = window.innerHeight;
 
     // Pre-build glyphs & GPU sprite atlases upfront during 'exiting' so 'falling' has ZERO first-frame spike!
-    const built = wordmarkRect?.emblems && wordmarkRect.emblems.length > 0
+    const emblem = wordmarkRect?.emblems?.length
       ? buildEmblemGlyphs(wordmarkRect.emblems, vw0, vh0)
-      : buildWordmarkGlyphs(wordmarkRect, vw0, vh0);
+      : undefined;
+    const built = emblem?.glyphs.length ? emblem : buildWordmarkGlyphs(wordmarkRect, vw0, vh0);
     const glyphs = built.glyphs;
     const tintedAtlas = createGlyphAtlas(built.color);
     const brightAtlas = createGlyphAtlas('#f2f4f8');
@@ -360,13 +351,13 @@ export function RoomEntryTransition({
     let currentPhase: RoomEntryPhase = 'exiting';
     let mountedTheater = false;
     let blackoutSettleFrames = 0;
-    let wakeStartAt: number | null = null;
-    let uiStartAt: number | null = null;
+    let phaseElapsed = 0;
+    let visualStarted = false;
     let lastAudioStep = -1;
 
-    const T_FALL_START = 340;
-    const T_SHATTER_END = 680;
-    const T_BLACKOUT_START = 1420;
+    const EXIT_DURATION = 340;
+    const SHATTER_DURATION = 340;
+    const DIVE_DURATION = 740;
     const WAKE_DURATION = 860;
     const UI_REVEAL_DURATION = 480;
 
@@ -387,14 +378,21 @@ export function RoomEntryTransition({
     window.addEventListener('keydown', onKeyDown);
 
     const tick = (now: number) => {
-      const elapsed = now - t0;
-      const dt = Math.min(0.033, Math.max(0.001, (now - lastFrame) / 1000));
+      const delta = Math.max(0, now - lastFrame);
       lastFrame = now;
+      const motion = currentPhase === 'falling' || currentPhase === 'waking';
+      const visual = currentPhase === 'falling' ? canvasRef.current : wakeVeilRef.current;
+      // Render the first frame before advancing. Limit subsequent steps so a slow frame
+      // cannot consume the entire effect before WebView2 paints it.
+      const step = motion ? (visual && visualStarted ? Math.min(delta, 64) : 0) : delta;
+      if (motion && visual) visualStarted = true;
+      phaseElapsed += step;
+      const dt = step / 1000;
 
       let nextPhase: RoomEntryPhase = currentPhase;
-      if (currentPhase === 'exiting' && elapsed >= T_FALL_START) {
+      if (currentPhase === 'exiting' && phaseElapsed >= EXIT_DURATION) {
         nextPhase = 'falling';
-      } else if (currentPhase === 'falling' && elapsed >= T_BLACKOUT_START) {
+      } else if (currentPhase === 'falling' && phaseElapsed >= SHATTER_DURATION + DIVE_DURATION) {
         nextPhase = 'blackout';
       } else if (currentPhase === 'blackout') {
         if (!mountedTheater) {
@@ -407,15 +405,13 @@ export function RoomEntryTransition({
         } else {
           blackoutSettleFrames++;
           // Wait 4 settled frames (~66ms after WebGL first-frame compile completes) before starting wake clock!
-          if (blackoutSettleFrames >= 4 && now - t0 >= T_BLACKOUT_START + 180) {
-            wakeStartAt = now;
+          if (blackoutSettleFrames >= 4 && phaseElapsed >= 180) {
             nextPhase = 'waking';
           }
         }
-      } else if (currentPhase === 'waking' && wakeStartAt !== null && now - wakeStartAt >= WAKE_DURATION) {
-        uiStartAt = now;
+      } else if (currentPhase === 'waking' && phaseElapsed >= WAKE_DURATION) {
         nextPhase = 'ui_reveal';
-      } else if (currentPhase === 'ui_reveal' && uiStartAt !== null && now - uiStartAt >= UI_REVEAL_DURATION) {
+      } else if (currentPhase === 'ui_reveal' && phaseElapsed >= UI_REVEAL_DURATION) {
         window.removeEventListener('keydown', onKeyDown);
         stopAudio();
         wakeProgressRef.current = 1;
@@ -426,18 +422,20 @@ export function RoomEntryTransition({
 
       if (nextPhase !== currentPhase) {
         currentPhase = nextPhase;
+        phaseElapsed = 0;
+        visualStarted = false;
         callbacksRef.current.onPhaseChange(nextPhase);
       }
 
       // Direct DOM/Canvas updates (ZERO React setState inside rAF!)
       if (currentPhase === 'falling') {
         const canvas = canvasRef.current;
-        const isShattering = elapsed < T_SHATTER_END;
-        const shatterP = Math.max(0, Math.min(1, (elapsed - T_FALL_START) / (T_SHATTER_END - T_FALL_START)));
-        const diveP = Math.max(0, Math.min(1, (elapsed - T_SHATTER_END) / (T_BLACKOUT_START - T_SHATTER_END)));
+        const isShattering = phaseElapsed < SHATTER_DURATION;
+        const shatterP = Math.min(1, phaseElapsed / SHATTER_DURATION);
+        const diveP = Math.max(0, Math.min(1, (phaseElapsed - SHATTER_DURATION) / DIVE_DURATION));
 
         if (darknessRef.current) {
-          const dark = isShattering ? 0 : Math.min(1, easeInCubic(diveP) * 1.1);
+          const dark = isShattering ? 0 : easeInCubic(diveP) * 0.85;
           darknessRef.current.style.opacity = dark.toFixed(3);
         }
 
@@ -566,8 +564,8 @@ export function RoomEntryTransition({
           lidBottomRef.current.style.opacity = '1';
         }
         wakeProgressRef.current = 0;
-      } else if (currentPhase === 'waking' && wakeStartAt !== null) {
-        const wakeP = Math.max(0, Math.min(1, (now - wakeStartAt) / WAKE_DURATION));
+      } else if (currentPhase === 'waking') {
+        const wakeP = Math.min(1, phaseElapsed / WAKE_DURATION);
         // Subtle organic blink/refocus dip around 36%
         const blinkDip = Math.exp(-Math.pow((wakeP - 0.36) / 0.075, 2)) * 0.14;
         const visualWake = Math.max(0, Math.min(1, easeOutCubic(wakeP) - blinkDip));
@@ -644,6 +642,7 @@ export function RoomEntryTransition({
           <div ref={lidBottomRef} className="room-entry-veil__eyelid-bottom" />
         </div>
       )}
+      {isBlackout && <span className="room-entry-veil__status">正在进入影院…</span>}
 
       {!isWaking && <span className="room-entry-veil__skip">Esc / 双击跳过</span>}
     </div>

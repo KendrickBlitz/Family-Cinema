@@ -503,7 +503,10 @@ async fn hls_dvr_segment(
     match app.hls_dvr.segment(&session_id, seq) {
         Some((ct, bytes)) => (
             cors,
-            [(CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp2t")))],
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp2t")),
+            )],
             bytes,
         )
             .into_response(),
@@ -526,7 +529,10 @@ async fn hls_dvr_init(
     match app.hls_dvr.init_segment(&session_id, init_id) {
         Some((ct, bytes)) => (
             cors,
-            [(CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp4")))],
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("video/mp4")),
+            )],
             bytes,
         )
             .into_response(),
@@ -604,7 +610,9 @@ async fn relay(
             .is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl"));
     if playlist && method == Method::GET && status == StatusCode::OK {
         let mut bytes = Vec::new();
-        while let Some(chunk) = upstream.chunk().await? {
+        while let Some(chunk) =
+            tokio::time::timeout(Duration::from_secs(15), upstream.chunk()).await??
+        {
             if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
                 bail!("Playlist too large");
             }
@@ -629,7 +637,16 @@ async fn relay(
         out.remove(ETAG);
         return Ok(response.body(Body::from(body))?);
     }
-    Ok(response.body(Body::from_stream(upstream.bytes_stream()))?)
+    // Only read when the downstream consumer polls. A silent live source
+    // should terminate the response so the player can invoke reconnect.
+    let stream = futures_util::stream::try_unfold(upstream, |mut source| async move {
+        let chunk = tokio::time::timeout(Duration::from_secs(30), source.chunk())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Media source stalled"))?
+            .map_err(io::Error::other)?;
+        Ok::<_, io::Error>(chunk.map(|data| (data, source)))
+    });
+    Ok(response.body(Body::from_stream(stream))?)
 }
 
 pub(crate) async fn media_upstream(

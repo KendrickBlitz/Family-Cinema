@@ -576,10 +576,59 @@ pub(crate) fn wait_for_previous_process() -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn download_and_install_update(
+// Keep the verified, exclusively opened archive until the user explicitly
+// installs it. Closing the web dialog never stops a room or swaps files.
+struct Prepared {
+    version: String,
+    file: File,
+    total: u64,
+}
+static PREPARED: std::sync::Mutex<Option<Prepared>> = std::sync::Mutex::new(None);
+
+pub(crate) async fn prepare_update(
     client: &Client,
     queue: &Queue,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let updates = updates_dir()?;
+    let _lock = install_lock(&updates)?;
+    let update = find_update(client).await?;
+    ensure!(update.available, "当前已是最新版本 v{CURRENT_VERSION}");
+    let version = update.manifest.version;
+    ensure!(
+        expected.is_none_or(|v| v == version),
+        "版本已变化，请重新检查更新"
+    );
+    let dir = updates.join(&version);
+    fs::create_dir_all(&dir)?;
+    PREPARED.lock().unwrap().take();
+    let total = update.package.size;
+    let (file, digest) = download(client, queue, &update.package, &dir.join("update.zip"))
+        .await
+        .context("下载更新包失败")?;
+    progress(queue, "verifying", 90, total, total, "正在验证更新包签名…");
+    verify_package(&update.package, &digest)?;
+    *PREPARED.lock().unwrap() = Some(Prepared {
+        version: version.clone(),
+        file,
+        total,
+    });
+    progress(
+        queue,
+        "ready",
+        100,
+        total,
+        total,
+        "校验通过，可在观影结束后安装",
+    );
+    Ok(json!({"ok":true, "version":version}))
+}
+
+pub(crate) async fn install_prepared(
+    queue: &Queue,
     local: &LocalManager,
+    version: &str,
+    reopen: bool,
 ) -> Result<Value> {
     let updates = updates_dir()?;
     let _lock = install_lock(&updates)?;
@@ -592,42 +641,120 @@ pub(crate) async fn download_and_install_update(
     let base = exe.parent().context("找不到桌面程序目录")?.to_owned();
     probe_writable(&base)
         .context("应用目录不可写。请将 SyncStage 3D 移到有写入权限的目录后再更新（例如桌面）")?;
-    let update = find_update(client).await?;
-    ensure!(update.available, "当前已是最新版本 v{CURRENT_VERSION}");
-    let dir = updates.join(&update.manifest.version);
-    let staged = dir.join("staged");
-    fs::create_dir_all(&dir)?;
+    ensure!(
+        !base.join(TRIAL).exists() && !base.join(PENDING).exists(),
+        "上次更新尚未确认启动成功"
+    );
+    let Prepared { file, total, .. } = PREPARED
+        .lock()
+        .unwrap()
+        .take_if(|p| p.version == version)
+        .context("请先下载并校验此版本")?;
+    let staged = updates.join(version).join("staged");
     remove_path(&staged)?;
-    let total = update.package.size;
-    let (file, digest) = download(client, queue, &update.package, &dir.join("update.zip"))
-        .await
-        .context("下载更新包失败")?;
-    progress(queue, "verifying", 82, total, total, "正在验证更新包签名…");
-    verify_package(&update.package, &digest)?;
-    progress(queue, "staging", 88, total, total, "正在解压更新文件…");
+    progress(queue, "staging", 92, total, total, "正在解压更新文件…");
     let extract_dir = staged.clone();
     tokio::task::spawn_blocking(move || extract_archive(file, &extract_dir))
         .await?
         .context("无法解压更新包")?;
-
     progress(queue, "installing", 95, total, total, "正在安装更新…");
     local.stop().await.context("无法停止本地服务")?;
     let queue = queue.clone();
     tokio::task::spawn_blocking(move || {
         atomic_swap(&base, &staged, || {
+            let marker = base.join(PENDING);
+            File::create_new(&marker)?;
             progress(
                 &queue,
                 "restarting",
                 100,
                 total,
                 total,
-                "正在重启 SyncStage 3D…",
+                if reopen {
+                    "正在重启…"
+                } else {
+                    "正在退出…"
+                },
             );
-            restart(&exe, &queue)
+            let result = if reopen {
+                restart(&exe, &queue)
+            } else {
+                queue.close_window().map_err(anyhow::Error::from)
+            };
+            if result.is_err() {
+                let _ = fs::remove_file(marker);
+            }
+            result
         })
     })
     .await??;
-    Ok(json!({"ok": true}))
+    Ok(json!({"ok":true}))
+}
+
+// A first launch is provisional until the new UI confirms it mounted.
+// Only use the fixed sibling backups created by atomic_swap, never paths from IPC.
+const PENDING: &str = ".syncstage-pending";
+const TRIAL: &str = ".syncstage-starting";
+static TRIAL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn confirm_startup() -> Result<Value> {
+    use std::sync::atomic::Ordering;
+    if TRIAL_ACTIVE.load(Ordering::Acquire) {
+        let exe = env::current_exe()?;
+        let base = exe.parent().context("找不到应用目录")?;
+        fs::remove_file(base.join(TRIAL))?;
+        TRIAL_ACTIVE.store(false, Ordering::Release);
+        clean_backups(base);
+    }
+    Ok(Value::Null)
+}
+
+fn restore_trial(base: &Path) -> Result<()> {
+    // Keep the marker until both components are restored. A second attempt
+    // skips any component already restored if a file was temporarily locked.
+    for name in [WEB_DIST, EXE] {
+        let old = base.join(format!("{name}.old"));
+        if !old.try_exists()? {
+            continue;
+        }
+        let active = base.join(name);
+        let failed = base.join(format!("{name}.new"));
+        remove_path(&failed)?;
+        let moved = active.try_exists()?;
+        if moved {
+            fs::rename(&active, &failed)?;
+        }
+        if let Err(err) = fs::rename(old, &active) {
+            if moved {
+                fs::rename(failed, active)?;
+            }
+            return Err(err.into());
+        }
+        let _ = remove_path(&failed);
+    }
+    fs::remove_file(base.join(TRIAL))?;
+    Ok(())
+}
+
+pub(crate) fn begin_startup(base: &Path) -> Result<bool> {
+    let pending = base.join(PENDING);
+    let trial = base.join(TRIAL);
+    if !pending.exists() && !trial.exists() {
+        clean_backups(base);
+        return Ok(false);
+    }
+    let _lock = install_lock(&updates_dir()?)?;
+    if trial.exists() {
+        restore_trial(base)?;
+        Command::new(base.join(EXE))
+            .args(["--updated-from", CURRENT_VERSION])
+            .env(PARENT_PID, process::id().to_string())
+            .spawn()?;
+        return Ok(true);
+    }
+    fs::rename(pending, trial)?;
+    TRIAL_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -729,6 +856,33 @@ mod tests {
             writer.write_all(bytes)?;
         }
         Ok(writer.finish()?)
+    }
+
+    #[test]
+    fn failed_first_launch_restores_only_updated_components() -> Result<()> {
+        for binary in [true, false] {
+            let root = tempdir()?;
+            let base = root.path();
+            fs::create_dir_all(base.join(WEB_DIST))?;
+            fs::write(base.join(EXE), b"original")?;
+            fs::write(base.join(WEB_DIST).join("index.html"), b"original")?;
+            let staged = base.join("staged");
+            fs::create_dir_all(staged.join(WEB_DIST))?;
+            fs::write(staged.join(WEB_DIST).join("index.html"), b"replacement")?;
+            if binary {
+                fs::write(staged.join(EXE), b"replacement")?;
+            }
+            atomic_swap(base, &staged, || Ok(()))?;
+            fs::write(base.join(TRIAL), [])?;
+            restore_trial(base)?;
+            assert_eq!(fs::read(base.join(EXE))?, b"original");
+            assert_eq!(
+                fs::read(base.join(WEB_DIST).join("index.html"))?,
+                b"original"
+            );
+            assert!(!base.join(TRIAL).exists());
+        }
+        Ok(())
     }
 
     #[test]

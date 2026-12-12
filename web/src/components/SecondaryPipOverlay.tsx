@@ -27,6 +27,17 @@ export function SecondaryPipOverlay({
 }) {
   const pip = secondaryStream.pip;
   const box = useRef<HTMLDivElement>(null);
+  const [preview, setPreview] = useState<PipPlacement | null>(null);
+  const latest = useRef<PipPlacement | null>(null);
+  const frame = useRef(0);
+  const stagePlacement = preview ?? placement;
+  const schedule = (value: PipPlacement) => {
+    latest.current = value;
+    if (!frame.current) frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      setPreview(latest.current);
+    });
+  };
   const [bounds, setBounds] = useState({ width: 0, height: 0, boxHeight: 0 });
   const gesture = useRef<{
     id: number; kind: 'move' | 'resize'; x: number; y: number; left: number; top: number; width: number;
@@ -41,16 +52,27 @@ export function SecondaryPipOverlay({
     const observer = new ResizeObserver(measure);
     observer.observe(stage);
     observer.observe(element);
-    return () => observer.disconnect();
+    const cancel = () => {
+      cancelAnimationFrame(frame.current);
+      frame.current = 0;
+      gesture.current = latest.current = null;
+      setPreview(null);
+    };
+    window.addEventListener('blur', cancel);
+    return () => {
+      window.removeEventListener('blur', cancel);
+      cancelAnimationFrame(frame.current);
+      observer.disconnect();
+    };
   }, [stageRef]);
 
   const minWidth = Math.min(140, bounds.width);
   const maxWidth = Math.max(minWidth, bounds.width * 0.75);
-  const width = clamp((placement.scale ?? pip.scale) * bounds.width, minWidth, maxWidth);
+  const width = clamp((stagePlacement.scale ?? pip.scale) * bounds.width, minWidth, maxWidth);
   const travelX = Math.max(0, bounds.width - width);
   const travelY = Math.max(0, bounds.height - bounds.boxHeight);
-  const freeX = placement.freeX ?? pip.freeX;
-  const freeY = placement.freeY ?? pip.freeY;
+  const freeX = stagePlacement.freeX ?? pip.freeX;
+  const freeY = stagePlacement.freeY ?? pip.freeY;
   const left = freeX === undefined
     ? clamp(pip.corner.endsWith('r') ? travelX - 12 : 12, 0, travelX) : clamp(freeX, 0, 1) * travelX;
   const top = freeY === undefined
@@ -68,9 +90,9 @@ export function SecondaryPipOverlay({
       const dx = event.clientX - drag.x;
       const dy = (event.clientY - drag.y) * drag.width / Math.max(1, bounds.boxHeight);
       const nextWidth = clamp(drag.width + (Math.abs(dx) >= Math.abs(dy) ? dx : dy), minWidth, maxWidth);
-      onPlacement({ ...placement, scale: nextWidth / bounds.width });
+      schedule({ ...placement, scale: nextWidth / bounds.width });
     } else {
-      onPlacement({
+      schedule({
         ...placement,
         freeX: clamp((drag.left + event.clientX - drag.x) / Math.max(1, travelX), 0, 1),
         freeY: clamp((drag.top + event.clientY - drag.y) / Math.max(1, travelY), 0, 1),
@@ -78,7 +100,12 @@ export function SecondaryPipOverlay({
     }
   };
   const stop = (event: PointerEvent<HTMLElement>) => {
-    if (gesture.current?.id === event.pointerId) gesture.current = null;
+    if (gesture.current?.id !== event.pointerId) return;
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+    if (latest.current) onPlacement(latest.current);
+    gesture.current = latest.current = null;
+    setPreview(null);
   };
 
   return (

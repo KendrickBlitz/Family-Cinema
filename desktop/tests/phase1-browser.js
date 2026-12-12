@@ -182,6 +182,7 @@
       'buildTimeshiftUrl', 'getTimeshiftProxyUrl', 'startLiveDanmaku', 'stopLiveDanmaku',
       'onLiveDanmaku', 'onLiveDanmakuStatus',
       'checkForUpdate', 'downloadAndInstallUpdate', 'onUpdateProgress',
+      'prepareUpdate', 'installPreparedUpdate', 'confirmStartup',
       'configureVoiceKey', 'onVoiceKey',
     ];
     check(api.windowsDisplayCapture && /^\d+\.\d+\.\d+$/.test(api.appVersion) && Object.keys(api).length === methods.length + 3 &&

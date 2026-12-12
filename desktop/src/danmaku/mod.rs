@@ -151,11 +151,11 @@ impl Sink {
     fn status(&self, status: &str, message: Option<&str>) {
         self.send(json!({"kind":"liveDanmakuStatus","slot":self.slot,"platform":self.platform.key(),"status":status,"message":message}));
     }
-    fn notice(&self, item: Notice) {
-        self.send(json!({"kind":"liveDanmaku","slot":self.slot,"item":{
+    fn notice(&self, item: Notice) -> Value {
+        json!({
             "id":uuid::Uuid::new_v4().simple().to_string(),"platform":self.platform.key(),"author":item.author,
             "text":item.text,"color":item.color,"kind":item.kind,"receivedAtMs":now_ms()
-        }}));
+        })
     }
 }
 
@@ -344,9 +344,18 @@ async fn subscribe(client: &Client, sink: &Sink, room: &str) -> Result<()> {
     let mut ticks = interval_at(Instant::now() + connection.period, connection.period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut connected = false;
+    // Bound the UI queue during bursts. Keep each message's original receipt
+    // time for the delayed secondary commentary track.
+    let mut batch = Vec::with_capacity(64);
+    let mut flush = tokio::time::interval(Duration::from_millis(50));
+    flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut deadline = Instant::now() + Duration::from_secs(15);
     loop {
         tokio::select! {
+            _ = flush.tick(), if !batch.is_empty() => {
+                sink.send(json!({"kind":"liveDanmakuBatch","slot":sink.slot,"items":batch}));
+                batch.clear();
+            }
             _ = tokio::time::sleep_until(deadline) => return Err(anyhow!(if connected { "Danmaku WebSocket stopped responding" } else { "Danmaku room registration timed out" })),
             _ = ticks.tick() => timeout(Duration::from_secs(10), socket.send(connection.heartbeat.clone())).await??,
             message = socket.next() => {
@@ -366,7 +375,10 @@ async fn subscribe(client: &Client, sink: &Sink, room: &str) -> Result<()> {
                         deadline = Instant::now() + connection.period * 3;
                         sink.status("connected", None);
                     }
-                    if let Signal::Notice(item) = event { sink.notice(item); }
+                    if let Signal::Notice(item) = event {
+                        if batch.len() == 64 { batch.drain(..32); }
+                        batch.push(sink.notice(item));
+                    }
                 }
             }
         }

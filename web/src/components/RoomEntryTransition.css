@@ -132,6 +132,20 @@
   pointer-events: none;
 }
 
+.room-entry-veil__status {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: #1a1a22;
+  color: #f0f0f3;
+  font-size: 13px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 /* ===== Theater Room UI Reveal (Stage 4: hidden during waking, Stage 5: emerge from edges) ===== */
 .room-stage-shell {
   transition: filter 180ms linear;
@@ -142,7 +156,19 @@
   transition:
     transform 460ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 420ms ease-out;
-  will-change: transform, opacity;
+}
+
+/* The toolbar is a flex item. Keep its dropdown above the dock even during entry.
+   A permanent transform hint would also trap fixed descendants inside the toolbar. */
+.room-ui-top {
+  z-index: 40;
+}
+
+#room-knock-review {
+  /* Stay below the toolbar unless wrapping would push the controls off screen. */
+  --review-top: clamp(0.5rem, 100% + 0.5rem, 100dvh - 14rem);
+  top: var(--review-top);
+  max-height: calc(100dvh - var(--review-top) - 0.5rem);
 }
 
 .room-ui-side {
@@ -172,12 +198,4 @@
 .room-shell[data-entry-ui='revealing'] .room-ui-side {
   transform: translate3d(0, 0, 0);
   opacity: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .room-ui-top,
-  .room-ui-side {
-    transition: opacity 260ms ease;
-    transform: none !important;
-  }
 }

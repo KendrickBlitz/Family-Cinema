@@ -4,10 +4,11 @@ import { ArrowDownToLine } from 'lucide-react';
 export interface UpdateButtonProps {
   version?: string;
   checking: boolean;
+  status?: string;
   onClick: () => void;
 }
 
-export function UpdateButton({ version, checking, onClick }: UpdateButtonProps) {
+export function UpdateButton({ version, checking, onClick, status }: UpdateButtonProps) {
   return (
     <button
       type="button"
@@ -20,7 +21,7 @@ export function UpdateButton({ version, checking, onClick }: UpdateButtonProps) 
       }`}
     >
       <ArrowDownToLine aria-hidden="true" className="h-3 w-3" />
-      {version ? `发现新版本 v${version}` : checking ? '正在检查更新…' : '检查更新'}
+      {status || (version ? `发现新版本 v${version}` : checking ? '正在检查更新…' : '检查更新')}
     </button>
   );
 }
@@ -29,39 +30,64 @@ function megabytes(bytes: number) {
   return (bytes / 1_000_000).toFixed(2);
 }
 
-export function UpdateModal({ update, onClose }: { update: DesktopUpdateInfo; onClose: () => void }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const [busy, setBusy] = useState(false);
+// Owned by App so the dialog can be closed while the signed package downloads.
+export function useUpdateTransfer() {
+  const bridge = window.syncstageDesktop;
+  const staged = Boolean(bridge?.prepareUpdate && bridge.installPreparedUpdate);
+  const [phase, setPhase] = useState<'idle' | 'downloading' | 'ready' | 'installing'>('idle');
   const [progress, setProgress] = useState<DesktopUpdateProgress | null>(null);
   const [error, setError] = useState('');
+  const [pinned, setPinned] = useState<DesktopUpdateInfo | null>(null);
+  const running = useRef(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => void bridge?.confirmStartup?.().catch(() => {}), 500);
+    return () => window.clearTimeout(timer);
+  }, [bridge]);
+  async function start(update: DesktopUpdateInfo, reopen = true) {
+    if (running.current) return;
+    running.current = true;
+    setError('');
+    setPinned(update);
+    setProgress(null);
+    const unsubscribe = bridge?.onUpdateProgress?.(setProgress);
+    try {
+      if (staged && phase !== 'ready') {
+        setPhase('downloading');
+        const result = await bridge!.prepareUpdate!(update.latestVersion);
+        if (result.version !== update.latestVersion) throw new Error('更新版本不一致，请重新检查。');
+        setPhase('ready');
+      } else {
+        setPhase('installing');
+        if (staged) await bridge!.installPreparedUpdate!(update.latestVersion, reopen);
+        else if (bridge?.downloadAndInstallUpdate) await bridge.downloadAndInstallUpdate();
+        else throw new Error('当前桌面程序不支持安装更新。');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新失败，请重试。');
+      setPinned(null);
+      setPhase('idle');
+    } finally {
+      unsubscribe?.();
+      running.current = false;
+    }
+  }
+  const status = phase === 'ready' ? '更新已就绪' : phase === 'downloading'
+    ? '下载中 ' + (progress?.percent || 0) + '%' : phase === 'installing' ? '安装中' : error ? '更新失败 · 重试' : '';
+  return { phase, progress, error, pinned, status, start, staged };
+}
 
+export function UpdateModal({ update, transfer, onClose }: {
+  update: DesktopUpdateInfo; transfer: ReturnType<typeof useUpdateTransfer>; onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const { phase, progress, error, start, staged } = transfer;
+  const busy = phase === 'downloading' || phase === 'installing';
+  const closable = !update.forceUpdate && phase !== 'installing';
   useEffect(() => {
     const dialog = dialogRef.current;
     dialog?.showModal();
-    const unsubscribe = window.syncstageDesktop?.onUpdateProgress?.(setProgress);
-    return () => {
-      unsubscribe?.();
-      dialog?.close();
-    };
+    return () => dialog?.close();
   }, []);
-
-  async function install() {
-    if (busy) return;
-    const installUpdate = window.syncstageDesktop?.downloadAndInstallUpdate;
-    if (!installUpdate) {
-      setError('当前桌面程序不支持安装更新。');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    setProgress(null);
-    try {
-      await installUpdate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '更新失败，请重试。');
-      setBusy(false);
-    }
-  }
 
   return (
     <dialog
@@ -69,7 +95,7 @@ export function UpdateModal({ update, onClose }: { update: DesktopUpdateInfo; on
       aria-labelledby="update-title"
       onCancel={(event) => {
         event.preventDefault();
-        if (!update.forceUpdate && !busy) onClose();
+        if (closable) onClose();
       }}
       onClick={(event) => event.stopPropagation()}
       className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-zinc-700 bg-zinc-950 p-5 text-zinc-100 shadow-2xl backdrop:bg-black/75"
@@ -93,13 +119,19 @@ export function UpdateModal({ update, onClose }: { update: DesktopUpdateInfo; on
       )}
       {error && <p role="alert" className="mt-4 break-words rounded-lg border border-rose-800 bg-rose-950/60 p-3 text-sm text-rose-200">{error}</p>}
       <div className="mt-5 flex flex-wrap justify-end gap-2">
-        {!update.forceUpdate && (
-          <button type="button" onClick={onClose} disabled={busy} className="rounded-lg bg-zinc-800 px-3 py-2 text-sm hover:bg-zinc-700 disabled:opacity-50">
-            稍后提醒
+        {closable && (
+          <button type="button" onClick={onClose} className="rounded-lg bg-zinc-800 px-3 py-2 text-sm hover:bg-zinc-700">
+            {phase === 'downloading' ? '后台下载' : phase === 'ready' ? '稍后安装' : '稍后提醒'}
           </button>
         )}
-        <button type="button" onClick={() => void install()} disabled={busy} className="rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50">
-          立即更新并重启
+        {phase === 'ready' && (
+          <>
+            <p className="order-first w-full text-sm text-emerald-300">签名校验通过。安装会中断播放并停止本机房间。</p>
+            <button type="button" onClick={() => void start(update, false)} className="rounded-lg bg-zinc-800 px-3 py-2 text-sm">退出并安装</button>
+          </>
+        )}
+        <button type="button" onClick={() => void start(update)} disabled={busy} className="rounded-lg bg-emerald-500 px-3 py-2 text-sm font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-50">
+          {phase === 'downloading' ? '下载校验中' : phase === 'installing' ? '正在安装' : phase === 'ready' ? '重启并更新' : staged ? '下载并校验' : '立即更新并重启'}
         </button>
       </div>
     </dialog>

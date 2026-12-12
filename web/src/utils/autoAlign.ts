@@ -9,8 +9,8 @@ export const VISUAL_INTERVAL_MS = 500;
 const HISTORY_LENGTH = 180;
 const MAX_LAG = 150;
 const MIN_OVERLAP = 8;
-const SAMPLE_W = 128;
-const SAMPLE_H = 72;
+export const SAMPLE_W = 128;
+export const SAMPLE_H = 72;
 const GRID_X = 4;
 const GRID_Y = 3;
 const BLOCK_COUNT = GRID_X * GRID_Y;
@@ -114,6 +114,13 @@ export function computeFrameSignature(gray: Float32Array): FrameSignature | null
   return { hashes, blockLuma, variance };
 }
 
+export function signatureFromPixels(data: Uint8ClampedArray, gray: Float32Array) {
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+    gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+  }
+  return computeFrameSignature(gray);
+}
+
 export function createVisualSampler() {
   const canvas = document.createElement('canvas');
   canvas.width = SAMPLE_W;
@@ -128,10 +135,7 @@ export function createVisualSampler() {
     try {
       ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight, 0, 0, SAMPLE_W, SAMPLE_H);
       const data = ctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
-      for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-        gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-      }
-      return computeFrameSignature(gray);
+      return signatureFromPixels(data, gray);
     } catch {
       // A cross-origin frame taints the canvas. Reset it so the other stream can still be sampled.
       canvas.width = SAMPLE_W;
@@ -467,6 +471,7 @@ export async function runVisualAutoAlign(
   }
 
   let match: ReturnType<typeof findVisualLag> = null;
+  let checkedFine = false;
   while (!signal?.aborted) {
     match = findVisualLag(ring, visualTick());
     if (isStrongMatch(match) && match) {
@@ -480,6 +485,18 @@ export async function runVisualAutoAlign(
       };
     }
 
+    // Neighbouring coarse bins can tie for small residuals. Validate once at
+    // higher temporal resolution instead of waiting out a full history window.
+    if (!checkedFine && match && Math.abs(match.deltaSec) <= 2 && match.phashScore >= 0.72) {
+      checkedFine = true;
+      const fine = await measureFineVisualResidual(primaryVideo, secondaryVideo,
+        { durationMs: 3200, maxLagSec: 2.4, signal });
+      if (signal?.aborted) return failure('已取消自动对齐');
+      if (fine.ok && fine.confidence >= 0.82 && fine.margin >= 0.05) {
+        return { ok: true, deltaSec: fine.residualSec, confidence: fine.confidence,
+          message: '相近画面已精细匹配，测得偏差 ' + signed(fine.residualSec) };
+      }
+    }
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     onProgress?.(Math.min(99, Math.max(12, Math.round((1 - remaining / 65_000) * 100))));

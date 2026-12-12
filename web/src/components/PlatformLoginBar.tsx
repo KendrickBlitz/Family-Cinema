@@ -84,7 +84,8 @@ export function PlatformLoginBar({ preferredPlatform }: { preferredPlatform: Pla
       } else await bridge.clearPlatformCookie?.(platform);
       setStatus(await bridge.getPlatformLoginStatus!());
     } catch {
-      setError(action === 'save' ? 'Cookie 导入失败，请检查格式和平台' : '操作失败，请重试');
+      setError(action === 'login' && platform === 'youtube' ? '未能确认 YouTube 登录，原登录信息保留。请完成登录后再关闭窗口。'
+        : action === 'save' ? 'Cookie 导入失败，请检查格式和平台' : '操作失败，请重试');
     } finally {
       setBusy(false);
     }

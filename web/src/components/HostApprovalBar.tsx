@@ -58,8 +58,12 @@ import { BilibiliLoginButton, PlatformLoginBar, PlatformSelector, type PlatformS
 import { currentStreamOption, formatRoomInput, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
 import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
 import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
+import { PlaybackTools } from './PlaybackTools';
+import { LiveDiscovery } from './LiveDiscovery';
+import type { Channel } from '../utils/liveDiscovery';
 
 interface HostApprovalBarProps {
+  captureTools?: React.ReactNode;
   serverUrl: string;
   token: string;
   e2eePassphrase: string;
@@ -114,6 +118,8 @@ interface HostApprovalBarProps {
   onLeaveRoom: () => void;
   onNotify: (msg: string) => void;
   updateButton?: UpdateButtonProps;
+  playbackIssue?: string | null;
+  voiceConnected?: boolean;
 }
 
 function formatDuration(sec: number): string {
@@ -133,6 +139,7 @@ function formatSize(bytes: number): string {
 }
 
 export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
+  captureTools,
   serverUrl,
   token,
   e2eePassphrase,
@@ -180,9 +187,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onLeaveRoom,
   onNotify,
   updateButton,
+  playbackIssue,
+  voiceConnected,
 }) => {
   const [showKnocks, setShowKnocks] = useState(false);
   const [showMediaModal, setShowMediaModal] = useState(false);
+  const mediaDialog = useRef<HTMLDialogElement>(null);
   const [modalTab, setModalTab] = useState<'external' | 'nas'>('external');
   const [fingerprint, setFingerprint] = useState('');
 
@@ -225,8 +235,22 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [pendingSeek, setPendingSeek] = useState<{ target: number; until: number } | null>(null);
   const vodDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
   const liveDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
+  useEffect(() => {
+    const reset = () => {
+      vodDragRef.current.active = liveDragRef.current.active = false;
+      setSeekDraft(null);
+      setLiveSeekDraft(null);
+    };
+    reset();
+    window.addEventListener('blur', reset);
+    return () => window.removeEventListener('blur', reset);
+  }, [roomState?.streamUrl, roomState?.sourceMode, roomState?.mode]);
 
   const prevKnockCount = useRef(0);
+
+  useEffect(() => {
+    if (showMediaModal) mediaDialog.current?.showModal();
+  }, [showMediaModal]);
 
   useEffect(() => {
     if (!e2eePassphrase) {
@@ -359,6 +383,44 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     }
   };
 
+  const importId = useRef(0);
+  const [importing, setImporting] = useState(false);
+  const importChannel = async (choice: Channel, slot: 'primary' | 'secondary') => {
+    const id = ++importId.current;
+    setImporting(true);
+    setResolveError(null);
+    try {
+      // Resolve locally with this platform's own credentials. Commit the draft only on success.
+      const res = await resolvePlatformUrl(choice.url, choice.platform);
+      if (id !== importId.current || !mediaDialog.current?.open) throw Error('选流已关闭');
+      const option = res.options[0];
+      if (!option?.url) throw Error(res.warning || '未获取到直播流，频道可能尚未开播');
+      const title = res.title || choice.name;
+      if (slot === 'primary') {
+        setPrimaryCookie('');
+        setPrimaryInputUrl(choice.url);
+        setPrimaryPlatform(choice.platform);
+        setPrimaryResolved(res);
+        setStreamTitle(title);
+        setStreamMode(res.isLive ? 'live' : 'vod');
+        setReferer(option.referer || res.referer || '');
+        setStreamUrl(option.url);
+        setPrimaryAudioUrl(option.audioUrl || '');
+      } else {
+        setSecInputUrl(choice.url);
+        setSecondaryPlatform(choice.platform);
+        setSecResolved(res);
+        setSecTitle(title);
+        setSecReferer(option.referer || res.referer || '');
+        setSecUrl(option.url);
+      }
+      setLoginPlatform(choice.platform);
+      return title;
+    } finally {
+      if (id === importId.current) setImporting(false);
+    }
+  };
+
   const loadNasDir = async (subpath: string) => {
     setNasLoading(true);
     setProbedInfo(null);
@@ -413,6 +475,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   };
 
   const openMediaDialog = () => {
+    ++importId.current;
+    setImporting(false);
     setResolveError(null);
     const rawPrimary = roomState?.sourceMode === 'direct_stream' ? roomState.streamUrl : '';
     const unwrappedPrimary = unwrapProxyUrl(rawPrimary);
@@ -453,7 +517,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
   const applyExternalStream = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (applyingMedia) return;
+    if (applyingMedia || importing || resolvingPrimary || resolvingSec) return;
     const proxied = useLocalProxy && !isCloudNode && !e2eePassphrase;
     const finalPrimaryUrl = wrapProxyUrl(streamUrl, referer, proxied);
     const finalPrimaryAudioUrl = wrapProxyUrl(primaryAudioUrl, referer, proxied);
@@ -599,6 +663,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           </button>
 
           {updateButton && <UpdateButton {...updateButton} />}
+          {!isFullscreen && captureTools}
+          <PlaybackTools source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
+            error={playbackIssue} label={playbackIssue ? '反馈此问题' : undefined} />
 
           <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs font-semibold text-zinc-200">
             {roomState?.sourceMode === 'webrtc_screenshare' ? (
@@ -789,7 +856,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               <button
                 type="button"
                 onClick={onAutoAlign}
-                title={autoAlignProgress !== null ? '点击取消自动对齐' : '自动对齐主副路计时或画面（画面匹配支持 ±75 秒）'}
+                title={autoAlignProgress !== null ? '点击或按 A 取消自动对齐' : '按 A 自动对齐主副路计时或画面（支持 ±75 秒）'}
                 className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium text-white ml-0.5 ${
                   autoAlignProgress !== null
                     ? 'bg-rose-600 hover:bg-rose-500'
@@ -808,11 +875,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           <button
             type="button"
             onClick={() => onChangeCameraMode('seat')}
+            aria-pressed={cameraMode === 'seat'}
             className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
               cameraMode === 'seat' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
             }`}
           >
             <Eye className="w-3.5 h-3.5" /> 座位视角
+          </button>
+          <button type="button" aria-pressed={cameraMode === 'cinema'}
+            onClick={() => onChangeCameraMode(cameraMode === 'cinema' ? 'seat' : 'cinema')}
+            title="仅调整自己的观影视角，不换座"
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-400 transition hover:text-white aria-pressed:bg-sky-600 aria-pressed:text-white">
+            <Film className="w-3.5 h-3.5" /> 沉浸观影
           </button>
           <button
             type="button"
@@ -856,7 +930,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         </div>
 
         {/* 右侧：敲门审核、平台登录、投屏、选流与侧栏 */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {isHost && (
             <>
               <button
@@ -875,8 +949,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               </button>
 
               {showKnocks && (
-                <div id="room-knock-review" className="absolute right-4 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl">
-                  <div className="flex items-center justify-between mb-2">
+                <div id="room-knock-review" className="absolute right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl">
+                  <div className="mb-2 flex shrink-0 items-center justify-between">
                     <span className="text-xs font-bold text-white">等候室入场即时审核</span>
                     <button
                       type="button"
@@ -889,20 +963,20 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   {knocks.length === 0 ? (
                     <p className="text-xs text-zinc-500 py-4 text-center">当前无人敲门等候</p>
                   ) : (
-                    <div className="max-h-[min(18rem,45vh)] space-y-2 overflow-y-auto">
+                    <div className="min-h-0 max-h-80 space-y-2 overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
                       {knocks.map((k) => (
                         <div
                           key={k.knockId}
                           className="rounded-xl bg-zinc-950 border border-zinc-800 p-2.5 text-xs"
                         >
-                          <div className="flex items-center justify-between">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2">
                             <span className="font-semibold text-white">{k.nickname}</span>
                             <span className="text-[10px] text-zinc-400">
                               {k.isLan ? '🏠 局域网' : `🌐 外网 (${k.ipMasked})`}
                             </span>
                           </div>
                           {k.note && <p className="text-zinc-400 mt-1">备注：{k.note}</p>}
-                          <div className="flex gap-1.5 mt-2">
+                          <div className="mt-2 flex flex-wrap gap-1.5">
                             <button
                               type="button"
                               onClick={() =>
@@ -937,6 +1011,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                                   approved: false,
                                 })
                               }
+                              aria-label="拒绝入场"
                               className="inline-flex items-center justify-center rounded-lg bg-rose-700 hover:bg-rose-600 px-2 py-1 text-white"
                             >
                               <X className="w-3.5 h-3.5" />
@@ -1296,10 +1371,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
       {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}
       {showMediaModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl rounded-2xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl space-y-4 my-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-2 rounded-xl bg-zinc-950 p-1">
+        <dialog ref={mediaDialog} aria-label="选流与影库" onClose={() => setShowMediaModal(false)}
+          className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-2xl flex-col gap-3 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 text-zinc-100 shadow-2xl backdrop:bg-black/80 open:flex sm:p-5">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 gap-1 rounded-xl bg-zinc-950 p-1">
                 <button
                   type="button"
                   onClick={() => setModalTab('external')}
@@ -1308,7 +1383,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   }`}
                 >
                   <Radio className="w-3.5 h-3.5" />
-                  {e2eePassphrase ? '🔒 Fy1Sync 多平台加密选流' : 'Fy1Sync 多平台选流与双源对齐'}
+                  <span className="hidden sm:inline">{e2eePassphrase ? '🔒 多平台加密选流' : '多平台选流与双源对齐'}</span>
+                  <span className="sm:hidden">{e2eePassphrase ? '加密选流' : '选流'}</span>
                 </button>
                 {!isCloudNode && (
                   <button
@@ -1321,11 +1397,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       modalTab === 'nas' ? 'bg-amber-600 text-white' : 'text-zinc-400 hover:text-white'
                     }`}
                   >
-                    <HardDrive className="w-3.5 h-3.5" /> 本地 / NAS 影库
+                    <HardDrive className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">本地 / NAS 影库</span>
+                    <span className="sm:hidden">影库</span>
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex shrink-0 items-center gap-2">
                 {canStopPlayback && (
                   <button type="button" onClick={stopPlayback} disabled={applyingMedia}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-600 disabled:opacity-50">
@@ -1340,13 +1418,16 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             </div>
 
             {modalTab === 'external' ? (
-              <form onSubmit={applyExternalStream} className="space-y-3 max-h-[75vh] overflow-y-auto pr-1">
+              <form onSubmit={applyExternalStream} className="flex min-h-0 flex-col gap-3">
+                <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1 [overflow-wrap:anywhere]">
                 {e2eePassphrase && (
                   <div className="rounded-lg bg-emerald-950/40 border border-emerald-800/60 px-3 py-2 text-[11px] text-emerald-200">
                     🔒 零知识保护已生效：直播间解析在本地桌面端完成，最终流地址与解说源在本地 AES-256-GCM 加密后同步，云服务器 100% 不可见。
                   </div>
                 )}
 
+                <LiveDiscovery onImport={importChannel} busy={importing || resolvingPrimary || resolvingSec || applyingMedia} />
+                <fieldset className="min-w-0 space-y-3" disabled={importing}>
                 <PlatformLoginBar preferredPlatform={loginPlatform} />
 
                 {/* 主画面：多平台直播间智能解析 */}
@@ -1356,7 +1437,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       1. 主画面源（支持直接粘贴 B站/斗鱼/虎牙/抖音/Twitch/YouTube 直播间或直链）
                     </span>
                   </div>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     <PlatformSelector value={primaryPlatform} onChange={(value) => {
                       setPrimaryPlatform(value);
                       setLoginPlatform(value);
@@ -1372,7 +1453,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         }
                       }}
                       placeholder="房间 ID、https://live.bilibili.com/6 或直链"
-                      className="min-w-0 flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                      className="min-w-0 flex-1 basis-28 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
                     />
                     <button
                       type="button"
@@ -1421,8 +1502,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-3 gap-2 pt-1">
-                    <div className="col-span-2">
+                  <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
                       <label className="block text-[11px] text-zinc-400 mb-0.5">当前选用流直链</label>
                       <input
                         type="text"
@@ -1454,7 +1535,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 text-[11px]">
+                  <div className="grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-3">
                     <div>
                       <label className="block text-zinc-400 mb-0.5">节目标题</label>
                       <input
@@ -1490,7 +1571,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
-                    <div className="flex items-center gap-2 text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2 text-zinc-400">
                       <span>防剧透缓冲延迟 ({targetLatency}s):</span>
                       <input
                         type="range"
@@ -1519,7 +1600,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   <span className="text-xs font-semibold text-amber-300 block">
                     2. 可选副路解说 / 主播视角（支持独立解析 + 自动/手动对时 + 主播摄像头裁剪小窗）
                   </span>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     <PlatformSelector value={secondaryPlatform} onChange={(value) => {
                       setSecondaryPlatform(value);
                       setLoginPlatform(value);
@@ -1534,7 +1615,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         }
                       }}
                       placeholder="链接或房间 ID，留空关闭副路"
-                      className="min-w-0 flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
+                      className="min-w-0 flex-1 basis-28 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-1.5 text-xs text-white"
                     />
                     <button
                       type="button"
@@ -1576,7 +1657,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   {secUrl.trim() && (
                     <div className="space-y-2 pt-1 border-t border-zinc-800/80">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
                           <span className="text-zinc-400">解说延迟偏移:</span>
                           {[-5, -0.5, 0.5, 5].map((d) => (
                             <button
@@ -1613,7 +1694,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       {secPip.enabled && (
                         <div className="rounded-lg bg-zinc-900/80 border border-zinc-800 p-2.5 space-y-2 text-[10px]">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
                               <span className="text-zinc-400">快速框选:</span>
                               <button
                                 type="button"
@@ -1681,7 +1762,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                             </div>
                           </div>
 
-                          <div className="grid grid-cols-4 gap-2 text-zinc-400">
+                          <div className="grid grid-cols-2 gap-2 text-zinc-400 sm:grid-cols-4">
                             <label>
                               裁上 ({Math.round(secPip.cropTop * 100)}%)
                               <input
@@ -1747,13 +1828,17 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   )}
                 </div>
 
+                </fieldset>
                 {resolveError && (
                   <div className="rounded-lg bg-rose-950/70 border border-rose-800 px-3 py-2 text-xs text-rose-200">
                     {resolveError}
+                    <PlaybackTools source={roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
+                      error={resolveError} label="反馈此问题" />
                   </div>
                 )}
 
-                <div className="flex items-center justify-between pt-1">
+                </div>
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-zinc-800 pt-2">
                   <button
                     type="button"
                     onClick={() =>
@@ -1765,7 +1850,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={applyingMedia}
+                    disabled={applyingMedia || importing || resolvingPrimary || resolvingSec}
                     className="rounded-xl bg-sky-600 hover:bg-sky-500 px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
                   >
                     {e2eePassphrase ? '全员加密切换并同步' : '全员切换并开始同步放映'}
@@ -1773,7 +1858,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                 </div>
               </form>
             ) : (
-              <div className="space-y-3 text-xs">
+              <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain text-xs">
                 <div className="flex items-center justify-between rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5">
                   <span className="text-zinc-400 truncate">目录: /nas/{nasPath || ''}</span>
                   {nasPath && (
@@ -1843,7 +1928,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <div>
                         <label className="block text-[11px] text-zinc-400 mb-1">
                           外网省流防 PCDN 档位（内网始终原画）
@@ -1893,8 +1978,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                 )}
               </div>
             )}
-          </div>
-        </div>
+        </dialog>
       )}
     </>
   );

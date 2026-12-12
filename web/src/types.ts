@@ -4,7 +4,7 @@ export type PlatformKey = 'bilibili' | 'huya' | 'douyu' | 'douyin' | 'youtube' |
 export type StageLayoutMode = 'theater_pip' | 'split_lr' | 'split_tb';
 export type ScreenSourceMode = 'direct_stream' | 'webrtc_screenshare' | 'nas_movie';
 export type NasWanProfile = 'original' | 'wan_8m' | 'wan_4m' | 'wan_2m';
-export type TheaterCameraMode = 'seat' | 'focus' | 'overview' | 'audience';
+export type TheaterCameraMode = 'seat' | 'cinema' | 'focus' | 'overview' | 'audience';
 export type TheaterReactionType =
   | 'cheer'
   | 'oooh'

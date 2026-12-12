@@ -1,6 +1,16 @@
 import type { DecodedScreen } from '../utils/webcodecsScreen';
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { cinemaDistances, cinemaHeights, frameCinema, readCinemaView, saveCinemaView, type CinemaView } from '../utils/cinemaView';
 import * as THREE from 'three';
+import { CinemaVideoTexture } from '../utils/cinemaVideoTexture';
+import { videoSampler } from '../utils/videoSampler';
+import { createDanmakuSurface, DM_HEIGHT, DM_WIDTH } from '../utils/danmakuSurface';
+import { createTheaterInterior } from '../utils/theaterInterior';
+import { useBackgroundWindow, useLowLoad } from '../hooks/usePlaybackBudget';
+import { availableLanes, reflowComments, takeLane } from '../utils/danmakuLayout';
+import { getDanmakuPreferences } from '../hooks/useDanmakuPreferences';
+import { danmakuGeometry } from '../utils/danmakuPreferences';
+import { DanmakuPanel } from './DanmakuPanel';
 import type { Socket } from 'socket.io-client';
 import { animateAvatar, createAvatarModels, updateAvatarAppearance, updateAvatarName, type AvatarReaction } from '../utils/theaterAvatar';
 import {
@@ -16,6 +26,7 @@ import {
 } from '../types';
 
 interface Theater3DStageProps {
+  captureTools?: React.ReactNode;
   renderPaused: boolean;
   decodedScreenRef?: React.RefObject<DecodedScreen | null>;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -32,7 +43,7 @@ interface Theater3DStageProps {
   latestMessage: ChatMessageItem | null;
   nativeDanmaku: ChatMessageItem[];
   danmakuEnabled: boolean;
-  danmakuOpacity: number;
+  onToggleDanmaku: (enabled: boolean) => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
   onChangeCameraMode: (mode: TheaterCameraMode) => void;
@@ -45,7 +56,6 @@ interface ScreenDanmakuItem {
   color: string;
   row: number;
   x: number;
-  speed: number;
   width: number;
 }
 
@@ -122,6 +132,7 @@ interface ParticleBurst {
 }
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
+  captureTools,
   activeVideoRef, decodedScreenRef,
   renderPaused,
   roomState,
@@ -137,7 +148,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   latestMessage,
   nativeDanmaku,
   danmakuEnabled,
-  danmakuOpacity,
+  onToggleDanmaku,
   isFullscreen,
   onToggleFullscreen,
   onChangeCameraMode,
@@ -146,9 +157,17 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 }) => {
   const setRenderPausedRef = useRef<((paused: boolean) => void) | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const lowLoad = useLowLoad();
+  const suspended = useBackgroundWindow() || renderPaused;
+  const [view, setView] = useState(readCinemaView);
+  const adjustView = (next: CinemaView) => {
+    setView(next);
+    saveCinemaView(next);
+  };
 
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
-  const stateRef = useRef({
+  const state = {
+    view,
     activeVideoRef, decodedScreenRef,
     onPickSeat, socket,
     members,
@@ -157,31 +176,15 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     cameraMode,
     houseLightsOn,
     showAvatarNames,
-    renderPaused,
+    renderPaused: suspended, lowLoad,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
-    danmakuOpacity,
-    entryWakeRef,
-  });
-  stateRef.current = {
-    activeVideoRef, decodedScreenRef,
-    onPickSeat, socket,
-    members,
-    myUserId,
-    activeSpeakers,
-    cameraMode,
-    houseLightsOn,
-    showAvatarNames,
-    renderPaused,
-    sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
-    curtainOpen: roomState?.curtainOpen ?? true,
-    screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
-    danmakuEnabled,
-    danmakuOpacity,
     entryWakeRef,
   };
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   const lookOffsetRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
   const lookTimerRef = useRef<number | null>(null);
@@ -189,6 +192,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   const reactionMapRef = useRef(new Map<string, AvatarReaction>());
   const pendingReactionsRef = useRef<TheaterReactionEvent[]>([]);
   const pendingDanmakuRef = useRef<ChatMessageItem[]>([]);
+  const liveQueue = useRef<ChatMessageItem[]>([]);
 
   useEffect(() => {
     if (!latestReaction || stateRef.current.renderPaused) return;
@@ -201,12 +205,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
   useEffect(() => {
     if (stateRef.current.renderPaused || !latestMessage || !latestMessage.danmaku || !latestMessage.text) return;
+    if (!stateRef.current.danmakuEnabled) return;
+    if (pendingDanmakuRef.current.length >= 32) pendingDanmakuRef.current.shift();
     pendingDanmakuRef.current.push(latestMessage);
   }, [latestMessage]);
 
   useEffect(() => {
     if (stateRef.current.renderPaused || !stateRef.current.danmakuEnabled || !nativeDanmaku.length) return;
-    pendingDanmakuRef.current.push(...nativeDanmaku);
+    const queue = liveQueue.current;
+    queue.push(...nativeDanmaku.slice(-24));
+    if (queue.length > 24) queue.splice(0, queue.length - 24);
   }, [nativeDanmaku]);
 
   function queueLook() {
@@ -240,6 +248,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
   useEffect(() => {
     const look = lookOffsetRef.current;
+    look.dragging = false;
     if (look.yaw || look.pitch) {
       look.yaw = 0;
       look.pitch = 0;
@@ -266,135 +275,40 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     // 上限 1.5x 避免 4K/200% 缩放屏渲染 4 倍像素挤占 GPU 投屏硬件编码带宽
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    const scaleForBudget = () => Math.min(1, 1600 / Math.max(1, container.clientWidth), 900 / Math.max(1, container.clientHeight));
+    let lastBudget = stateRef.current.lowLoad;
+    renderer.setPixelRatio(lastBudget ? scaleForBudget() : Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
-    // ==================== 1. 电影院建筑结构与阶梯地台 ====================
-    const wallMat = new THREE.MeshStandardMaterial({ color: '#121218', roughness: 0.92 });
-    const carpetMat = new THREE.MeshStandardMaterial({ color: '#181116', roughness: 0.96 });
-    const acousticRibMat = new THREE.MeshStandardMaterial({ color: '#1c1c26', roughness: 0.85 });
-
-    // 主地板与三层阶梯台
-    const mainFloor = new THREE.Mesh(new THREE.BoxGeometry(15, 0.3, 16), carpetMat);
-    mainFloor.position.set(0, -0.45, -1.5);
-    scene.add(mainFloor);
-
-    for (let r = 0; r < 3; r++) {
-      const riserHeight = (r + 1) * 0.58;
-      const riser = new THREE.Mesh(new THREE.BoxGeometry(11.6, riserHeight, 2.2), carpetMat);
-      riser.position.set(0, riserHeight / 2 - 0.58, -1.8 + r * 2.15);
-      scene.add(riser);
-
-      // 两侧阶梯柔光琥珀色地灯条
-      const stripGeo = new THREE.BoxGeometry(0.08, 0.04, 1.9);
-      const stripMat = new THREE.MeshBasicMaterial({ color: '#f59e0b' });
-      const leftStrip = new THREE.Mesh(stripGeo, stripMat);
-      leftStrip.position.set(-5.2, r * 0.58 - 0.25, -1.8 + r * 2.15);
-      const rightStrip = leftStrip.clone();
-      rightStrip.position.x = 5.2;
-      scene.add(leftStrip, rightStrip);
-    }
-
-    // 左右吸音侧墙 + 装饰竖条 + 天花板 + 后墙
-    const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 8), wallMat);
-    leftWall.rotation.y = Math.PI / 2;
-    leftWall.position.set(-7.4, 3.4, -1.5);
-    const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(16, 8), wallMat);
-    rightWall.rotation.y = -Math.PI / 2;
-    rightWall.position.set(7.4, 3.4, -1.5);
-    const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(15, 16), wallMat);
-    ceiling.rotation.x = Math.PI / 2;
-    ceiling.position.set(0, 7.2, -1.5);
-    const frontWall = new THREE.Mesh(new THREE.PlaneGeometry(15, 8), wallMat);
-    frontWall.position.set(0, 3.4, -9.2);
-    const rearWall = frontWall.clone();
-    rearWall.rotation.y = Math.PI;
-    rearWall.position.z = 6.45;
-    scene.add(leftWall, rightWall, ceiling, frontWall, rearWall);
-
-    for (let z = -7.5; z <= 4.5; z += 1.6) {
-      const ribL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 6.2, 0.45), acousticRibMat);
-      ribL.position.set(-7.3, 3.1, z);
-      const ribR = ribL.clone();
-      ribR.position.x = 7.3;
-      scene.add(ribL, ribR);
-    }
-
-    // 影院四周 4 只固定环绕音箱可视化箱体（坐标与 CinemaAudioEngine FL/FR/SL/SR 声学定位一致）
-    const speakerBoxMat = new THREE.MeshStandardMaterial({ color: '#0d0d12', roughness: 0.45, metalness: 0.35 });
-    const speakerLedMat = new THREE.MeshBasicMaterial({ color: '#38bdf8' });
-    const speakerPositions: Array<[number, number, number, number]> = [
-      [-5.4, 3.2, -8.5, 0.25],
-      [5.4, 3.2, -8.5, -0.25],
-      [-7.05, 3.0, 0.2, Math.PI / 2 - 0.15],
-      [7.05, 3.0, 0.2, -Math.PI / 2 + 0.15],
-    ];
-    for (const [sx, sy, sz, rotY] of speakerPositions) {
-      const spkGroup = new THREE.Group();
-      spkGroup.position.set(sx, sy, sz);
-      spkGroup.rotation.y = rotY;
-      const body = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.78, 0.32), speakerBoxMat);
-      const led = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.03, 0.02), speakerLedMat);
-      led.position.set(0, -0.3, 0.17);
-      spkGroup.add(body, led);
-      scene.add(spkGroup);
-    }
-
-    // ==================== 2. 无损原画 16:9 巨幕 & 电动红丝绒幕布 ====================
-    const screenBezel = new THREE.Mesh(
-      new THREE.BoxGeometry(10.0, 5.8, 0.16),
-      new THREE.MeshStandardMaterial({ color: '#050507', roughness: 0.5 })
-    );
-    screenBezel.position.set(0, 3.05, -8.9);
-    scene.add(screenBezel);
+    const tints = { left: new THREE.Color(0), center: new THREE.Color(0), right: new THREE.Color(0) };
+    const interior = createTheaterInterior(scene, tints);
 
     const screenMat = new THREE.MeshBasicMaterial({
       color: '#ffffff',
+      fog: false,
       toneMapped: false, // 关键：禁用色调映射，确保比赛计分牌与电影原画 100% 锐利无偏色
     });
-    const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(9.6, 5.4), screenMat);
+    const screenMesh = new THREE.Mesh<THREE.PlaneGeometry, THREE.Material>(
+      new THREE.PlaneGeometry(9.6, 5.4), interior.idle
+    );
     screenMesh.position.set(0, 3.05, -8.8);
     scene.add(screenMesh);
 
     // 紧贴 3D 电影荧幕表面的透明弹幕投影层（弹幕随 3D 银幕透视移动，绝不飘到墙壁或浏览器空白处）
-    const dmCanvas = document.createElement('canvas');
-    dmCanvas.width = 1280;
-    dmCanvas.height = 720;
-    const dmCtx = dmCanvas.getContext('2d');
-    const dmTexture = new THREE.CanvasTexture(dmCanvas);
-    dmTexture.colorSpace = THREE.SRGBColorSpace;
-    dmTexture.minFilter = THREE.LinearFilter;
-    dmTexture.magFilter = THREE.LinearFilter;
-    const dmMat = new THREE.MeshBasicMaterial({
-      map: dmTexture,
-      transparent: true,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const dmMesh = new THREE.Mesh(new THREE.PlaneGeometry(9.6, 5.4), dmMat);
-    dmMesh.position.set(0, 3.05, -8.77);
+    const surfaceDM = createDanmakuSurface();
+    const { group: dmMesh, pen: dmCtx } = surfaceDM;
     scene.add(dmMesh);
 
     const activeDanmaku: ScreenDanmakuItem[] = [];
-    const dmRowNextAt = new Array<number>(8).fill(0);
-    let dmCanvasDirty = true;
+    const laneTails = new Float32Array(20);
+    let displayPrefs = getDanmakuPreferences();
+    let reduced = stateRef.current.lowLoad;
+    let layout = danmakuGeometry(displayPrefs, DM_HEIGHT, reduced);
 
-    // 左右天鹅绒电动幕布
-    const velvetMat = new THREE.MeshStandardMaterial({
-      color: '#6b0f1a',
-      roughness: 0.88,
-      metalness: 0.05,
-    });
-    const leftCurtain = new THREE.Mesh(new THREE.BoxGeometry(4.9, 5.55, 0.12), velvetMat);
-    const rightCurtain = new THREE.Mesh(new THREE.BoxGeometry(4.9, 5.55, 0.12), velvetMat);
-    leftCurtain.position.set(-5.15, 3.05, -8.72);
-    rightCurtain.position.set(5.15, 3.05, -8.72);
-    scene.add(leftCurtain, rightCurtain);
-
-    // ==================== 3. Ambilight 银幕实时漫反射动态灯光 ====================
-    const ambientLight = new THREE.AmbientLight('#27273a', 0.85);
+    // Keep the three video-driven bounce lights. Static architecture uses baked light maps.
+    const ambientLight = new THREE.HemisphereLight('#fff4ec', '#706487', 0.44);
     const leftBounce = new THREE.PointLight('#38bdf8', 3.2, 16, 1.4);
     leftBounce.position.set(-5.6, 3.2, -5.5);
     const rightBounce = new THREE.PointLight('#818cf8', 3.2, 16, 1.4);
@@ -402,37 +316,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const centerBounce = new THREE.PointLight('#e2e8f0', 2.4, 15, 1.5);
     centerBounce.position.set(0, 4.4, -4.5);
     const houseLights = new THREE.HemisphereLight('#fff0dc', '#9896aa', 0);
+    let lightLevel = stateRef.current.houseLightsOn ? 1 : 0;
     scene.add(ambientLight, leftBounce, rightBounce, centerBounce, houseLights);
-
-    // ==================== 4. 21 张阶梯 VIP 电影院软包座椅 (可点击换座) ====================
-    const seatMeshes: THREE.Object3D[] = [];
-    const seatLeatherMat = new THREE.MeshStandardMaterial({ color: '#3f1622', roughness: 0.72 });
-    const armrestMat = new THREE.MeshStandardMaterial({ color: '#18181f', roughness: 0.5 });
-
-    for (let sid = 1; sid <= 21; sid++) {
-      const [sx, sy, sz] = getSeatPosition3D(sid);
-      const seatGroup = new THREE.Group();
-      seatGroup.position.set(sx, sy, sz);
-      seatGroup.userData = { seatId: sid };
-
-      const cushion = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.18, 0.76), seatLeatherMat);
-      cushion.position.set(0, -0.1, 0);
-      cushion.userData = { seatId: sid };
-
-      const backrest = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.86, 0.18), seatLeatherMat);
-      backrest.position.set(0, 0.34, 0.31);
-      backrest.rotation.x = -0.1;
-      backrest.userData = { seatId: sid };
-
-      const armL = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.32, 0.72), armrestMat);
-      armL.position.set(-0.46, 0.08, 0.02);
-      const armR = armL.clone();
-      armR.position.x = 0.46;
-
-      seatGroup.add(cushion, backrest, armL, armR);
-      scene.add(seatGroup);
-      seatMeshes.push(cushion, backrest);
-    }
 
     const avatarsRoot = new THREE.Group();
     scene.add(avatarsRoot);
@@ -630,7 +515,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (!lookOffsetRef.current.dragging || stateRef.current.cameraMode !== 'seat') return;
+      const mode = stateRef.current.cameraMode;
+      if (!lookOffsetRef.current.dragging || (mode !== 'seat' && mode !== 'cinema')) return;
       const dx = e.clientX - lookOffsetRef.current.lastX;
       const dy = e.clientY - lookOffsetRef.current.lastY;
       lookOffsetRef.current.lastX = e.clientX;
@@ -640,9 +526,18 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       queueLook();
     };
 
+    const cancelLookDrag = () => {
+      const look = lookOffsetRef.current;
+      look.dragging = false;
+      if (stateRef.current.cameraMode === 'cinema' && (look.yaw || look.pitch)) {
+        look.yaw = look.pitch = 0;
+        queueLook();
+      }
+    };
     const onPointerUp = (e: PointerEvent) => {
       if (!lookOffsetRef.current.dragging) return;
-      lookOffsetRef.current.dragging = false;
+      cancelLookDrag();
+      if (stateRef.current.cameraMode === 'cinema') return;
       const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (moved > 6) return;
 
@@ -650,16 +545,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const hits = raycaster.intersectObjects(seatMeshes, false);
-      if (hits.length > 0) {
-        const sid = hits[0].object.userData?.seatId;
-        if (typeof sid === 'number') {
-          stateRef.current.onPickSeat(sid);
-        }
-      }
+      const [hit] = raycaster.intersectObject(interior.seats, false);
+      if (hit?.instanceId !== undefined) stateRef.current.onPickSeat(hit.instanceId + 1);
     };
 
-    const cancelLookDrag = () => { lookOffsetRef.current.dragging = false; };
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
@@ -669,6 +558,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const onResize = () => {
       if (!container) return;
       camera.aspect = container.clientWidth / Math.max(1, container.clientHeight);
+      const ratio = stateRef.current.lowLoad ? scaleForBudget() : Math.min(window.devicePixelRatio, 1.5);
+      if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
       camera.updateProjectionMatrix();
       renderer.setSize(container.clientWidth, container.clientHeight);
     };
@@ -681,62 +572,71 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let revision = -1, canvasWidth = 0, canvasHeight = 0;
     let videoTexture: THREE.Texture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
-    let lastVideoTime = -1;
-    let streamFrameDirty = true;
-    let lastStreamUploadAt = 0;
-    let rvfcId = 0;
-    const cancelBoundRvfc = () => {
-      if (boundVideo && rvfcId && typeof (boundVideo as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void }).cancelVideoFrameCallback === 'function') {
-        try {
-          (boundVideo as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }).cancelVideoFrameCallback(rvfcId);
-        } catch {}
-      }
-      rvfcId = 0;
-    };
-    const bindRvfc = (el: HTMLVideoElement) => {
-      cancelBoundRvfc();
-      const v = el as HTMLVideoElement & {
-        requestVideoFrameCallback?: (cb: () => void) => number;
-      };
-      if (typeof v.requestVideoFrameCallback !== 'function') return;
-      const onFrame = () => {
-        if (boundVideo !== el) return;
-        streamFrameDirty = true;
-        rvfcId = v.requestVideoFrameCallback!(onFrame);
-      };
-      rvfcId = v.requestVideoFrameCallback(onFrame);
-    };
+    const sampler = videoSampler(8, 4);
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = 8;
     sampleCanvas.height = 4;
     const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
     let lastSampleAt = 0;
+    let projection = 0;
+    const targetTints = { left: new THREE.Color(0), center: new THREE.Color(0), right: new THREE.Color(0) };
+    const sampleRegion = (pixels: Uint8ClampedArray, start: number, end: number, target: THREE.Color) => {
+      let r = 0, g = 0, b = 0;
+      for (let y = 0; y < 4; y++) {
+        for (let x = start; x < end; x++) {
+          const i = (8 * y + x) * 4;
+          r += pixels[i];
+          g += pixels[i + 1];
+          b += pixels[i + 2];
+        }
+      }
+      const weight = 1 / (255 * 4 * (end - start));
+      target.setRGB(r * weight, g * weight, b * weight, THREE.SRGBColorSpace);
+    };
 
+    const applyTints = (pixels: Uint8ClampedArray) => {
+      sampleRegion(pixels, 0, 2, targetTints.left);
+      sampleRegion(pixels, 2, 6, targetTints.center);
+      sampleRegion(pixels, 6, 8, targetTints.right);
+      leftBounce.color.lerp(targetTints.left, 0.2);
+      centerBounce.color.lerp(targetTints.center, 0.2);
+      rightBounce.color.lerp(targetTints.right, 0.2);
+    };
     const targetCamPos = new THREE.Vector3();
     const targetLookAt = new THREE.Vector3();
     const targetCamBasis = new THREE.Matrix4();
     const targetCamRotation = new THREE.Quaternion();
     const baseDir = new THREE.Vector3();
     const lookRotation = new THREE.Euler(0, 0, 0, 'YXZ');
+    let framing: { view: CinemaView; aspect: number; x: number; y: number; frame: ReturnType<typeof frameCinema> } | undefined;
     let lastFrameTime = performance.now();
+    let nextRender = 0;
     let animId = 0;
 
     const animate = (nowPerf: number) => {
       animId = requestAnimationFrame(animate);
       const backgroundShare = !window.syncstageDesktop?.onWindowMinimized && stateRef.current.sharingLocally && (document.hidden || !document.hasFocus());
       if (backgroundShare && nowPerf - lastFrameTime < 100) return;
+      const economy = stateRef.current.lowLoad;
+      if (economy && nowPerf + 0.75 < nextRender) return;
+      if (economy) nextRender = (nowPerf - nextRender > 1000 / 60 ? nowPerf : nextRender) + 1000 / 60;
+      if (lastBudget !== economy) {
+        lastBudget = economy;
+        renderer.setPixelRatio(economy ? scaleForBudget() : Math.min(window.devicePixelRatio, 1.5));
+      }
       const dt = Math.min(0.05, (nowPerf - lastFrameTime) / 1000);
       lastFrameTime = nowPerf;
       const nowMs = Date.now();
       const cur = stateRef.current;
-      houseLights.intensity = THREE.MathUtils.damp(houseLights.intensity, cur.houseLightsOn ? 1.9 : 0, 7, dt);
+      // One fade drives both the actual lights and the baked fixture highlights.
+      lightLevel = THREE.MathUtils.damp(lightLevel, cur.houseLightsOn ? 1 : 0, 7, dt);
+      houseLights.intensity = 1.9 * lightLevel;
 
       // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
       const surface = cur.decodedScreenRef?.current;
       const canvas = surface?.canvas;
       const activeVideoEl = canvas ? null : cur.activeVideoRef.current;
       if (canvas && (boundCanvas !== canvas || canvas.width !== canvasWidth || canvas.height !== canvasHeight)) {
-        cancelBoundRvfc();
         videoTexture?.dispose();
         boundVideo = null;
         boundCanvas = canvas;
@@ -754,21 +654,13 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         videoTexture.needsUpdate = true;
       }
       if (activeVideoEl && activeVideoEl !== boundVideo) {
-        cancelBoundRvfc();
         videoTexture?.dispose();
-        videoTexture = new THREE.VideoTexture(activeVideoEl);
-        videoTexture.colorSpace = THREE.SRGBColorSpace;
-        videoTexture.minFilter = THREE.LinearFilter;
-        videoTexture.magFilter = THREE.LinearFilter;
-        videoTexture.generateMipmaps = false;
+        videoTexture = new CinemaVideoTexture(activeVideoEl);
         videoTexture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         screenMat.map = videoTexture;
         screenMat.needsUpdate = true;
         boundCanvas = null;
         boundVideo = activeVideoEl;
-        lastVideoTime = -1;
-        streamFrameDirty = true;
-        bindRvfc(activeVideoEl);
       }
 
       const hasActiveSignal = Boolean(canvas) || Boolean(
@@ -778,31 +670,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           activeVideoEl.videoWidth > 0
       );
 
-      // 高帧率低开销纹理上传：借助 requestVideoFrameCallback 仅在真实新视频帧到达时上传 GPU，
-      // 同时保留 120ms 兜底防停帧，避免高刷显示器无意义重复上传 1080p/2K 纹理抢占编码 GPU
-      if (videoTexture && activeVideoEl && hasActiveSignal) {
-        if (screenMat.color.getHex() !== 0xffffff) {
-          screenMat.color.setHex(0xffffff);
-        }
-        if (activeVideoEl.srcObject) {
-          if (activeVideoEl.paused) {
-            activeVideoEl.play().catch(() => {});
-          }
-          if (streamFrameDirty || nowPerf - lastStreamUploadAt > 120) {
-            streamFrameDirty = false;
-            lastStreamUploadAt = nowPerf;
-            videoTexture.needsUpdate = true;
-          }
-        } else if (activeVideoEl.currentTime !== lastVideoTime || streamFrameDirty) {
-          lastVideoTime = activeVideoEl.currentTime;
-          streamFrameDirty = false;
-          videoTexture.needsUpdate = true;
-        }
-      } else if (canvas) {
-        screenMat.color.setHex(0xffffff);
-      } else if (screenMat.color.getHex() !== 0x07070c) {
-        screenMat.color.setHex(0x07070c);
+      // Keep the WebRTC receiver playing; texture invalidation belongs to CinemaVideoTexture.
+      if (hasActiveSignal && activeVideoEl?.srcObject && activeVideoEl.paused) {
+        activeVideoEl.play().catch(() => {});
       }
+      screenMesh.material = hasActiveSignal ? screenMat : interior.idle;
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
       const media = canvas || activeVideoEl;
@@ -862,97 +734,90 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         dmMesh.scale.set(1, 1, 1);
       }
 
-      // 每 120ms 低开销采样巨幕左右边缘色彩，平滑驱动影院墙壁漫反射光
-      if (!backgroundShare && media && hasActiveSignal && nowMs - lastSampleAt > 120 && sampleCtx) {
-        lastSampleAt = nowMs;
-        try {
-          sampleCtx.drawImage(media, 0, 0, 8, 4);
-          const px = sampleCtx.getImageData(0, 0, 8, 4).data;
-          leftBounce.color.lerp(new THREE.Color(px[0] / 255, px[1] / 255, px[2] / 255), 0.25);
-          const rIdx = 7 * 4;
-          rightBounce.color.lerp(
-            new THREE.Color(px[rIdx] / 255, px[rIdx + 1] / 255, px[rIdx + 2] / 255),
-            0.25
-          );
-          const cIdx = 3 * 4;
-          centerBounce.color.lerp(
-            new THREE.Color(px[cIdx] / 255, px[cIdx + 1] / 255, px[cIdx + 2] / 255),
-            0.2
-          );
-        } catch {
-          // 若纯浏览器直连无 CORS 头导致画布受限，保持柔和影院氛围光，绝不抛错
+      // Transfer video snapshots to a worker instead of waiting for GPU readback
+      // on the animation thread. Canvas-based desktop shares keep their own path.
+      if (!backgroundShare && media && videoTexture && hasActiveSignal && nowPerf - lastSampleAt > (economy ? 360 : 120)) {
+        lastSampleAt = nowPerf;
+        const { repeat, offset } = videoTexture;
+        const x = offset.x * width, y = (1 - offset.y - repeat.y) * height;
+        const w = repeat.x * width, h = repeat.y * height;
+        const asyncSample = activeVideoEl && sampler.sample([activeVideoEl], ([pixels]) => {
+          if (activeVideoEl === boundVideo) applyTints(pixels);
+        }, [x,y,w,h]);
+        if (!asyncSample && sampleCtx && !lookOffsetRef.current.dragging) {
+          try {
+            sampleCtx.drawImage(media,x,y,w,h,0,0,8,4);
+            applyTints(sampleCtx.getImageData(0,0,8,4).data);
+          } catch { sampleCanvas.width = 8; }
         }
       }
 
+      // Room lights take priority. Fade the decorative lighting independently of
+      // movie brightness, so a flash or a black frame cannot turn the fixtures on.
+      projection = THREE.MathUtils.damp(projection, hasActiveSignal && cur.curtainOpen ? 1 : 0, 3.8, dt);
+      // Smooth the screen surround between samples. Prop effects can still
+      // override the room lights without flashing the perimeter of the movie.
+      const mix = 1 - Math.exp(-2 * dt);
+      tints.left.lerp(targetTints.left, mix);
+      tints.center.lerp(targetTints.center, mix);
+      tints.right.lerp(targetTints.right, mix);
+      const { r, g, b } = tints.center;
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const darkAmbient = THREE.MathUtils.lerp(0.44, 0.044 + 0.08 * luma, projection);
+      ambientLight.intensity = THREE.MathUtils.lerp(darkAmbient, 3.85, lightLevel);
+      leftBounce.intensity = rightBounce.intensity = THREE.MathUtils.lerp(0.95 - 0.40 * projection, 3.2, lightLevel);
+      centerBounce.intensity = THREE.MathUtils.lerp(1.3 - 0.52 * projection, 2.4, lightLevel);
+
       // 消费新弹幕并绘制到 3D 电影荧幕表面
-      dmMesh.visible = cur.danmakuEnabled;
       if (dmCtx) {
-        while (pendingDanmakuRef.current.length > 0) {
-          const msg = pendingDanmakuRef.current.shift()!;
-          if (!cur.danmakuEnabled) continue;
-          const display = msg.text;
-          dmCtx.font = 'bold 34px "Microsoft YaHei", "PingFang SC", sans-serif';
-          const tw = Math.ceil(dmCtx.measureText(display).width);
-          let bestRow = 0;
-          let earliest = dmRowNextAt[0];
-          for (let r = 0; r < dmRowNextAt.length; r++) {
-            if (dmRowNextAt[r] <= nowMs) {
-              bestRow = r;
-              break;
-            }
-            if (dmRowNextAt[r] < earliest) {
-              earliest = dmRowNextAt[r];
-              bestRow = r;
-            }
+        const friends = pendingDanmakuRef.current;
+        const live = liveQueue.current;
+        if (!cur.danmakuEnabled) {
+          friends.length = live.length = activeDanmaku.length = 0;
+        }
+        const next = getDanmakuPreferences();
+        if (displayPrefs !== next || reduced !== economy) {
+          const previous = layout;
+          displayPrefs = next;
+          reduced = economy;
+          layout = danmakuGeometry(next, DM_HEIGHT, economy);
+          if (previous.font !== layout.font) {
+            dmCtx.font = layout.font;
+            for (const item of activeDanmaku) item.width = Math.ceil(dmCtx.measureText(item.text).width);
           }
-          const speed = 155 + Math.min(95, display.length * 2.5);
-          dmRowNextAt[bestRow] = nowMs + Math.max(1400, ((tw + 140) / speed) * 1000);
+          if (previous.rows !== layout.rows || previous.font !== layout.font || previous.gap !== layout.gap ||
+              previous.overlap !== layout.overlap) {
+            reflowComments(laneTails, activeDanmaku, layout.rows, layout.gap, layout.overlap);
+          }
+        }
+        while (live.length && nowMs - live[0].timestamp > 2800) live.shift();
+        if (friends.length || live.length) availableLanes(laneTails, activeDanmaku, layout.overlap);
+        const limit = economy ? 40 : (layout.overlap ? 120 : 80);
+        while ((friends.length || live.length) && activeDanmaku.length < limit) {
+          const bestRow = takeLane(laneTails, DM_WIDTH, layout.rows, layout.gap);
+          if (bestRow < 0) break;
+          const msg = friends.shift() ?? live.shift()!;
+          const display = msg.text;
+          dmCtx.font = layout.font;
+          const tw = Math.ceil(dmCtx.measureText(display).width);
           activeDanmaku.push({
             text: display,
             color: msg.color || '#ffffff',
             row: bestRow,
-            x: dmCanvas.width + 24,
-            speed,
+            x: DM_WIDTH + 24,
             width: tw,
           });
         }
 
-        if (activeDanmaku.length > 0 || dmCanvasDirty) {
-          dmCtx.clearRect(0, 0, dmCanvas.width, dmCanvas.height);
-          if (cur.danmakuEnabled && activeDanmaku.length > 0) {
-            dmCtx.save();
-            dmCtx.globalAlpha = Math.max(0.2, Math.min(1, cur.danmakuOpacity));
-            dmCtx.font = 'bold 34px "Microsoft YaHei", "PingFang SC", sans-serif';
-            dmCtx.textBaseline = 'top';
-            dmCtx.lineJoin = 'round';
-            dmCtx.lineWidth = 6;
-            dmCtx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
-            for (let i = activeDanmaku.length - 1; i >= 0; i--) {
-              const item = activeDanmaku[i];
-              item.x -= item.speed * dt;
-              if (item.x + item.width < -40) {
-                activeDanmaku.splice(i, 1);
-                continue;
-              }
-              const y = 26 + item.row * 54;
-              dmCtx.strokeText(item.text, item.x, y);
-              dmCtx.fillStyle = item.color;
-              dmCtx.fillText(item.text, item.x, y);
-            }
-            dmCtx.restore();
-            dmCanvasDirty = true;
-          } else {
-            dmCanvasDirty = false;
-          }
-          dmTexture.needsUpdate = true;
+        for (let i = activeDanmaku.length - 1; i >= 0; i--) {
+          const item = activeDanmaku[i];
+          item.x -= layout.speed * dt;
+          if (item.x + item.width < -40) activeDanmaku.splice(i, 1);
         }
+        surfaceDM.draw(activeDanmaku, layout);
       }
-
-      // 电动红丝绒幕布平滑开合
-      const leftTargetX = cur.curtainOpen ? -7.35 : -2.45;
-      const rightTargetX = cur.curtainOpen ? 7.35 : 2.45;
-      leftCurtain.position.x += (leftTargetX - leftCurtain.position.x) * 0.06;
-      rightCurtain.position.x += (rightTargetX - rightCurtain.position.x) * 0.06;
+      dmMesh.visible = cur.danmakuEnabled && activeDanmaku.length > 0;
+      interior.update(cur.curtainOpen, lightLevel, projection, screenMesh.scale, dt, nowPerf);
 
       if (avatarMembers !== cur.members) {
         avatarMembers = cur.members;
@@ -980,7 +845,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         updateAvatarAppearance(rig, member.avatar);
         const [x, y, z] = getSeatPosition3D(member.seatId);
         const mine = member.userId === cur.myUserId;
-        rig.group.visible = !(mine && cur.cameraMode === 'seat');
+        rig.group.visible = !(mine && (cur.cameraMode === 'seat' || cur.cameraMode === 'cinema'));
         updateAvatarName(rig, member.nickname, cur.showAvatarNames && rig.group.visible);
         rig.group.position.set(x, y, z);
         rig.group.rotation.y = Math.atan2(x, z + 8.8);
@@ -1116,7 +981,24 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const me = cur.members.find((m) => m.userId === cur.myUserId);
       const mySeatPos = me?.seatId ? getSeatPosition3D(me.seatId) : [0, 0.58, 0.35];
 
-      if (cur.cameraMode === 'focus') {
+      let viewFov = 56;
+      const look = lookOffsetRef.current;
+      const lookingAround = look.dragging && Math.hypot(look.yaw, look.pitch) > 0.04;
+      if (cur.cameraMode === 'cinema' && !lookingAround) {
+        const { x, y } = screenMesh.scale;
+        const { aspect } = camera;
+        if (!framing || framing.view !== cur.view || framing.x !== x || framing.y !== y || framing.aspect !== aspect) {
+          framing = { view: cur.view, aspect, x, y, frame: frameCinema(cur.view, 9.6 * x, 5.4 * y, aspect) };
+        }
+        const { frame } = framing;
+        targetLookAt.copy(screenMesh.position);
+        targetLookAt.y += frame.rise;
+        targetCamPos.copy(targetLookAt);
+        targetCamPos.z += frame.distance;
+        viewFov = frame.fov;
+        // Keep comments inside the framed picture without distorting glyphs.
+        dmMesh.scale.setScalar(Math.min(screenMesh.scale.x, screenMesh.scale.y));
+      } else if (cur.cameraMode === 'focus') {
         targetCamPos.set(0, 3.05, -3.25);
         targetLookAt.set(0, 3.05, -8.8);
       } else if (cur.cameraMode === 'overview') {
@@ -1141,7 +1023,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const wakeFovBoost = Math.max(0, 1 - (cur.entryWakeRef?.current ?? 1)) * 7;
       const targetFov = (cur.cameraMode === 'audience'
         ? THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * Math.atan2(4.8, 6.2 * camera.aspect)), 56, 100)
-        : 56) + wakeFovBoost;
+        : viewFov) + wakeFovBoost;
       if (Math.abs(camera.fov - targetFov) > 0.01) {
         camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 9, dt);
         camera.updateProjectionMatrix();
@@ -1159,6 +1041,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if (paused) {
         pendingReactionsRef.current.length = 0;
         pendingDanmakuRef.current.length = 0;
+        liveQueue.current.length = activeDanmaku.length = 0;
       } else {
         lastFrameTime = performance.now();
         animId = requestAnimationFrame(animate);
@@ -1168,7 +1051,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     return () => {
       setRenderPausedRef.current = null;
       cancelAnimationFrame(animId);
-      cancelBoundRvfc();
+      sampler.dispose();
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
@@ -1194,8 +1077,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         bb.texture.dispose();
         bb.material.dispose();
       }
-      dmTexture.dispose();
-      dmMat.dispose();
+      interior.dispose();
+      screenMesh.geometry.dispose();
+      screenMat.dispose();
+      surfaceDM.dispose();
       videoTexture?.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
@@ -1203,14 +1088,40 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, []);
 
   useEffect(() => {
-    setRenderPausedRef.current?.(renderPaused);
-  }, [renderPaused]);
+    setRenderPausedRef.current?.(suspended);
+  }, [suspended]);
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">
+      {cameraMode === 'cinema' && (
+        <div className="cinema-controls" title="仅自己可见 · 按住画面拖动可临时环顾">
+          <div role="group" aria-label="观影距离">
+            <span>距离</span>
+            {cinemaDistances.map(distance => (
+              <button key={distance} type="button" aria-pressed={view.distance === distance}
+                onClick={() => adjustView({ ...view, distance })}>{distance}</button>
+            ))}
+          </div>
+          <div role="group" aria-label="视线高度">
+            <span>视线</span>
+            {cinemaHeights.map(height => (
+              <button key={height} type="button" aria-pressed={view.height === height}
+                onClick={() => adjustView({ ...view, height })}>{height}</button>
+            ))}
+          </div>
+          <button type="button" onClick={() => onChangeCameraMode('seat')}>回到座位</button>
+        </div>
+      )}
       {/* 全屏模式下右上角精简悬浮控制条 */}
       {isFullscreen && (
-        <div className="absolute top-3 right-3 z-30 flex items-center gap-1.5 rounded-xl bg-zinc-950/75 border border-zinc-700/80 px-2.5 py-1.5 text-xs text-zinc-200 backdrop-blur opacity-80 hover:opacity-100 transition">
+        <div className="cinema-fullscreen-bar absolute top-3 right-3 z-30 flex flex-wrap items-center gap-1.5 rounded-xl bg-zinc-950/75 border border-zinc-700/80 px-2.5 py-1.5 text-xs text-zinc-200 backdrop-blur opacity-80 hover:opacity-100 transition">
+          {captureTools}
+          <DanmakuPanel enabled={danmakuEnabled} onToggle={onToggleDanmaku} />
+          <button type="button" aria-pressed={cameraMode === 'cinema'}
+            onClick={() => onChangeCameraMode(cameraMode === 'cinema' ? 'seat' : 'cinema')}
+            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700 aria-pressed:bg-sky-600">
+            沉浸观影
+          </button>
           <button
             type="button"
             onClick={() => onChangeCameraMode(cameraMode === 'focus' ? 'seat' : 'focus')}

@@ -5,7 +5,8 @@ import type { Socket } from 'socket.io-client';
 import type { RoomStateSnapshot, StreamIdentity, StreamSlot } from '../types';
 import { streamTransport, unwrapProxyUrl } from '../utils/streamSelection';
 import { monitorStream } from '../utils/streamReconnect';
-import { planHlsDelay } from '../utils/hlsDelay';
+import { observeDvrDrift, planHlsDelay } from '../utils/hlsDelay';
+import { getLowLoad, useBackgroundWindow, useLowLoad } from './usePlaybackBudget';
 
 const LIVE_HLS_FORWARD_BUFFER = { primary: 105, secondary: 105 };
 
@@ -32,6 +33,7 @@ interface HlsDelayState {
   holding: boolean;
   heldAt: number | null;
   locked?: boolean;
+  driftSince?: number;
 }
 
 export interface LiveTimeshiftState {
@@ -86,8 +88,16 @@ export function useSyncPlayer({
   onStreamExhausted,
 }: UseSyncPlayerParams) {
   const hlsRef = useRef<Hls | null>(null);
+  const background = useBackgroundWindow();
+  const lowLoad = useLowLoad();
   const flvRef = useRef<Mpegts.Player | null>(null);
   const secHlsRef = useRef<Hls | null>(null);
+  useEffect(() => {
+    const hls = secHlsRef.current;
+    if (hls && window.syncstageDesktop?.buildHlsDvrUrl && hls.config.liveSyncDurationCount === 2) {
+      hls.config.maxBufferLength = lowLoad ? 12 : 30;
+    }
+  }, [lowLoad]);
   const secFlvRef = useRef<Mpegts.Player | null>(null);
   const hlsDelays = useRef<Partial<Record<StreamSlot, HlsDelayState>>>({});
   const fineNudgeRef = useRef<{ remainingSec: number; timer: number; lastWallMs: number } | null>(null);
@@ -346,7 +356,8 @@ export function useSyncPlayer({
             lowLatencyMode: isLive && !useLocalHlsDvr,
             enableWorker: true,
             backBufferLength: isLive ? 180 : 30,
-            maxBufferLength: useLocalHlsDvr ? 30 : isLive ? LIVE_HLS_FORWARD_BUFFER[slot] : 30,
+            maxBufferLength: useLocalHlsDvr ? (slot === 'secondary' && getLowLoad() ? 12 : 30)
+              : isLive ? LIVE_HLS_FORWARD_BUFFER[slot] : 30,
             maxMaxBufferLength: useLocalHlsDvr ? 60 : isLive ? 180 : 60,
             maxBufferSize: isLive ? 120 * 1000 * 1000 : 60 * 1000 * 1000,
             liveSyncDurationCount: useLocalHlsDvr ? 2 : 3,
@@ -764,16 +775,20 @@ export function useSyncPlayer({
     const { start, end } = hls && !isLocalDvr ? bufferedWindow(el) : getLiveWindow(el, false);
     const targetChanged = Boolean(previous && Math.abs(previous.target - target) > 0.5);
 
-    // Once locked in on local DVR, stop fighting the 2-second stair-stepped live edge `end`.
-    // Keep 1.0x (or yield to active fine rate-nudge) unless target changes or we near DVR eviction.
+    const drift = target - (end - el.currentTime);
+    const observation = observeDvrDrift(drift, previous?.driftSince, performance.now(),
+      playing && !el.seeking && !(slot === 'primary' && fineNudgeRef.current));
+    const recover = isLocalDvr && previous?.locked && observation.recover;
     if (
       isLocalDvr &&
       previous?.locked &&
+      !recover &&
       !forceSeek &&
       !targetChanged &&
       end > start &&
       el.currentTime >= start + 1.5
     ) {
+      previous.driftSince = observation.since;
       if (!(slot === 'primary' && fineNudgeRef.current)) {
         el.playbackRate = 1.0;
       }
@@ -782,7 +797,7 @@ export function useSyncPlayer({
     }
 
     const plan = planHlsDelay(el.currentTime, start, end, target, previous?.heldAt ?? null,
-      forceSeek || targetChanged);
+      forceSeek || targetChanged || Boolean(recover));
     const seek = plan.time !== null && Math.abs(el.currentTime - plan.time) > 0.05;
     const locked = isLocalDvr && !plan.hold && (seek || (plan.drift !== null && Math.abs(plan.drift) <= 2.2));
     hlsDelays.current[slot] = { target, holding: plan.hold, heldAt: plan.hold ? plan.time : null, locked };
@@ -804,7 +819,8 @@ export function useSyncPlayer({
     if (!hlsDelays.current[slot]) return false;
     delete hlsDelays.current[slot];
     const hls = slot === 'primary' ? hlsRef.current : secHlsRef.current;
-    if (hls) hls.config.maxBufferLength = LIVE_HLS_FORWARD_BUFFER[slot];
+    if (hls) hls.config.maxBufferLength = window.syncstageDesktop?.buildHlsDvrUrl
+      ? (slot === 'secondary' && getLowLoad() ? 12 : 30) : LIVE_HLS_FORWARD_BUFFER[slot];
     return true;
   }, []);
 
@@ -1199,10 +1215,9 @@ export function useSyncPlayer({
           });
         }
       }
-      // 150ms 高频更新点播进度条与直播回播窗口，让进度条滑动丝滑顺畅
-    }, 150);
+    }, background ? 1500 : lowLoad ? 350 : 150);
     return () => clearInterval(timer);
-  }, [videoRef, clientIsLan, getLiveWindow, primaryNativeDelay]);
+  }, [videoRef, clientIsLan, getLiveWindow, primaryNativeDelay, background, lowLoad]);
 
   // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步；若 baseMediaTime 显式变化则强制硬跳转（避免 ≤2.2s 微调不立即跳）
   const prevBaseMediaRef = useRef<number | undefined>(undefined);
@@ -1256,9 +1271,9 @@ export function useSyncPlayer({
         ? previous : { primary, secondary });
     };
     update();
-    const timer = window.setInterval(update, 150);
+    const timer = window.setInterval(update, background ? 1500 : lowLoad ? 350 : 150);
     return () => window.clearInterval(timer);
-  }, [getLiveWindow, videoRef, secondaryAudioRef, primaryDelay, secondaryDelay, primaryNativeDelay, secondaryNativeDelay]);
+  }, [getLiveWindow, videoRef, secondaryAudioRef, primaryDelay, secondaryDelay, primaryNativeDelay, secondaryNativeDelay, background, lowLoad]);
 
   return {
     driftMs,

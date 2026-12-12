@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import type { FanAvatar } from '../types';
 import type { FavoriteTeam } from '../utils/favoriteTeams';
 import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
+import { LoadOption, PlaybackTools } from './PlaybackTools';
 
 const palettes = {
   jacketColor: ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'],
@@ -18,7 +19,10 @@ export function savedAvatarColor(field: AvatarColor) {
   return field === 'jacketColor' ? '#3b82f6' : '#22d3ee';
 }
 
-export function LobbySettings({ avatar, team, appVersion, update, onAvatar, onSelectTeam, onClose }: {
+export function LobbySettings({
+  avatar, team, appVersion, update, onAvatar, onSelectTeam, onClose,
+  roomEntryAnimation, onRoomEntryAnimationChange,
+}: {
   avatar: FanAvatar;
   team?: FavoriteTeam;
   appVersion?: string;
@@ -26,6 +30,8 @@ export function LobbySettings({ avatar, team, appVersion, update, onAvatar, onSe
   onAvatar: (field: AvatarColor, color: string) => void;
   onSelectTeam: () => void;
   onClose: () => void;
+  roomEntryAnimation: boolean;
+  onRoomEntryAnimationChange: (enabled: boolean) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -44,10 +50,12 @@ export function LobbySettings({ avatar, team, appVersion, update, onAvatar, onSe
       onCancel={event => { event.preventDefault(); close(); }}>
       <header className="flex items-center justify-between gap-3">
         <h2 id="lobby-settings-title" className="text-xl font-semibold">设置</h2>
+        <PlaybackTools label="反馈问题" />
         <button type="button" aria-label="关闭设置" className="lobby-icon-button" onClick={close}><X size={17} /></button>
       </header>
       <section className="lobby-settings__section">
         <h3 className="font-semibold">外观</h3>
+        <LoadOption />
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="lobby-muted inline-flex items-center gap-2">
             {team && <img src={team.logoUrl} alt="" width={22} height={22} />}
@@ -55,6 +63,11 @@ export function LobbySettings({ avatar, team, appVersion, update, onAvatar, onSe
           </span>
           <button type="button" className="lobby-button" onClick={() => { close(); onSelectTeam(); }}>选择主队</button>
         </div>
+        <label className="flex min-h-10 items-center justify-between gap-3 text-sm">
+          <span>进房动画</span>
+          <input type="checkbox" checked={roomEntryAnimation}
+            onChange={event => onRoomEntryAnimationChange(event.currentTarget.checked)} />
+        </label>
         {!team && (['jacketColor', 'glowstickColor'] as const).map(field => (
           <fieldset key={field} className="min-w-0">
             <legend className="mb-2 text-sm">{field === 'jacketColor' ? '队服配色' : '应援棒颜色'}</legend>

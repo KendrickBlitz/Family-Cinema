@@ -4,8 +4,12 @@ import { JoinLobbyModal } from './components/JoinLobbyModal';
 import { RoomEntryTransition, type EmblemSnapshot, type RoomEntryPhase, type WordmarkRect } from './components/RoomEntryTransition';
 import { FavoriteTeamDialog } from './components/FavoriteTeamDialog';
 import { HostApprovalBar } from './components/HostApprovalBar';
-import { UpdateModal } from './components/UpdateModal';
+import { useFrameCapture } from './hooks/useFrameCapture';
+import { UpdateModal, useUpdateTransfer } from './components/UpdateModal';
 import { Theater3DStage } from './components/Theater3DStage';
+import { useCinemaControls } from './hooks/useCinemaControls';
+import './components/CinemaView.css';
+import { recordEvent } from './utils/playbackReport';
 import { SideInteractionDock } from './components/SideInteractionDock';
 import { VoiceSettingsDialog } from './components/VoiceSettingsDialog';
 import { virtualKey } from './utils/voiceInput';
@@ -47,6 +51,14 @@ import {
 export default function App() {
   const [auth, setAuth] = useState<AuthSessionBundle | null>(null);
   const [favoriteTeam, setFavoriteTeam] = useState(loadFavoriteTeam);
+  const [roomEntryAnimation, setRoomEntryAnimation] = useState(() => {
+    try { return localStorage.getItem('syncstage_room_entry_animation') !== 'false'; }
+    catch { return true; }
+  });
+  const handleRoomEntryAnimationChange = (enabled: boolean) => {
+    setRoomEntryAnimation(enabled);
+    try { localStorage.setItem('syncstage_room_entry_animation', String(enabled)); } catch {}
+  };
   const [entryPhase, setEntryPhase] = useState<RoomEntryPhase>('idle');
   const [entryWordmarkRect, setEntryWordmarkRect] = useState<WordmarkRect | null>(null);
   const [entryAudioGain, setEntryAudioGain] = useState(1);
@@ -54,12 +66,17 @@ export default function App() {
   const pendingAuthRef = useRef<AuthSessionBundle | null>(null);
 
   const handleStartRoomEntry = useCallback((bundle: AuthSessionBundle) => {
+    if (!roomEntryAnimation) {
+      setAuth(bundle);
+      return;
+    }
     const emblemEls = Array.from(document.querySelectorAll<HTMLElement>('.lobby-team-theme__emblem'));
     const emblems: EmblemSnapshot[] = emblemEls
       .map((emEl) => {
         const text = emEl.textContent || '';
         if (!text.trim()) return null;
         const r = emEl.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return null;
         const style = window.getComputedStyle(emEl);
         const fontSize = parseFloat(style.fontSize) || 14;
         const lineHeight = parseFloat(style.lineHeight) || fontSize * 0.87;
@@ -99,7 +116,7 @@ export default function App() {
     entryWakeRef.current = 0;
     setEntryAudioGain(0);
     setEntryPhase('exiting');
-  }, [favoriteTeam]);
+  }, [favoriteTeam, roomEntryAnimation]);
 
   const handleMountTheater = useCallback(() => {
     if (pendingAuthRef.current) {
@@ -128,7 +145,9 @@ export default function App() {
   const [latestReaction, setLatestReaction] = useState<TheaterReactionEvent | null>(null);
   const [wanEgressMbps, setWanEgressMbps] = useState<number>(0);
   const [toastBanner, setToastBanner] = useState<string | null>(null);
-  const [update, setUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [availableUpdate, setUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const transfer = useUpdateTransfer();
+  const update = transfer.pinned ?? availableUpdate;
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [showUpdate, setShowUpdate] = useState(false);
   const updateCheck = useRef<Promise<DesktopUpdateCheck> | null>(null);
@@ -142,9 +161,16 @@ export default function App() {
     setShowAvatarNames(show);
     try { localStorage.setItem('syncstage_avatar_names', String(show)); } catch {}
   };
-  const [sidePanelOpen, setSidePanelOpen] = useState(false);
+  const cinema = cameraMode === 'cinema';
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [regularPanel, setRegularPanel] = useState(false);
+  const [cinemaPanel, setCinemaPanel] = useState(false);
+  const sidePanelOpen = cinema ? cinemaPanel : regularPanel;
+  const setSidePanelOpen = cinema ? setCinemaPanel : setRegularPanel;
+  const cinemaOverlay = cinema && (!cinemaPanel || isFullscreen);
+  const roomShell = useCinemaControls(cinemaOverlay, knocks.length);
+  useEffect(() => { if (!cinema) setCinemaPanel(false); }, [cinema]);
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
-  const [danmakuOpacity, setDanmakuOpacity] = useState(0.9);
   const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
     try { return localStorage.getItem('syncstage_spatial_voice') === 'true'; }
     catch { return false; }
@@ -156,7 +182,6 @@ export default function App() {
   const [autoDucking, setAutoDucking] = useState(true);
   const [showObsModal, setShowObsModal] = useState(false);
   const [autoAlignProgress, setAutoAlignProgress] = useState<number | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [layoutMode, setLayoutMode] = useState<StageLayoutMode>('theater_pip');
   const [splitRatio, setSplitRatio] = useState(50);
   const [pipPlacement, setPipPlacement] = useState<PipPlacement>({});
@@ -254,6 +279,7 @@ export default function App() {
   };
 
   const checkForUpdate = useCallback(async (manual = false) => {
+    if (transfer.pinned) return;
     const check = window.syncstageDesktop?.checkForUpdate;
     if (!check) return;
     try {
@@ -278,7 +304,7 @@ export default function App() {
     } catch (error) {
       if (manual) showToast(error instanceof Error ? error.message : '检查更新失败，请重试。');
     }
-  }, [showToast]);
+  }, [showToast, transfer.pinned]);
 
   useEffect(() => {
     if (!window.syncstageDesktop?.checkForUpdate) return;
@@ -435,7 +461,7 @@ export default function App() {
     let disposed = false;
     let activeCtrl: AbortController | null = null;
     const timer = window.setInterval(async () => {
-      if (disposed || !autoAlignedActiveRef.current || autoAlignAbortRef.current || activeCtrl) return;
+      if (disposed || document.hidden || !autoAlignedActiveRef.current || autoAlignAbortRef.current || activeCtrl) return;
       if (!syncPlayerRef.current.isPrimarySettled()) return;
       const ctrl = new AbortController();
       activeCtrl = ctrl;
@@ -482,11 +508,20 @@ export default function App() {
     setSplitRatio(50);
     setPipPlacement({});
     setViewerCrop(null);
-    setSidePanelOpen(false);
+    setCameraMode('seat');
+    setRegularPanel(false);
+    setKnocks([]);
     liveDanmaku.setEnabled(false);
   }, [auth?.token, liveDanmaku.setEnabled]);
 
   const syncPlayerRef = useRef(syncPlayer);
+  useEffect(() => { recordEvent(auth ? 'room' : 'lobby'); }, [auth?.token]);
+  useEffect(() => {
+    if (syncPlayer.streamError) recordEvent('error', syncPlayer.streamError);
+  }, [syncPlayer.streamError]);
+  useEffect(() => {
+    if (auth) recordEvent(voice.connected ? 'online' : 'offline');
+  }, [auth?.token, voice.connected]);
   syncPlayerRef.current = syncPlayer;
 
   useEffect(() => {
@@ -927,20 +962,26 @@ export default function App() {
       const settleDeadline = performance.now() + 18_000;
       const minSettleMs = didCoarseSeek ? 1800 : 300;
       const stage2Start = performance.now();
+      let settled = false;
       while (!ctrl.signal.aborted && performance.now() < settleDeadline) {
         if (
           performance.now() - stage2Start >= minSettleMs &&
           syncPlayerRef.current.isPrimarySettled() &&
           secondaryAudioRef.current &&
           !secondaryAudioRef.current.paused &&
-          !secondaryAudioRef.current.seeking
+          !secondaryAudioRef.current.seeking && secondaryAudioRef.current.readyState >= 2
         ) {
+          settled = true;
           break;
         }
         await new Promise((r) => window.setTimeout(r, 250));
       }
       if (ctrl.signal.aborted) return;
 
+      if (!settled) {
+        showToast('等待双路恢复播放超时，已退出精修，请在两路出图后重试');
+        return;
+      }
       setAutoAlignProgress(90);
       const fine = await measureFineVisualResidual(
         directVideoRef.current,
@@ -959,7 +1000,7 @@ export default function App() {
           syncPlayerRef.current.applyFineNudge(fine.residualSec);
           showToast(`🎯 精修测得残差 ${signedRes}，正在无感变速收口至 ±50ms…`);
         } else {
-          await handleAdjustSecondaryOffset(alignmentOffset + result.deltaSec + fine.residualSec);
+          await handleAdjustSecondaryOffset(alignmentOffset + (didCoarseSeek ? result.deltaSec : 0) + fine.residualSec);
           showToast(`🎯 精修二次修正 ${signedRes}`);
         }
       } else if (!didCoarseSeek && Math.abs(result.deltaSec) >= 0.08) {
@@ -968,22 +1009,42 @@ export default function App() {
       } else {
         showToast(`${result.message}（已完成粗对齐，后续将后台自动防漂移）`);
       }
+    } catch {
+      if (!ctrl.signal.aborted) showToast('自动对齐未完成，请检查两路播放后重试');
     } finally {
-      if (autoAlignAbortRef.current === ctrl) autoAlignAbortRef.current = null;
-      setAutoAlignProgress(null);
+      if (autoAlignAbortRef.current === ctrl) {
+        autoAlignAbortRef.current = null;
+        setAutoAlignProgress(null);
+      }
     }
   }, [socket, roomState?.secondaryStream, alignHistory, alignmentOffset, handleAdjustSecondaryOffset, showToast]);
 
+  useEffect(() => {
+    if (auth?.user.role !== 'host' || !alignmentPrimaryUrl || !alignmentSecondaryUrl) return;
+    const align = (event: KeyboardEvent) => {
+      if (event.code !== 'KeyA' || event.repeat || event.isComposing || event.defaultPrevented ||
+          event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+          document.querySelector('dialog[open]') ||
+          document.activeElement?.closest('input, textarea, select, [contenteditable=true]')) return;
+      const { mode, key } = voiceRef.current.settings;
+      if (mode !== 'activity' && key === event.code) return;
+      void handleAutoAlign();
+    };
+    window.addEventListener('keydown', align);
+    return () => window.removeEventListener('keydown', align);
+  }, [auth?.user.role, alignmentPrimaryUrl, alignmentSecondaryUrl, handleAutoAlign]);
+
   const updateButton = window.syncstageDesktop?.checkForUpdate ? {
     version: update?.latestVersion,
+    status: transfer.status,
     checking: checkingUpdate,
     onClick: () => {
-      if (update) setShowUpdate(true);
+      if (update && !transfer.error) setShowUpdate(true);
       else void checkForUpdate(true);
     },
   } : undefined;
   const updateDialog = showUpdate && update && (
-    <UpdateModal update={update} onClose={() => setShowUpdate(false)} />
+    <UpdateModal update={update} transfer={transfer} onClose={() => setShowUpdate(false)} />
   );
   const voiceSettingsDialog = showVoiceSettings && (
     <VoiceSettingsDialog voice={voice} sharing={voice.isScreenSharing} onClose={() => setShowVoiceSettings(false)} />
@@ -1018,6 +1079,12 @@ export default function App() {
     />
   );
 
+  const sharingScreen = roomState?.sourceMode === 'webrtc_screenshare';
+  const captureKey = !auth ? undefined : sharingScreen ? roomState?.screenSharerIdentity || undefined
+    : roomState?.sourceMode === 'nas_movie' ? roomState.nasMovie?.ticket : roomState?.streamUrl;
+  const captureTools = useFrameCapture(captureKey, () => sharingScreen
+    ? voice.localPreviewSuspended ? null : voice.decodedScreenRef.current?.canvas ?? screenShareVideoRef.current
+    : directVideoRef.current, showToast);
   if (!auth) {
     const appVersion = window.syncstageDesktop?.appVersion;
     return (
@@ -1027,7 +1094,7 @@ export default function App() {
         {favoriteTeamDialog}
         <div>
           <JoinLobbyModal onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
-            entryPhase={entryPhase}
+            entryPhase={entryPhase} roomEntryAnimation={roomEntryAnimation} onRoomEntryAnimationChange={handleRoomEntryAnimationChange}
             onOpenVoice={() => setShowVoiceSettings(true)} onOpenTeam={() => setShowFavoriteTeam(true)} />
           {toastBanner && (
             <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
@@ -1056,6 +1123,8 @@ export default function App() {
 
   const room = (
     <div
+      ref={roomShell}
+      data-cinema={cinemaOverlay || undefined}
       onClick={() => voice.unlockAudio()}
       data-entry-ui={entryUiState}
       data-entry-stage={entryPhase}
@@ -1065,6 +1134,7 @@ export default function App() {
 
       <div className="room-ui-top">
       <HostApprovalBar
+        captureTools={captureTools}
         serverUrl={auth.serverUrl}
         token={auth.token}
         e2eePassphrase={e2eePassphrase}
@@ -1115,6 +1185,8 @@ export default function App() {
         onLeaveRoom={handleLeaveRoom}
         onNotify={showToast}
         updateButton={updateButton}
+        voiceConnected={voice.connected}
+        playbackIssue={syncPlayer.streamError || voice.e2eeError}
       />
       </div>
 
@@ -1164,6 +1236,7 @@ export default function App() {
           <div className="grid h-full min-h-0 min-w-0"
             style={split ? (splitHorizontal ? { gridTemplateRows: tracks } : { gridTemplateColumns: tracks }) : undefined}>
             <Theater3DStage
+              captureTools={captureTools}
               renderPaused={voice.localPreviewSuspended}
               decodedScreenRef={activeVideoRef === screenShareVideoRef ? voice.decodedScreenRef : undefined}
               activeVideoRef={activeVideoRef}
@@ -1180,7 +1253,7 @@ export default function App() {
               latestMessage={latestMessage}
               nativeDanmaku={liveDanmaku.released}
               danmakuEnabled={danmakuEnabled}
-              danmakuOpacity={danmakuOpacity}
+              onToggleDanmaku={setDanmakuEnabled}
               isFullscreen={isFullscreen}
               onToggleFullscreen={toggleFullscreen}
               onChangeCameraMode={setCameraMode}
@@ -1204,6 +1277,12 @@ export default function App() {
           {showCrop && secondary && (
             <CameraCropModal key={secondaryKey} videoRef={secondaryAudioRef} pip={effectivePip}
               onApply={(pip) => void handleApplyCrop(pip)} onClose={() => setShowCrop(false)} />
+          )}
+          {isFullscreen && auth.user.role === 'host' && knocks.length > 0 && (
+            <button type="button" onClick={toggleFullscreen}
+              className="absolute bottom-16 left-3 z-40 rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-black">
+              {knocks.length} 人敲门 · 退出全屏审核
+            </button>
           )}
 
           {(toastBanner || syncPlayer.streamError || voice.e2eeError || voice.screenNotice) && (
@@ -1241,8 +1320,6 @@ export default function App() {
           danmakuEnabled={danmakuEnabled}
           nativeDanmaku={liveDanmaku}
           onToggleDanmaku={setDanmakuEnabled}
-          danmakuOpacity={danmakuOpacity}
-          onChangeDanmakuOpacity={setDanmakuOpacity}
           voiceConnected={voice.connected}
           voiceConnectionError={voice.connectionError}
           onRetryVoiceConnection={voice.retryConnection}

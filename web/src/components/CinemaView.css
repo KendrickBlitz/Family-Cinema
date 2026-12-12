@@ -1,0 +1,45 @@
+/* Overlay controls, leaving the movie framed against the full stage at all times. */
+.room-shell[data-cinema] > .room-ui-top {
+  position: absolute;
+  inset: 0 0 auto;
+  transition: opacity 200ms ease;
+}
+
+.cinema-controls {
+  position: absolute;
+  bottom: clamp(8px, 2vh, 24px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  width: max-content;
+  max-width: 96%;
+  gap: 6px 14px;
+  padding: 6px 9px;
+  border: 1px solid #ffffff26;
+  border-radius: 18px;
+  background: #101114ed;
+  box-shadow: 0 4px 18px #0005;
+  cursor: default;
+  font-size: 12px;
+  color: #ddd;
+  transition: opacity 200ms ease;
+}
+
+.cinema-controls [role='group'] { display: flex; align-items: center; gap: 2px; }
+.cinema-controls span { margin: 0 5px; color: #a1a1aa; }
+.cinema-controls button { padding: 5px 9px; border-radius: 12px; white-space: nowrap; }
+.cinema-controls button:hover { background: #ffffff20; }
+.cinema-controls button[aria-pressed='true'] { background: #eee; color: #111; }
+
+/* Don't fade an open review, dialog, text input or keyboard navigation. */
+.room-shell[data-cinema-idle]:not(:has(#room-knock-review, dialog[open], [data-recording], input:focus, textarea:focus, select:focus, :focus-visible))
+  :is(.room-ui-top, .cinema-controls, .cinema-fullscreen-bar) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.room-shell[data-cinema-idle] .room-stage-main canvas { cursor: none; }
