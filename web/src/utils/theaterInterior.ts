@@ -1,3 +1,4 @@
+import type { ScreenLight } from './screenLight';
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -116,43 +117,7 @@ function standbyMaterial() {
   });
 }
 
-// Use the existing black backing, depth-tested after the picture. Only uncovered
-// edges need shading. No video sampler, blur buffer or additional render pass.
-type ScreenTints = { left: THREE.Color; center: THREE.Color; right: THREE.Color };
-
-function screenBacking(tints: ScreenTints) {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      halfSize: { value: new THREE.Vector2(4.8, 2.7) },
-      spill: { value: 0 },
-      tintLeft: { value: tints.left },
-      tintCenter: { value: tints.center },
-      tintRight: { value: tints.right },
-    },
-    vertexShader: `
-      varying vec2 p;
-      void main() {
-        p = position.xy;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
-      }`,
-    fragmentShader: `
-      varying vec2 p;
-      uniform vec2 halfSize;
-      uniform float spill;
-      uniform vec3 tintLeft, tintCenter, tintRight;
-      void main() {
-        vec2 edge = max(abs(p) - halfSize, 0.);
-        float fade = 1. - smoothstep(.0, 1.65, dot(edge, edge));
-        float across = smoothstep(.0, halfSize.x, abs(p.x));
-        vec3 tint = mix(tintCenter, p.x < 0. ? tintLeft : tintRight, across);
-        float rim = 1. - smoothstep(2.76, 3.28, abs(p.y));
-        gl_FragColor = vec4(tint * (spill * fade * rim), 1.);
-        #include <colorspace_fragment>
-      }`,
-  });
-}
-
-export function createTheaterInterior(scene: THREE.Scene, tints: ScreenTints) {
+export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLight) {
   const root = new THREE.Group();
   scene.add(root);
   const plane = (w: number, h: number, mat: THREE.Material, x: number, y: number, z: number,
@@ -170,6 +135,7 @@ export function createTheaterInterior(scene: THREE.Scene, tints: ScreenTints) {
     trim.push({ color: mesh.material.color, lit: mesh.material.color.clone(), dim });
     mesh.position.set(x, y, z);
     root.add(mesh);
+    return mesh.material;
   };
 
   const wall = new THREE.MeshLambertMaterial({ map: wallSurface() });
@@ -186,9 +152,10 @@ export function createTheaterInterior(scene: THREE.Scene, tints: ScreenTints) {
   plane(14.8, 15.7, ceiling, 0, 6.54, -1.35, 0, HALF_TURN);
   box(14.8, 6.84, 0.1, '#10101a', 0, 3.12, -9.16);
   box(14.8, 0.046, 0.08, '#ffc282', 0, 6.503, -9.04, 0.008);
-  const backing = screenBacking(tints);
+  const backing = new THREE.MeshBasicMaterial({ color: 0 });
+  lightField.bind(backing, 'border');
   plane(12.8, 6.56, backing, 0, 3.05, -8.82).renderOrder = 1;
-  box(14.8, 0.412, 1.04, '#10121a', 0, -0.056, -8.68);
+  lightField.bind(box(14.8, 0.412, 1.04, '#10121a', 0, -0.056, -8.68), 'stage');
   box(14.78, 0.038, 0.1, '#efaa70', 0, -0.281, -8.23, 0.012);
 
   const floor = new THREE.MeshLambertMaterial({ map: carpetSurface(false) });
@@ -197,20 +164,29 @@ export function createTheaterInterior(scene: THREE.Scene, tints: ScreenTints) {
   for (let row = 0; row < 3; row++) {
     const [, y, z] = getSeatPosition3D(row * 7 + 1);
     plane(14.8, 2.15, carpet, 0, y - 0.3, z, 0, -HALF_TURN);
-    if (row > 0) box(14.8, 0.58, 2.15, '#15121c', 0, y - 0.591, z);
+    if (row > 0) lightField.bind(box(14.8, 0.58, 2.15, '#15121c', 0, y - 0.591, z), 'step');
   }
-  box(14.8, 1.16, 2.93, '#191721', 0, 0.28, 5.04);
+  lightField.bind(box(14.8, 1.16, 2.93, '#191721', 0, 0.28, 5.04), 'step');
 
   const { seats, numbers } = chairs(root);
   const left = new THREE.Mesh(velvet(), new THREE.MeshLambertMaterial({ vertexColors: true }));
   const right = left.clone();
   root.add(left, right);
+  lightField.bind(wall, 'wall');
+  lightField.bind(surround, 'wall');
+  lightField.bind(hallNumber, 'wall');
+  lightField.bind(ceiling, 'ceiling');
+  lightField.bind(floor, 'floor');
+  lightField.bind(carpet, 'tier');
+  lightField.bind(seats.material, 'seat');
+  lightField.bind(numbers, 'plate');
+  lightField.bind(left.material, 'curtain');
   const idle = standbyMaterial();
   let opening = 0.45;
 
   return {
     seats, idle,
-    update(open: boolean, light: number, projection: number, scale: THREE.Vector3, dt: number, now: number) {
+    update(open: boolean, light: number, projection: number, dt: number, now: number) {
       opening = THREE.MathUtils.damp(opening, open ? 1 : 0, 4.2, dt);
       const width = HALF_WIDTH + 0.005 - opening * 4.905;
       left.scale.x = right.scale.x = width;
@@ -218,14 +194,12 @@ export function createTheaterInterior(scene: THREE.Scene, tints: ScreenTints) {
       right.position.set(-left.position.x, 3.14, -8.56);
       const standby = 1 - projection;
       const blackout = projection * (1 - light);
-      backing.uniforms.halfSize.value.set(4.8 * scale.x, 2.7 * scale.y);
-      backing.uniforms.spill.value = 0.022 * blackout;
       wall.color.setScalar(THREE.MathUtils.lerp(0.36 * standby, 2.58, light));
       ceiling.color.setScalar(THREE.MathUtils.lerp(0.018 * standby, 2, light));
       hallNumber.color.setScalar(THREE.MathUtils.lerp(0.055 * standby, 1, light));
       numbers.color.setScalar(THREE.MathUtils.lerp(0.1 - 0.094 * projection, 1, light));
       surround.color.setScalar(THREE.MathUtils.lerp(0.13 * standby, 1, light));
-      floor.color.setScalar(1).lerp(tints.center, blackout);
+      floor.color.setScalar(1 - .95 * blackout);
       left.material.color.setScalar(1 - 0.18 * blackout);
       for (const { color, lit, dim } of trim) {
         color.copy(lit).multiplyScalar(THREE.MathUtils.lerp(dim * standby, 1, light));

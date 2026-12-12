@@ -146,56 +146,18 @@
   pointer-events: none;
 }
 
-/* ===== Theater Room UI Reveal (Stage 4: hidden during waking, Stage 5: emerge from edges) ===== */
+/* ===== Theater Room UI Reveal (Stage 4: hidden during waking, Stage 5: fade in) ===== */
 .room-stage-shell {
   transition: filter 180ms linear;
 }
 
-.room-ui-top,
-.room-ui-side {
-  transition:
-    transform 460ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 420ms ease-out;
-}
-
-/* The toolbar is a flex item. Keep its dropdown above the dock even during entry.
-   A permanent transform hint would also trap fixed descendants inside the toolbar. */
 .room-ui-top {
   z-index: 40;
+  transition: opacity 220ms ease-out;
 }
 
-#room-knock-review {
-  /* Stay below the toolbar unless wrapping would push the controls off screen. */
-  --review-top: clamp(0.5rem, 100% + 0.5rem, 100dvh - 14rem);
-  top: var(--review-top);
-  max-height: calc(100dvh - var(--review-top) - 0.5rem);
-}
-
-.room-ui-side {
-  transition-delay: 70ms;
-}
-
-/* Keep top & side UI in normal flex flow so Theater3DStage NEVER resizes or jumps aspect ratio */
 .room-shell[data-entry-ui='hidden'] .room-ui-top {
-  transform: translate3d(0, -110%, 0);
   opacity: 0;
-  pointer-events: none;
+  visibility: hidden;
   transition: none;
-}
-
-.room-shell[data-entry-ui='hidden'] .room-ui-side {
-  transform: translate3d(110%, 0, 0);
-  opacity: 0;
-  pointer-events: none;
-  transition: none;
-}
-
-.room-shell[data-entry-ui='revealing'] .room-ui-top {
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
-}
-
-.room-shell[data-entry-ui='revealing'] .room-ui-side {
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
 }

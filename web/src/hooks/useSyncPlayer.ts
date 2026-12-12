@@ -826,7 +826,7 @@ export function useSyncPlayer({
 
   // 5. 定时平滑同步（兼容 VOD 直链、NAS 原盘/实时转码管道、以及 Live 直播）
   const syncNow = useCallback(
-    (forceHardSeek = false) => {
+    (forceHardSeek = false, pausing = false) => {
       const video = videoRef.current;
       if (!video || !roomState || roomState.sourceMode === 'webrtc_screenshare') {
         setDriftMs(0);
@@ -864,9 +864,12 @@ export function useSyncPlayer({
         const drift = actualTime - target;
         setDriftMs(Math.round(drift * 1000));
 
-        if (forceHardSeek || Math.abs(drift) > 2.2) {
+        // Pausing rebases the room clock too. Don't seek (or restart a NAS
+        // transcode) when we already stopped within the 50 ms sync tolerance.
+        const seekRequired = forceHardSeek && !(pausing && Math.abs(drift) <= 0.05);
+        if (seekRequired || Math.abs(drift) > 2.2) {
           if (isPipedNas) {
-            if (forceHardSeek || Date.now() - lastPipeReloadAtRef.current > 3500) {
+            if (seekRequired || Date.now() - lastPipeReloadAtRef.current > 3500) {
               loadNasMovieAt(target);
             }
           } else {
@@ -1221,13 +1224,16 @@ export function useSyncPlayer({
 
   // 当房主暂停/继续/拖拽进度/修改副路偏移时立即同步；若 baseMediaTime 显式变化则强制硬跳转（避免 ≤2.2s 微调不立即跳）
   const prevBaseMediaRef = useRef<number | undefined>(undefined);
+  const wasPlayingRef = useRef(false);
   useEffect(() => {
     const mediaTimeChanged =
       prevBaseMediaRef.current !== undefined &&
       roomState?.baseMediaTime !== undefined &&
       Math.abs(roomState.baseMediaTime - prevBaseMediaRef.current) > 0.05;
     prevBaseMediaRef.current = roomState?.baseMediaTime;
-    syncNow(mediaTimeChanged);
+    const pausing = wasPlayingRef.current && roomState?.isPlaying === false;
+    wasPlayingRef.current = !!roomState?.isPlaying;
+    syncNow(mediaTimeChanged, pausing);
   }, [
     roomState?.isPlaying,
     roomState?.baseMediaTime,

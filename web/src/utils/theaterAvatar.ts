@@ -1,3 +1,4 @@
+import type { ScreenLight } from './screenLight';
 import * as THREE from 'three';
 import type { FanAvatar, TheaterReactionType } from '../types';
 import { findFavoriteTeam, type FavoriteTeam } from './favoriteTeams';
@@ -35,7 +36,7 @@ interface AvatarRig {
   dispose: () => void;
 }
 
-export function createAvatarModels() {
+export function createAvatarModels(lightField?: ScreenLight) {
   const rounded = new THREE.SphereGeometry(1, 10, 7);
   const tube = new THREE.CylinderGeometry(1, 1, 1, 8);
   const torsoGeometry = new THREE.CylinderGeometry(0.23, 0.19, 0.43, 10);
@@ -47,7 +48,8 @@ export function createAvatarModels() {
   const haloMaterial = new THREE.MeshBasicMaterial({ color: '#10b981', side: THREE.DoubleSide, transparent: true, opacity: 0.85 });
   const badgeGeometry = new THREE.PlaneGeometry(1, 1);
   const blankBadge = new THREE.MeshBasicMaterial({ visible: false });
-  const capBrim = new THREE.MeshBasicMaterial({ color: '#15151c' });
+  const capBrim = new THREE.MeshStandardMaterial({ color: '#15151c', roughness: .85 });
+  for (const material of [skin, hairMaterial, pants, capBrim]) lightField?.bind(material, 'person');
   const teamBadges = new Map<string, THREE.MeshBasicMaterial>();
   let disposed = false;
 
@@ -72,8 +74,9 @@ export function createAvatarModels() {
   function create(): AvatarRig {
     const jacket = new THREE.MeshStandardMaterial({ roughness: 0.76 });
     const wand = new THREE.MeshBasicMaterial();
-    const capFabric = new THREE.MeshBasicMaterial({ color: '#171520' });
+    const capFabric = new THREE.MeshStandardMaterial({ color: '#171520' });
     const cuffFabric = new THREE.MeshStandardMaterial({ roughness: 0.72 });
+    for (const material of [jacket, capFabric, cuffFabric]) lightField?.bind(material, 'person');
     const cuffs: THREE.Mesh[] = [];
     const group = new THREE.Group();
     const part = (parent: THREE.Group, geometry: THREE.BufferGeometry, material: ColorMaterial,

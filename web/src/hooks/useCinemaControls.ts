@@ -19,10 +19,10 @@ export function useCinemaControls(enabled: boolean, knockCount: number) {
       root.dataset.cinemaIdle = 'true';
     };
     const wake = () => {
-      deadline = performance.now() + 2000;
+      deadline = performance.now() + 2500;
       if (timeout) return;
       delete root.dataset.cinemaIdle;
-      timeout = window.setTimeout(hide, 2000);
+      timeout = window.setTimeout(hide, 2500);
     };
     const events = ['pointermove', 'pointerdown', 'wheel', 'keydown', 'focusin', 'fullscreenchange'];
     for (const name of events) document.addEventListener(name, wake, { capture: true, passive: true });

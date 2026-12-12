@@ -1,3 +1,5 @@
+import { useRoomPanels } from './components/RoomPanels';
+import { readCinemaView, saveCinemaView } from './utils/cinemaView';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { JoinLobbyModal } from './components/JoinLobbyModal';
@@ -161,15 +163,11 @@ export default function App() {
     setShowAvatarNames(show);
     try { localStorage.setItem('syncstage_avatar_names', String(show)); } catch {}
   };
-  const cinema = cameraMode === 'cinema';
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [regularPanel, setRegularPanel] = useState(false);
-  const [cinemaPanel, setCinemaPanel] = useState(false);
-  const sidePanelOpen = cinema ? cinemaPanel : regularPanel;
-  const setSidePanelOpen = cinema ? setCinemaPanel : setRegularPanel;
-  const cinemaOverlay = cinema && (!cinemaPanel || isFullscreen);
-  const roomShell = useCinemaControls(cinemaOverlay, knocks.length);
-  useEffect(() => { if (!cinema) setCinemaPanel(false); }, [cinema]);
+  const [view, setView] = useState(readCinemaView);
+  const panels = useRoomPanels();
+  const roomShell = useCinemaControls(Boolean(auth && !panels.page &&
+    (roomState?.streamUrl || roomState?.nasMovie || roomState?.sourceMode === 'webrtc_screenshare' || roomState?.encryptedMediaEnvelope)), knocks.length);
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
   const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
     try { return localStorage.getItem('syncstage_spatial_voice') === 'true'; }
@@ -509,7 +507,7 @@ export default function App() {
     setPipPlacement({});
     setViewerCrop(null);
     setCameraMode('seat');
-    setRegularPanel(false);
+    panels.close();
     setKnocks([]);
     liveDanmaku.setEnabled(false);
   }, [auth?.token, liveDanmaku.setEnabled]);
@@ -798,7 +796,7 @@ export default function App() {
       if (document.fullscreenElement) {
         await document.exitFullscreen();
       } else if (stageMainRef.current) {
-        await stageMainRef.current.requestFullscreen();
+        await document.documentElement.requestFullscreen();
       }
     } catch {}
   }, []);
@@ -876,6 +874,8 @@ export default function App() {
   }, [auth?.token, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    panels.close();
     socket?.emit('room:leave_explicit');
     socket?.disconnect();
     pendingAuthRef.current = null;
@@ -1124,7 +1124,8 @@ export default function App() {
   const room = (
     <div
       ref={roomShell}
-      data-cinema={cinemaOverlay || undefined}
+      data-panel={panels.page}
+      data-pending={knocks.length || undefined}
       onClick={() => voice.unlockAudio()}
       data-entry-ui={entryUiState}
       data-entry-stage={entryPhase}
@@ -1171,8 +1172,17 @@ export default function App() {
         isScreenSharing={voice.isScreenSharing}
         screenCaptureInfo={voice.screenCaptureInfo}
         onOpenScreenShareModal={() => setShowObsModal(true)}
-        sidePanelOpen={sidePanelOpen}
-        onToggleSidePanel={() => setSidePanelOpen((open) => !open)}
+        nav={panels}
+        actions={{
+          volume: { value: primaryVolume, change: handleChangePrimaryVolume },
+          friends: { value: masterVoiceVolume, change: setMasterVoiceVolume },
+          mic: { active: voice.micEnabled, armed: voice.manual, deafened: voice.deafened,
+            ptt: voice.settings.mode === 'ptt', key: voice.settings.key.replace(/^(Key|Digit)/, ''), toggle: voice.toggleMic, resume: voice.toggleDeafen },
+          onVoiceSettings: () => setShowVoiceSettings(true),
+          animation: roomEntryAnimation, onAnimation: handleRoomEntryAnimationChange,
+          comments: danmakuEnabled, onComments: setDanmakuEnabled,
+          view, onView: next => { setView(next); saveCinemaView(next); },
+        }}
         onAdjustSecondaryOffset={handleAdjustSecondaryOffset}
         onFineNudge={(deltaSec) => {
           syncPlayer.applyFineNudge(deltaSec);
@@ -1184,10 +1194,58 @@ export default function App() {
         onTogglePrimaryMute={handleTogglePrimaryMute}
         onLeaveRoom={handleLeaveRoom}
         onNotify={showToast}
-        updateButton={updateButton}
         voiceConnected={voice.connected}
         playbackIssue={syncPlayer.streamError || voice.e2eeError}
-      />
+      >
+        <SideInteractionDock
+          nav={panels}
+          currentTeam={currentTeam}
+          onOpenTeamPicker={() => setShowFavoriteTeam(true)}
+          showAvatarNames={showAvatarNames}
+          onToggleAvatarNames={toggleAvatarNames}
+          serverUrl={auth.serverUrl}
+          token={auth.token}
+          e2eePassphrase={e2eePassphrase}
+          user={auth.user}
+          socket={socket}
+          roomState={roomState}
+          messages={messages}
+          sounds={sounds}
+          danmakuEnabled={danmakuEnabled}
+          nativeDanmaku={liveDanmaku}
+          onToggleDanmaku={setDanmakuEnabled}
+          voiceConnected={voice.connected}
+          voiceConnectionError={voice.connectionError}
+          onRetryVoiceConnection={voice.retryConnection}
+          micEnabled={voice.micEnabled}
+          onToggleMic={voice.toggleMic}
+          micArmed={voice.settings.mode === 'ptt' || voice.manual}
+          pttMode={voice.settings.mode === 'ptt'}
+          pttKey={voice.settings.key.replace(/^(Key|Digit)/, '')}
+          deafened={voice.deafened}
+          onToggleDeafen={voice.toggleDeafen}
+          onVoiceSettings={() => setShowVoiceSettings(true)}
+          denoiseStatus={voice.denoiseStatus}
+          activeSpeakers={voice.activeSpeakers}
+          mediaParticipants={voice.mediaParticipants}
+          spatialAudioEnabled={spatialAudioEnabled}
+          onToggleSpatialAudio={handleToggleSpatialAudio}
+          cinemaAudioEnabled={cinemaAudioEnabled}
+          onToggleCinemaAudio={handleToggleCinemaAudio}
+          autoDucking={autoDucking}
+          onToggleAutoDucking={setAutoDucking}
+          memberVolumes={voice.memberVolumes}
+          onChangeMemberVolume={voice.setIndividualVolume}
+          primaryVolume={primaryVolume}
+          onChangePrimaryVolume={handleChangePrimaryVolume}
+          secondaryVolume={secondaryVolume}
+          onChangeSecondaryVolume={setSecondaryVolume}
+          masterVoiceVolume={masterVoiceVolume}
+          onChangeMasterVoiceVolume={setMasterVoiceVolume}
+          sfxVolume={sfxVolume}
+          onChangeSfxVolume={handleChangeSfxVolume}
+        />
+      </HostApprovalBar>
       </div>
 
       <ObsScreenShareModal
@@ -1236,7 +1294,7 @@ export default function App() {
           <div className="grid h-full min-h-0 min-w-0"
             style={split ? (splitHorizontal ? { gridTemplateRows: tracks } : { gridTemplateColumns: tracks }) : undefined}>
             <Theater3DStage
-              captureTools={captureTools}
+              view={view}
               renderPaused={voice.localPreviewSuspended}
               decodedScreenRef={activeVideoRef === screenShareVideoRef ? voice.decodedScreenRef : undefined}
               activeVideoRef={activeVideoRef}
@@ -1247,16 +1305,11 @@ export default function App() {
               activeSpeakers={voice.activeSpeakers}
               cameraMode={cameraMode}
               houseLightsOn={houseLightsOn}
-              onToggleHouseLights={toggleHouseLights}
               showAvatarNames={showAvatarNames}
               latestReaction={latestReaction}
               latestMessage={latestMessage}
               nativeDanmaku={liveDanmaku.released}
               danmakuEnabled={danmakuEnabled}
-              onToggleDanmaku={setDanmakuEnabled}
-              isFullscreen={isFullscreen}
-              onToggleFullscreen={toggleFullscreen}
-              onChangeCameraMode={setCameraMode}
               onPickSeat={handlePickSeat}
               entryWakeRef={entryWakeRef}
             />
@@ -1278,15 +1331,8 @@ export default function App() {
             <CameraCropModal key={secondaryKey} videoRef={secondaryAudioRef} pip={effectivePip}
               onApply={(pip) => void handleApplyCrop(pip)} onClose={() => setShowCrop(false)} />
           )}
-          {isFullscreen && auth.user.role === 'host' && knocks.length > 0 && (
-            <button type="button" onClick={toggleFullscreen}
-              className="absolute bottom-16 left-3 z-40 rounded-lg bg-amber-400 px-3 py-2 text-xs font-semibold text-black">
-              {knocks.length} 人敲门 · 退出全屏审核
-            </button>
-          )}
-
           {(toastBanner || syncPlayer.streamError || voice.e2eeError || voice.screenNotice) && (
-            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5">
+            <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5">
               {voice.screenNotice && <div role="status" className="rounded bg-zinc-900 px-3 py-2">{voice.screenNotice}</div>}
               {toastBanner && (
                 <div className="rounded-full bg-zinc-900/90 border border-zinc-700 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur">
@@ -1302,58 +1348,6 @@ export default function App() {
           )}
         </main>
 
-        <div className="room-ui-side flex h-full shrink-0">
-        <SideInteractionDock
-          collapsed={!sidePanelOpen}
-          currentTeam={currentTeam}
-          onOpenTeamPicker={() => setShowFavoriteTeam(true)}
-          showAvatarNames={showAvatarNames}
-          onToggleAvatarNames={toggleAvatarNames}
-          serverUrl={auth.serverUrl}
-          token={auth.token}
-          e2eePassphrase={e2eePassphrase}
-          user={auth.user}
-          socket={socket}
-          roomState={roomState}
-          messages={messages}
-          sounds={sounds}
-          danmakuEnabled={danmakuEnabled}
-          nativeDanmaku={liveDanmaku}
-          onToggleDanmaku={setDanmakuEnabled}
-          voiceConnected={voice.connected}
-          voiceConnectionError={voice.connectionError}
-          onRetryVoiceConnection={voice.retryConnection}
-          micEnabled={voice.micEnabled}
-          onToggleMic={voice.toggleMic}
-          micArmed={voice.settings.mode === 'ptt' || voice.manual}
-          pttMode={voice.settings.mode === 'ptt'}
-          pttKey={voice.settings.key.replace(/^(Key|Digit)/, '')}
-          deafened={voice.deafened}
-          onToggleDeafen={voice.toggleDeafen}
-          onVoiceSettings={() => setShowVoiceSettings(true)}
-          denoiseMode={voice.denoiseMode}
-          denoiseStatus={voice.denoiseStatus}
-          onSwitchDenoise={voice.switchDenoiseMode}
-          activeSpeakers={voice.activeSpeakers}
-          mediaParticipants={voice.mediaParticipants}
-          spatialAudioEnabled={spatialAudioEnabled}
-          onToggleSpatialAudio={handleToggleSpatialAudio}
-          cinemaAudioEnabled={cinemaAudioEnabled}
-          onToggleCinemaAudio={handleToggleCinemaAudio}
-          autoDucking={autoDucking}
-          onToggleAutoDucking={setAutoDucking}
-          memberVolumes={voice.memberVolumes}
-          onChangeMemberVolume={voice.setIndividualVolume}
-          primaryVolume={primaryVolume}
-          onChangePrimaryVolume={handleChangePrimaryVolume}
-          secondaryVolume={secondaryVolume}
-          onChangeSecondaryVolume={setSecondaryVolume}
-          masterVoiceVolume={masterVoiceVolume}
-          onChangeMasterVoiceVolume={setMasterVoiceVolume}
-          sfxVolume={sfxVolume}
-          onChangeSfxVolume={handleChangeSfxVolume}
-        />
-        </div>
       </div>
     </div>
   );

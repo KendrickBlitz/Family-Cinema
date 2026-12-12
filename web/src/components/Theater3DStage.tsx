@@ -1,16 +1,16 @@
 import type { DecodedScreen } from '../utils/webcodecsScreen';
-import React, { useEffect, useRef, useState } from 'react';
-import { cinemaDistances, cinemaHeights, frameCinema, readCinemaView, saveCinemaView, type CinemaView } from '../utils/cinemaView';
+import React, { useEffect, useRef } from 'react';
+import { frameCinema, type CinemaView } from '../utils/cinemaView';
 import * as THREE from 'three';
 import { CinemaVideoTexture } from '../utils/cinemaVideoTexture';
-import { videoSampler } from '../utils/videoSampler';
+import { createScreenLight } from '../utils/screenLight';
+import { getScreenLight } from '../hooks/useScreenLight';
 import { createDanmakuSurface, DM_HEIGHT, DM_WIDTH } from '../utils/danmakuSurface';
 import { createTheaterInterior } from '../utils/theaterInterior';
 import { useBackgroundWindow, useLowLoad } from '../hooks/usePlaybackBudget';
 import { availableLanes, reflowComments, takeLane } from '../utils/danmakuLayout';
 import { getDanmakuPreferences } from '../hooks/useDanmakuPreferences';
 import { danmakuGeometry } from '../utils/danmakuPreferences';
-import { DanmakuPanel } from './DanmakuPanel';
 import type { Socket } from 'socket.io-client';
 import { animateAvatar, createAvatarModels, updateAvatarAppearance, updateAvatarName, type AvatarReaction } from '../utils/theaterAvatar';
 import {
@@ -26,7 +26,7 @@ import {
 } from '../types';
 
 interface Theater3DStageProps {
-  captureTools?: React.ReactNode;
+  view: CinemaView;
   renderPaused: boolean;
   decodedScreenRef?: React.RefObject<DecodedScreen | null>;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -37,16 +37,11 @@ interface Theater3DStageProps {
   activeSpeakers: string[];
   cameraMode: TheaterCameraMode;
   houseLightsOn: boolean;
-  onToggleHouseLights: () => void;
   showAvatarNames: boolean;
   latestReaction: TheaterReactionEvent | null;
   latestMessage: ChatMessageItem | null;
   nativeDanmaku: ChatMessageItem[];
   danmakuEnabled: boolean;
-  onToggleDanmaku: (enabled: boolean) => void;
-  isFullscreen: boolean;
-  onToggleFullscreen: () => void;
-  onChangeCameraMode: (mode: TheaterCameraMode) => void;
   onPickSeat: (seatId: number) => void;
   entryWakeRef?: React.RefObject<number>;
 }
@@ -132,7 +127,7 @@ interface ParticleBurst {
 }
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
-  captureTools,
+  view,
   activeVideoRef, decodedScreenRef,
   renderPaused,
   roomState,
@@ -142,16 +137,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   activeSpeakers,
   cameraMode,
   houseLightsOn,
-  onToggleHouseLights,
   showAvatarNames,
   latestReaction,
   latestMessage,
   nativeDanmaku,
   danmakuEnabled,
-  onToggleDanmaku,
-  isFullscreen,
-  onToggleFullscreen,
-  onChangeCameraMode,
   onPickSeat,
   entryWakeRef,
 }) => {
@@ -159,12 +149,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lowLoad = useLowLoad();
   const suspended = useBackgroundWindow() || renderPaused;
-  const [view, setView] = useState(readCinemaView);
-  const adjustView = (next: CinemaView) => {
-    setView(next);
-    saveCinemaView(next);
-  };
-
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const state = {
     view,
@@ -178,6 +162,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     showAvatarNames,
     renderPaused: suspended, lowLoad,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
+    nasTicket: roomState?.sourceMode === 'nas_movie' ? roomState.nasMovie?.ticket : undefined,
     curtainOpen: roomState?.curtainOpen ?? true,
     screenTransform: roomState?.screenTransform ?? DEFAULT_SCREEN_TRANSFORM,
     danmakuEnabled,
@@ -282,8 +267,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
-    const tints = { left: new THREE.Color(0), center: new THREE.Color(0), right: new THREE.Color(0) };
-    const interior = createTheaterInterior(scene, tints);
+    const lightField = createScreenLight(renderer);
+    const interior = createTheaterInterior(scene, lightField);
 
     const screenMat = new THREE.MeshBasicMaterial({
       color: '#ffffff',
@@ -307,7 +292,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let reduced = stateRef.current.lowLoad;
     let layout = danmakuGeometry(displayPrefs, DM_HEIGHT, reduced);
 
-    // Keep the three video-driven bounce lights. Static architecture uses baked light maps.
+    // The original point lights now serve reactions and the idle room only.
     const ambientLight = new THREE.HemisphereLight('#fff4ec', '#706487', 0.44);
     const leftBounce = new THREE.PointLight('#38bdf8', 3.2, 16, 1.4);
     leftBounce.position.set(-5.6, 3.2, -5.5);
@@ -321,7 +306,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const avatarsRoot = new THREE.Group();
     scene.add(avatarsRoot);
-    const avatarModels = createAvatarModels();
+    const avatarModels = createAvatarModels(lightField);
     const avatarRigs = new Map<string, ReturnType<typeof avatarModels.create>>();
     let avatarMembers: TheaterMember[] | null = null;
 
@@ -567,41 +552,14 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const resizeObserver = new ResizeObserver(() => onResize());
     resizeObserver.observe(container);
 
-    // ==================== 8. 视频纹理与离屏 Ambilight 色彩采样 ====================
+    // ==================== 8. 视频纹理与银幕光照 ====================
     let boundCanvas: HTMLCanvasElement | null = null;
     let revision = -1, canvasWidth = 0, canvasHeight = 0;
     let videoTexture: THREE.Texture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
-    const sampler = videoSampler(8, 4);
-    const sampleCanvas = document.createElement('canvas');
-    sampleCanvas.width = 8;
-    sampleCanvas.height = 4;
-    const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
-    let lastSampleAt = 0;
     let projection = 0;
-    const targetTints = { left: new THREE.Color(0), center: new THREE.Color(0), right: new THREE.Color(0) };
-    const sampleRegion = (pixels: Uint8ClampedArray, start: number, end: number, target: THREE.Color) => {
-      let r = 0, g = 0, b = 0;
-      for (let y = 0; y < 4; y++) {
-        for (let x = start; x < end; x++) {
-          const i = (8 * y + x) * 4;
-          r += pixels[i];
-          g += pixels[i + 1];
-          b += pixels[i + 2];
-        }
-      }
-      const weight = 1 / (255 * 4 * (end - start));
-      target.setRGB(r * weight, g * weight, b * weight, THREE.SRGBColorSpace);
-    };
-
-    const applyTints = (pixels: Uint8ClampedArray) => {
-      sampleRegion(pixels, 0, 2, targetTints.left);
-      sampleRegion(pixels, 2, 6, targetTints.center);
-      sampleRegion(pixels, 6, 8, targetTints.right);
-      leftBounce.color.lerp(targetTints.left, 0.2);
-      centerBounce.color.lerp(targetTints.center, 0.2);
-      rightBounce.color.lerp(targetTints.right, 0.2);
-    };
+    const restingLeft = leftBounce.color.clone(), restingRight = rightBounce.color.clone();
+    const restingCenter = centerBounce.color.clone(), unlit = new THREE.Color(0);
     const targetCamPos = new THREE.Vector3();
     const targetLookAt = new THREE.Vector3();
     const targetCamBasis = new THREE.Matrix4();
@@ -663,24 +621,26 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         boundVideo = activeVideoEl;
       }
 
-      const hasActiveSignal = Boolean(canvas) || Boolean(
+      const frameReady = Boolean(canvas) || Boolean(
         activeVideoEl &&
           (activeVideoEl.srcObject || activeVideoEl.currentSrc || activeVideoEl.getAttribute('src')) &&
           activeVideoEl.readyState >= 2 &&
           activeVideoEl.videoWidth > 0
       );
 
+      // Keep the last picture, its crop and the screen lighting through a seek.
+      const hasActiveSignal = frameReady || (activeVideoEl !== null && videoTexture instanceof CinemaVideoTexture &&
+        videoTexture.canHoldFrame(cur.nasTicket));
       // Keep the WebRTC receiver playing; texture invalidation belongs to CinemaVideoTexture.
-      if (hasActiveSignal && activeVideoEl?.srcObject && activeVideoEl.paused) {
+      if (frameReady && activeVideoEl?.srcObject && activeVideoEl.paused) {
         activeVideoEl.play().catch(() => {});
       }
       screenMesh.material = hasActiveSignal ? screenMat : interior.idle;
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
-      const media = canvas || activeVideoEl;
       const width = canvas?.width ?? activeVideoEl?.videoWidth ?? 0;
       const height = canvas?.height ?? activeVideoEl?.videoHeight ?? 0;
-      if (videoTexture && hasActiveSignal && height > 0) {
+      if (videoTexture && frameReady && height > 0) {
         const tf = cur.screenTransform || DEFAULT_SCREEN_TRANSFORM;
         const cL = Math.max(0, Math.min(0.45, tf.cropLeft || 0));
         const cR = Math.max(0, Math.min(0.45, tf.cropRight || 0));
@@ -729,41 +689,25 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         dmMesh.scale.set(1, 1, 1);
         videoTexture.repeat.set(repU, repV);
         videoTexture.offset.set(offU, offV);
-      } else {
+      } else if (!hasActiveSignal) {
         screenMesh.scale.set(1, 1, 1);
         dmMesh.scale.set(1, 1, 1);
       }
 
-      // Transfer video snapshots to a worker instead of waiting for GPU readback
-      // on the animation thread. Canvas-based desktop shares keep their own path.
-      if (!backgroundShare && media && videoTexture && hasActiveSignal && nowPerf - lastSampleAt > (economy ? 360 : 120)) {
-        lastSampleAt = nowPerf;
-        const { repeat, offset } = videoTexture;
-        const x = offset.x * width, y = (1 - offset.y - repeat.y) * height;
-        const w = repeat.x * width, h = repeat.y * height;
-        const asyncSample = activeVideoEl && sampler.sample([activeVideoEl], ([pixels]) => {
-          if (activeVideoEl === boundVideo) applyTints(pixels);
-        }, [x,y,w,h]);
-        if (!asyncSample && sampleCtx && !lookOffsetRef.current.dragging) {
-          try {
-            sampleCtx.drawImage(media,x,y,w,h,0,0,8,4);
-            applyTints(sampleCtx.getImageData(0,0,8,4).data);
-          } catch { sampleCanvas.width = 8; }
-        }
-      }
-
-      // Room lights take priority. Fade the decorative lighting independently of
-      // movie brightness, so a flash or a black frame cannot turn the fixtures on.
       projection = THREE.MathUtils.damp(projection, hasActiveSignal && cur.curtainOpen ? 1 : 0, 3.8, dt);
-      // Smooth the screen surround between samples. Prop effects can still
-      // override the room lights without flashing the perimeter of the movie.
-      const mix = 1 - Math.exp(-2 * dt);
-      tints.left.lerp(targetTints.left, mix);
-      tints.center.lerp(targetTints.center, mix);
-      tints.right.lerp(targetTints.right, mix);
-      const { r, g, b } = tints.center;
-      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const darkAmbient = THREE.MathUtils.lerp(0.44, 0.044 + 0.08 * luma, projection);
+      const litScreen = hasActiveSignal && cur.curtainOpen;
+      // Mark a decoded frame before the light pass, even when looking away from
+      // the screen. WebGLTextures shares the same upload with the main render.
+      const skipLighting = backgroundShare || (cur.sharingLocally && !document.hasFocus());
+      if (frameReady && videoTexture instanceof CinemaVideoTexture) videoTexture.prepareFrame(nowPerf, cur.nasTicket);
+      const lighting = getScreenLight();
+      lightField.update(litScreen && !skipLighting ? videoTexture : null, screenMesh.scale, nowPerf,
+        projection * (1 - lightLevel * .92), lighting, economy);
+      const fade = 1 - Math.exp(-4 * dt);
+      leftBounce.color.lerp(litScreen ? unlit : restingLeft, fade);
+      rightBounce.color.lerp(litScreen ? unlit : restingRight, fade);
+      centerBounce.color.lerp(litScreen ? unlit : restingCenter, fade);
+      const darkAmbient = THREE.MathUtils.lerp(0.44, .0055 * lighting.ambient, projection);
       ambientLight.intensity = THREE.MathUtils.lerp(darkAmbient, 3.85, lightLevel);
       leftBounce.intensity = rightBounce.intensity = THREE.MathUtils.lerp(0.95 - 0.40 * projection, 3.2, lightLevel);
       centerBounce.intensity = THREE.MathUtils.lerp(1.3 - 0.52 * projection, 2.4, lightLevel);
@@ -817,7 +761,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         surfaceDM.draw(activeDanmaku, layout);
       }
       dmMesh.visible = cur.danmakuEnabled && activeDanmaku.length > 0;
-      interior.update(cur.curtainOpen, lightLevel, projection, screenMesh.scale, dt, nowPerf);
+      interior.update(cur.curtainOpen, lightLevel, projection, dt, nowPerf);
 
       if (avatarMembers !== cur.members) {
         avatarMembers = cur.members;
@@ -1051,7 +995,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     return () => {
       setRenderPausedRef.current = null;
       cancelAnimationFrame(animId);
-      sampler.dispose();
+      lightField.dispose();
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
@@ -1092,63 +1036,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, [suspended]);
 
   return (
-    <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">
-      {cameraMode === 'cinema' && (
-        <div className="cinema-controls" title="仅自己可见 · 按住画面拖动可临时环顾">
-          <div role="group" aria-label="观影距离">
-            <span>距离</span>
-            {cinemaDistances.map(distance => (
-              <button key={distance} type="button" aria-pressed={view.distance === distance}
-                onClick={() => adjustView({ ...view, distance })}>{distance}</button>
-            ))}
-          </div>
-          <div role="group" aria-label="视线高度">
-            <span>视线</span>
-            {cinemaHeights.map(height => (
-              <button key={height} type="button" aria-pressed={view.height === height}
-                onClick={() => adjustView({ ...view, height })}>{height}</button>
-            ))}
-          </div>
-          <button type="button" onClick={() => onChangeCameraMode('seat')}>回到座位</button>
-        </div>
-      )}
-      {/* 全屏模式下右上角精简悬浮控制条 */}
-      {isFullscreen && (
-        <div className="cinema-fullscreen-bar absolute top-3 right-3 z-30 flex flex-wrap items-center gap-1.5 rounded-xl bg-zinc-950/75 border border-zinc-700/80 px-2.5 py-1.5 text-xs text-zinc-200 backdrop-blur opacity-80 hover:opacity-100 transition">
-          {captureTools}
-          <DanmakuPanel enabled={danmakuEnabled} onToggle={onToggleDanmaku} />
-          <button type="button" aria-pressed={cameraMode === 'cinema'}
-            onClick={() => onChangeCameraMode(cameraMode === 'cinema' ? 'seat' : 'cinema')}
-            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700 aria-pressed:bg-sky-600">
-            沉浸观影
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeCameraMode(cameraMode === 'focus' ? 'seat' : 'focus')}
-            className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1 text-[11px]"
-          >
-            {cameraMode === 'focus' ? '切回座位视角 (F)' : '满屏贴屏观影 (F)'}
-          </button>
-          <button type="button" aria-pressed={cameraMode === 'audience'}
-            onClick={() => onChangeCameraMode(cameraMode === 'audience' ? 'seat' : 'audience')}
-            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700">
-            {cameraMode === 'audience' ? '座位视角' : '观众席正面'}
-          </button>
-          <button type="button" aria-pressed={houseLightsOn} onClick={onToggleHouseLights}
-            title={houseLightsOn ? '全房关灯' : '全房开灯'}
-            className="rounded-lg bg-zinc-800 px-2.5 py-1 text-[11px] hover:bg-zinc-700 aria-pressed:bg-amber-700">
-            {houseLightsOn ? '关灯' : '开灯'}
-          </button>
-          <button
-            type="button"
-            onClick={onToggleFullscreen}
-            className="rounded-lg bg-rose-700/80 hover:bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white"
-          >
-            退出全屏 (Esc)
-          </button>
-        </div>
-      )}
-
-    </div>
+    <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing" />
   );
 };

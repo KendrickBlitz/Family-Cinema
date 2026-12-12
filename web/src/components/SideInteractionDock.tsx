@@ -1,10 +1,8 @@
+import { Level, type RoomNavigation } from './RoomPanels';
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  MessageSquare,
   Mic,
   MicOff,
-  Music2,
-  Armchair,
   Send,
   Upload,
   Volume2,
@@ -25,7 +23,6 @@ import { THEATER_REACTION_SHORTCUTS } from '../types';
 import type {
   AuthUser,
   ChatMessageItem,
-  DenoiseMode,
   RoomStateSnapshot,
   SoundCategory,
   SoundItem,
@@ -38,7 +35,7 @@ import {
 } from '../utils/e2eeCrypto';
 
 interface SideInteractionDockProps {
-  collapsed: boolean;
+  nav: RoomNavigation;
   currentTeam?: FavoriteTeam;
   onOpenTeamPicker: () => void;
   showAvatarNames: boolean;
@@ -65,9 +62,7 @@ interface SideInteractionDockProps {
   onToggleDeafen: () => void;
   onVoiceSettings: () => void;
   onToggleMic: () => void;
-  denoiseMode: DenoiseMode;
   denoiseStatus: string;
-  onSwitchDenoise: (m: DenoiseMode) => void;
   activeSpeakers: string[];
   mediaParticipants: string[];
   spatialAudioEnabled: boolean;
@@ -89,7 +84,7 @@ interface SideInteractionDockProps {
 }
 
 export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
-  collapsed,
+  nav,
   currentTeam,
   onOpenTeamPicker,
   showAvatarNames,
@@ -116,9 +111,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onToggleDeafen,
   onVoiceSettings,
   onToggleMic,
-  denoiseMode,
   denoiseStatus,
-  onSwitchDenoise,
   activeSpeakers,
   mediaParticipants,
   spatialAudioEnabled,
@@ -138,7 +131,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   sfxVolume,
   onChangeSfxVolume,
 }) => {
-  const [activeTab, setActiveTab] = useState<'chat' | 'voice' | 'sfx' | 'seats'>('chat');
+  const activeTab = nav.page;
   const [chatText, setChatText] = useState('');
   const [sendAsDanmaku, setSendAsDanmaku] = useState(true);
   const [danmakuColor, setDanmakuColor] = useState('#ffffff');
@@ -368,57 +361,25 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     socket?.emit('theater:react', { type });
   };
 
-  return (
-    <aside id="room-side-panel" aria-label="房间侧栏" hidden={collapsed}
-      className={collapsed ? 'hidden' : 'absolute inset-y-0 right-0 z-30 flex h-full w-full max-w-sm shrink-0 flex-col border-l border-zinc-800/90 bg-zinc-950 md:relative md:w-88 lg:w-96'}>
-      <div className="grid grid-cols-4 border-b border-zinc-800 text-xs font-medium">
-        <button
-          type="button"
-          onClick={() => setActiveTab('chat')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
-            activeTab === 'chat'
-              ? 'border-sky-500 text-white'
-              : 'border-transparent text-zinc-400 hover:text-zinc-200'
-          }`}
-        >
-          <MessageSquare className="w-3.5 h-3.5" /> 弹幕
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('voice')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
-            activeTab === 'voice'
-              ? 'border-emerald-500 text-white'
-              : 'border-transparent text-zinc-400 hover:text-zinc-200'
-          }`}
-        >
-          <Mic className="w-3.5 h-3.5" /> 语音 ({members.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('sfx')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
-            activeTab === 'sfx'
-              ? 'border-amber-500 text-white'
-              : 'border-transparent text-zinc-400 hover:text-zinc-200'
-          }`}
-        >
-          <Music2 className="w-3.5 h-3.5" /> 道具音效
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('seats')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition ${
-            activeTab === 'seats'
-              ? 'border-purple-500 text-white'
-              : 'border-transparent text-zinc-400 hover:text-zinc-200'
-          }`}
-        >
-          <Armchair className="w-3.5 h-3.5" /> 选座
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto p-3">
+  return (<>
+      {activeTab === 'danmaku' && <>
+        <DanmakuPanel enabled={danmakuEnabled} onToggle={onToggleDanmaku}/>
+        {nativeDanmaku.available && <NativeDanmakuSettings controls={nativeDanmaku}/>}
+      </>}
+      {activeTab === 'room' && <>
+            {user.role === 'host' && (
+              <div className="flex items-center justify-between rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2">
+                <span className="text-zinc-300">全场观众道具禁言</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(roomState?.propsMuted)}
+                  onChange={(e) =>
+                    socket?.emit('room:mute_props', { muted: e.target.checked })
+                  }
+                />
+              </div>
+            )}
+      </>}
         {activeTab === 'chat' && (
           <div className="flex flex-col h-full">
             <div className="flex items-center justify-between rounded-xl bg-zinc-900/90 border border-zinc-800 px-3 py-2 mb-2 text-xs">
@@ -430,11 +391,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 />
                 显示悬浮弹幕
               </label>
-              <DanmakuPanel enabled={danmakuEnabled} onToggle={onToggleDanmaku} />
+              <button type="button" className="rp-text" onClick={()=>nav.push('danmaku')}>弹幕设置</button>
             </div>
-
-            {nativeDanmaku.available && <NativeDanmakuSettings controls={nativeDanmaku} />}
-
             <div className="grid grid-cols-5 gap-1 mb-2">
               {(
                 [
@@ -520,7 +478,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
                   placeholder={e2eePassphrase ? '发送端到端加密聊天/弹幕...' : '发送聊天或弹幕...'}
-                  className="flex-1 rounded-xl bg-zinc-900 border border-zinc-700 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                  className="min-w-0 flex-1 rounded-xl bg-zinc-900 border border-zinc-700 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -584,7 +542,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   }`}
                 >
                   <Radio className="w-4 h-4" />
-                  {recordingClip ? '松开加密发送...' : '按住录 5s 喊话 (零落盘)'}
+                  {recordingClip ? '松开加密发送...' : '按住录 5s 喊话'}
                 </button>
               </div>
 
@@ -595,21 +553,18 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     {deafened ? '恢复通话' : '暂停通话'}
                   </button>
                   <button type="button" onClick={onVoiceSettings} className="rounded-lg bg-zinc-800 py-2">
-                    语音设置
+                    麦克风设置
                   </button>
                 </div>
-                <label className="block text-zinc-400 mb-1">实时语音降噪引擎</label>
-                <select
-                  value={denoiseMode}
-                  onChange={(e) => onSwitchDenoise(e.target.value as DenoiseMode)}
-                  className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-zinc-100"
-                >
-                  <option value="rnnoise">RNNoise 深度降噪</option>
-                  <option value="browser">🎙️ 浏览器标准降噪</option>
-                  <option value="off">🎵 原声直通</option>
-                </select>
               </div>
-
+              <button type="button" className="rp-action" onClick={()=>nav.push('audio')}>声音与混音</button>
+              <button type="button" className="rp-action" onClick={()=>nav.push('members')}>成员与个人音量</button>
+            </div>
+          </div>
+        )}
+        {activeTab === 'audio' && (
+          <div className="space-y-3 text-xs">
+            <div>
               <div className="flex flex-col gap-2 pt-1">
                 <label className="flex items-center justify-between gap-3 rounded-lg bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 text-zinc-200 cursor-pointer">
                   <span>
@@ -631,7 +586,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 </label>
                 <div className="rounded-lg bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 space-y-1">
                   <label className="flex items-center justify-between text-zinc-200 cursor-pointer font-medium">
-                    <span>🎬 拟真影院环绕声效（四周固定音响）</span>
+                    <span>影院环绕声</span>
                     <input
                       type="checkbox"
                       checked={cinemaAudioEnabled}
@@ -645,7 +600,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   </p>
                 </div>
                 <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
-                  <span>🔉 有人说话自动压低巨幕音量 (Auto-Ducking)</span>
+                  <span>有人说话时降低影片音量</span>
                   <input
                     type="checkbox"
                     checked={autoDucking}
@@ -657,62 +612,17 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
             <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2">
               <span className="font-semibold text-zinc-200 flex items-center gap-1">
-                <Volume2 className="w-3.5 h-3.5 text-sky-400" /> 本地四路独立混音台
+                <Volume2 className="w-3.5 h-3.5 text-sky-400" /> 本机混音
               </span>
-              <div className="space-y-1.5 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">主巨幕 / 投屏音量</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={primaryVolume}
-                    onChange={(e) => onChangePrimaryVolume(Number(e.target.value))}
-                    className="w-36"
-                  />
-                </div>
-                {roomState?.secondaryStream && (
-                  <div className="flex items-center justify-between">
-                    <span className="text-zinc-400">副路解说音轨音量</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.02}
-                      value={secondaryVolume}
-                      onChange={(e) => onChangeSecondaryVolume(Number(e.target.value))}
-                      className="w-36"
-                    />
-                  </div>
-                )}
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">好友语音总音量</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1.5}
-                    step={0.05}
-                    value={masterVoiceVolume}
-                    onChange={(e) => onChangeMasterVoiceVolume(Number(e.target.value))}
-                    className="w-36"
-                  />
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">幽默道具 & BGM 音量</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={sfxVolume}
-                    onChange={(e) => onChangeSfxVolume(Number(e.target.value))}
-                    className="w-36"
-                  />
-                </div>
-              </div>
+              <Level label="影片与投屏" volume={{value:primaryVolume, change:onChangePrimaryVolume}}/>
+              {roomState?.secondaryStream && <Level label="副路解说" volume={{value:secondaryVolume, change:onChangeSecondaryVolume}}/>}
+              <Level label="好友语音" volume={{value:masterVoiceVolume, change:onChangeMasterVoiceVolume}} max={1.5}/>
+              <Level label="道具与音乐" volume={{value:sfxVolume, change:onChangeSfxVolume}}/>
             </div>
-
+          </div>
+        )}
+        {activeTab === 'members' && (
+          <div className="text-xs">
             <div className="space-y-2">
               <span className="font-semibold text-zinc-300 block">在场好友 ({members.length})</span>
               {members.map((m) => {
@@ -908,19 +818,6 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 </button>
               ))}
             </div>
-
-            {user.role === 'host' && (
-              <div className="flex items-center justify-between rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2">
-                <span className="text-zinc-300">全场观众道具禁言</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(roomState?.propsMuted)}
-                  onChange={(e) =>
-                    socket?.emit('room:mute_props', { muted: e.target.checked })
-                  }
-                />
-              </div>
-            )}
 
             {sfxNotice && (
               <div
@@ -1131,8 +1028,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
             </button>
           </div>
         )}
-      </div>
-    </aside>
+    </>
   );
 };
 

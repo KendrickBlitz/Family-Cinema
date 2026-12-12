@@ -1,15 +1,14 @@
+import { RoomPanels, type RoomActions, type RoomNavigation } from './RoomPanels';
+import { Mic, MicOff, Settings2, MessageCircle, Smile, ChevronUp, Clapperboard, Maximize, Minimize } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
+  LogOut,
   Check,
   X,
   MonitorUp,
   Radio,
   RefreshCw,
-  Eye,
-  Maximize2,
-  Armchair,
-  LogOut,
   SlidersHorizontal,
   Play,
   Pause,
@@ -24,14 +23,8 @@ import {
   Loader2,
   Wand2,
   PictureInPicture2,
-  Expand,
-  Shrink,
-  PanelRightClose,
-  PanelRightOpen,
   Square,
   Users,
-  Lightbulb,
-  LightbulbOff,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -57,7 +50,6 @@ import { DEFAULT_PIP } from '../types';
 import { BilibiliLoginButton, PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
 import { currentStreamOption, formatRoomInput, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
 import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
-import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 import { PlaybackTools } from './PlaybackTools';
 import { LiveDiscovery } from './LiveDiscovery';
 import type { Channel } from '../utils/liveDiscovery';
@@ -107,8 +99,9 @@ interface HostApprovalBarProps {
     codec?: string;
   } | null;
   onOpenScreenShareModal: () => void;
-  sidePanelOpen: boolean;
-  onToggleSidePanel: () => void;
+  nav: RoomNavigation;
+  actions: RoomActions;
+  children: React.ReactNode;
   onAdjustSecondaryOffset: (nextOffset: number) => Promise<void>;
   onFineNudge?: (deltaSec: number) => void;
   onAutoAlign: () => Promise<void>;
@@ -117,7 +110,6 @@ interface HostApprovalBarProps {
   onTogglePrimaryMute?: () => void;
   onLeaveRoom: () => void;
   onNotify: (msg: string) => void;
-  updateButton?: UpdateButtonProps;
   playbackIssue?: string | null;
   voiceConnected?: boolean;
 }
@@ -176,8 +168,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   isScreenSharing,
   screenCaptureInfo,
   onOpenScreenShareModal,
-  sidePanelOpen,
-  onToggleSidePanel,
+  nav, actions, children,
   onAdjustSecondaryOffset,
   onFineNudge,
   onAutoAlign,
@@ -186,11 +177,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onTogglePrimaryMute,
   onLeaveRoom,
   onNotify,
-  updateButton,
   playbackIssue,
   voiceConnected,
 }) => {
-  const [showKnocks, setShowKnocks] = useState(false);
   const [showMediaModal, setShowMediaModal] = useState(false);
   const mediaDialog = useRef<HTMLDialogElement>(null);
   const [modalTab, setModalTab] = useState<'external' | 'nas'>('external');
@@ -262,7 +251,6 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
   useEffect(() => {
     if (user.role === 'host' && knocks.length > prevKnockCount.current) {
-      setShowKnocks(true);
       try {
         const ctx = new AudioContext();
         const osc = ctx.createOscillator();
@@ -644,109 +632,20 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     onSeekLiveLocal(val);
   };
 
-  return (
-    <>
-      <header className="relative z-40 flex flex-col border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2 backdrop-blur-md">
-        <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-        {/* 左侧：信号源、E2EE 盲中继护盾与带宽状态 */}
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <button type="button" onClick={copyInviteLink}
-            title={e2eePassphrase
-              ? `复制加密邀请链接 · E2EE ${e2eeMediaActive ? '已锁' : '待命'}${fingerprint ? ` · #${fingerprint}` : ''}`
-              : '复制房间邀请链接'}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
-              e2eePassphrase ? 'border-emerald-600/70 bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/80'
-                : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'}`}>
-            {e2eePassphrase && <Lock className="w-3 h-3" />}
-            <span>分享链接</span>
-            <Share2 className="w-3 h-3 ml-0.5" />
-          </button>
-
-          {updateButton && <UpdateButton {...updateButton} />}
-          {!isFullscreen && captureTools}
-          <PlaybackTools source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
-            error={playbackIssue} label={playbackIssue ? '反馈此问题' : undefined} />
-
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs font-semibold text-zinc-200">
-            {roomState?.sourceMode === 'webrtc_screenshare' ? (
-              <>
-                <MonitorUp className="w-3.5 h-3.5 text-purple-400" />
-                <span>{roomState.screenSharerName || '成员'} 投屏中</span>
-              </>
-            ) : roomState?.sourceMode === 'nas_movie' ? (
-              <>
-                <HardDrive className="w-3.5 h-3.5 text-amber-400" />
-                <span className="truncate max-w-[160px]">{roomState.streamTitle}</span>
-              </>
-            ) : (
-              <>
-                <Radio className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="truncate max-w-[160px]">
-                  {roomState?.streamTitle || '等待选流 / 投屏'}
-                </span>
-              </>
-            )}
-          </span>
-
-          {!isCloudNode && (
-            <span
-              className={`hidden lg:inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
-                overUploadWarn
-                  ? 'bg-rose-950/70 border-rose-600 text-rose-200'
-                  : 'bg-zinc-900 border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5 text-emerald-400" />
-              <span>🏠{lanCount}</span>
-              <span>·</span>
-              <span>🌐{wanCount}</span>
-              <span className="text-zinc-300 font-medium">
-                ({wanEgressMbps.toFixed(1)}/{limitMbps}M)
-              </span>
-            </span>
-          )}
-
-          {roomState?.sourceMode !== 'webrtc_screenshare' &&
-            (roomState?.streamUrl || roomState?.nasMovie) && (
-              <button
-                type="button"
-                onClick={isLiveDirectStream ? onSyncAllLatest : onSyncNow}
-                title={
-                  isLiveDirectStream
-                    ? '点击刷新：所有人立即同步至最新实时直播画面'
-                    : '点击立即校准本机播放进度'
-                }
-                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-2 py-1 text-xs text-zinc-300 transition"
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    isLiveDirectStream && liveTimeshift.isTimeshifting
-                      ? 'bg-amber-400'
-                      : Math.abs(driftMs) < 350
-                      ? 'bg-emerald-400'
-                      : 'bg-amber-400'
-                  }`}
-                />
-                <span>
-                  {isLiveDirectStream && liveTimeshift.isTimeshifting
-                    ? `回播 -${Math.round(liveTimeshift.behindLiveSec)}s`
-                    : `${(driftMs / 1000).toFixed(2)}s`}
-                </span>
-                <RefreshCw className="w-3 h-3 text-zinc-400" />
-              </button>
-            )}
-
-          {roomState?.sourceMode !== 'webrtc_screenshare' && (roomState?.streamUrl || roomState?.nasMovie) && (
-            <button type="button" onClick={onRecoverStream}
-              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs hover:bg-zinc-800">
-              <RefreshCw className="h-3 w-3" /> 断流一键恢复
-            </button>
-          )}
+  const {page, toggle} = nav;
+  const {mic, volume} = actions;
+  const micLabel = mic.deafened ? '恢复通话' : !voiceConnected ? '语音未连接' : mic.ptt ? '按住 '+mic.key+' 说话' :
+    mic.armed || mic.active ? '关麦' : '开麦';
+  const playing = isVodOrNas || isLiveDirectStream || roomState?.sourceMode === 'webrtc_screenshare';
+  const title = roomState?.sourceMode === 'webrtc_screenshare' ? (roomState.screenSharerName || '成员')+' 的投屏'
+    : playing ? roomState?.streamTitle || (isLiveDirectStream ? '直播' : '正在放映') : '等待放映';
+  const quality = (
+    <div className="rp-stream">
           {playbackRoom?.sourceMode === 'direct_stream' && (['primary', 'secondary'] as const).map((slot) => {
             const result = resolvedStreams[slot];
             if (!result || result.options.length < (isHost ? 2 : 1)) return null;
             const primary = slot === 'primary';
-            const label = (isHost ? '' : '本机') + (primary ? '主路' : '副路') + '画质/线路';
+            const label = (isHost ? '全房默认 · ' : '本机 · ') + (primary ? '主路' : '副路') + '画质/线路';
             const selected = currentStreamOption(result,
               primary ? playbackRoom.streamUrl : playbackRoom.secondaryStream?.streamUrl || '',
               primary ? playbackRoom.primaryAudioUrl || '' : undefined);
@@ -800,7 +699,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           {/* Fy1Sync 风格：副路解说快捷对时微调条 */}
           {isHost && roomState?.secondaryStream && roomState.sourceMode === 'direct_stream' && (
             <div className="flex items-center gap-1 rounded-xl bg-amber-950/40 border border-amber-700/60 px-2 py-0.5 text-[11px]">
-              <span className="text-amber-200 font-medium mr-0.5">解说对时:</span>
+              <span className="text-amber-200 font-medium mr-0.5">解说对时</span>
               <button
                 type="button"
                 onClick={() => nudgeSecondaryOffset(-5)}
@@ -868,102 +767,71 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               </button>
             </div>
           )}
+    </div>
+  );
+  const diagnostics = <>
+          <PlaybackTools source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
+            error={playbackIssue} label={playbackIssue ? '反馈此问题' : undefined} />
+          {!isCloudNode && (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+                overUploadWarn
+                  ? 'bg-rose-950/70 border-rose-600 text-rose-200'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-400'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 text-emerald-400" />
+              <span>🏠{lanCount}</span>
+              <span>·</span>
+              <span>🌐{wanCount}</span>
+              <span className="text-zinc-300 font-medium">
+                ({wanEgressMbps.toFixed(1)}/{limitMbps}M)
+              </span>
+            </span>
+          )}
 
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-zinc-900/90 border border-zinc-800 p-1">
-          <button
-            type="button"
-            onClick={() => onChangeCameraMode('seat')}
-            aria-pressed={cameraMode === 'seat'}
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              cameraMode === 'seat' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5" /> 座位视角
-          </button>
-          <button type="button" aria-pressed={cameraMode === 'cinema'}
-            onClick={() => onChangeCameraMode(cameraMode === 'cinema' ? 'seat' : 'cinema')}
-            title="仅调整自己的观影视角，不换座"
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-400 transition hover:text-white aria-pressed:bg-sky-600 aria-pressed:text-white">
-            <Film className="w-3.5 h-3.5" /> 沉浸观影
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeCameraMode('focus')}
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              cameraMode === 'focus' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            <Maximize2 className="w-3.5 h-3.5" /> 贴屏 (F)
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeCameraMode('overview')}
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              cameraMode === 'overview' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            <Armchair className="w-3.5 h-3.5" /> 选座
-          </button>
-          <button type="button" onClick={() => onChangeCameraMode('audience')} aria-pressed={cameraMode === 'audience'}
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:text-white aria-pressed:bg-sky-600 aria-pressed:text-white">
-            <Users className="h-3.5 w-3.5" /> 观众席正面
-          </button>
-          <button type="button" onClick={onToggleHouseLights} aria-pressed={houseLightsOn}
-            title={houseLightsOn ? '全房关灯' : '全房开灯'}
-            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:text-white aria-pressed:bg-amber-800 aria-pressed:text-white">
-            {houseLightsOn ? <LightbulbOff className="h-3.5 w-3.5" /> : <Lightbulb className="h-3.5 w-3.5" />}
-            {houseLightsOn ? '关灯' : '开灯'}
-          </button>
-          <button
-            type="button"
-            onClick={onToggleFullscreen}
-            title="影院全屏模式 (Shift+F)"
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-              isFullscreen ? 'bg-emerald-600 text-white' : 'text-zinc-300 hover:text-white hover:bg-zinc-800'
-            }`}
-          >
-            {isFullscreen ? <Shrink className="w-3.5 h-3.5" /> : <Expand className="w-3.5 h-3.5" />}
-            {isFullscreen ? '退出全屏' : '全屏'}
-          </button>
-        </div>
-
-        {/* 右侧：敲门审核、平台登录、投屏、选流与侧栏 */}
-        <div className="flex flex-wrap items-center gap-2">
-          {isHost && (
-            <>
+          {roomState?.sourceMode !== 'webrtc_screenshare' &&
+            (roomState?.streamUrl || roomState?.nasMovie) && (
               <button
                 type="button"
-                onClick={() => setShowKnocks((v) => !v)}
-                aria-expanded={showKnocks}
-                aria-controls="room-knock-review"
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border transition ${
-                  knocks.length > 0
-                    ? 'bg-amber-600 border-amber-400 text-white animate-pulse'
-                    : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
-                }`}
+                onClick={isLiveDirectStream ? onSyncAllLatest : onSyncNow}
+                title={
+                  isLiveDirectStream
+                    ? '点击刷新：所有人立即同步至最新实时直播画面'
+                    : '点击立即校准本机播放进度'
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-2 py-1 text-xs text-zinc-300 transition"
               >
-                <Bell className="w-3.5 h-3.5" />
-                敲门审核 ({knocks.length})
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isLiveDirectStream && liveTimeshift.isTimeshifting
+                      ? 'bg-amber-400'
+                      : Math.abs(driftMs) < 350
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400'
+                  }`}
+                />
+                <span>
+                  {isLiveDirectStream && liveTimeshift.isTimeshifting
+                    ? `回播 -${Math.round(liveTimeshift.behindLiveSec)}s`
+                    : `${(driftMs / 1000).toFixed(2)}s`}
+                </span>
+                <RefreshCw className="w-3 h-3 text-zinc-400" />
               </button>
+            )}
 
-              {showKnocks && (
-                <div id="room-knock-review" className="absolute right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col rounded-2xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl">
-                  <div className="mb-2 flex shrink-0 items-center justify-between">
-                    <span className="text-xs font-bold text-white">等候室入场即时审核</span>
-                    <button
-                      type="button"
-                      onClick={() => setShowKnocks(false)}
-                      className="text-xs text-zinc-400 hover:text-white"
-                    >
-                      收起
-                    </button>
-                  </div>
+          {roomState?.sourceMode !== 'webrtc_screenshare' && (roomState?.streamUrl || roomState?.nasMovie) && (
+            <button type="button" onClick={onRecoverStream}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs hover:bg-zinc-800">
+              <RefreshCw className="h-3 w-3" /> 断流一键恢复
+            </button>
+          )}
+  </>;
+  const review = isHost && <div id="room-knock-review">
                   {knocks.length === 0 ? (
                     <p className="text-xs text-zinc-500 py-4 text-center">当前无人敲门等候</p>
                   ) : (
-                    <div className="min-h-0 max-h-80 space-y-2 overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
+                    <div className="min-h-0 space-y-2 overscroll-contain [overflow-wrap:anywhere]">
                       {knocks.map((k) => (
                         <div
                           key={k.knockId}
@@ -1021,59 +889,43 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       ))}
                     </div>
                   )}
-                </div>
-              )}
-            </>
-          )}
-
-          {!isHost && <BilibiliLoginButton onNotify={onNotify} />}
-
-          {canShare && (
-            <button
-              type="button"
-              onClick={onOpenScreenShareModal}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                isScreenSharing
-                  ? 'bg-purple-600 hover:bg-purple-500 text-white'
-                  : 'bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200'
-              }`}
-            >
-              <MonitorUp className="w-3.5 h-3.5" />
-              {isScreenSharing
-                ? `投屏导播 (${screenCaptureInfo?.height || 1080}p${screenCaptureInfo?.fps || 60}${screenCaptureInfo?.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
-                : '投屏'}
-            </button>
-          )}
-
-          {isHost && (
-            <button
-              type="button"
-              onClick={openMediaDialog}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              {isCloudNode ? '多源加密选流' : '选流 / 本地影库'}
-            </button>
-          )}
-
-          <button type="button" onClick={onToggleSidePanel} aria-controls="room-side-panel" aria-expanded={sidePanelOpen}
-            aria-label={sidePanelOpen ? '收起侧栏' : '展开侧栏'} title={sidePanelOpen ? '收起侧栏' : '展开侧栏'}
-            className="inline-flex items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-zinc-300 hover:bg-zinc-800">
-            {sidePanelOpen ? <PanelRightClose className="w-4 h-4" /> : <PanelRightOpen className="w-4 h-4" />}
+  </div>;
+  return (
+    <>
+      <header className="rp-controls" aria-label="放映厅控制">
+        <div className="rp-top">
+          <div className="rp-brand"><span aria-hidden="true"><i/><i/><i/></span>
+            <div>SyncStage <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
+          </div>
+          <div className="rp-spacer"/>
+          {isHost && knocks.length>0 && <button type="button" className="rp-knock"
+            onClick={()=>toggle('knocks')} aria-expanded={page==='knocks'} aria-controls="room-knock-review">
+            <Bell/>有人敲门 · {knocks.length}
+          </button>}
+          <button type="button" onClick={copyInviteLink}
+            title={e2eePassphrase
+              ? `复制加密邀请链接 · E2EE ${e2eeMediaActive ? '已锁' : '待命'}${fingerprint ? ` · #${fingerprint}` : ''}`
+              : '复制房间邀请链接'}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
+              e2eePassphrase ? 'border-emerald-600/70 bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/80'
+                : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'}`}>
+            {e2eePassphrase && <Lock className="w-3 h-3" />}
+            <span>分享链接</span>
+            <Share2 className="w-3 h-3 ml-0.5" />
           </button>
-
-          <button
-            type="button"
-            onClick={onLeaveRoom}
-            title="退出放映厅（下次进入需重新审核）"
-            className="inline-flex items-center gap-1 rounded-xl bg-zinc-900 hover:bg-rose-950 border border-zinc-800 hover:border-rose-700 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-rose-200 transition"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-          </button>
+          <button type="button" aria-label="房间成员" title="房间成员与个人音量" aria-expanded={page==='members'}
+            onClick={()=>toggle('members')}><Users/>{members.length} 人</button>
+          <button type="button" aria-label="退出放映厅" title="退出放映厅" onClick={()=>toggle('leave')}><LogOut/></button>
         </div>
-        </div>
-
-        {/* 第二行：独立通栏长进度条（点播/NAS 精细微调 + 直播本地回播 & 一键刷新全员最新） */}
+        <div className="rp-bottom">
+          <div className="rp-meta">
+            <strong>{title}</strong>
+            {overUploadWarn && !isCloudNode && <small>上行接近上限</small>}
+            {playbackIssue && <button type="button" onClick={()=>toggle('advanced')}>播放诊断</button>}
+            {roomState?.secondaryStream && <button type="button" onClick={()=>toggle('quick')}>双路调整</button>}
+            {captureTools}
+          </div>
+          <div className="rp-transport">
         {isVodOrNas && (
           <div className="flex items-center gap-2.5 w-full mt-2 pt-2 border-t border-zinc-800/70 text-xs">
             {isHost ? (
@@ -1263,7 +1115,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             ) : (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-950/60 border border-emerald-700/60 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 shrink-0">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                直播实时
+                直播
               </span>
             )}
 
@@ -1363,11 +1215,48 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 px-2.5 py-1 text-[11px] font-semibold text-white shrink-0 transition shadow"
             >
               <RefreshCw className="w-3 h-3" />
-              <span>刷新全员最新</span>
+              <span>全员回实时</span>
             </button>
           </div>
         )}
+          </div>
+          <div className="rp-tools">
+            <div className="rp-start">
+              <button type="button" title={primaryMuted?'恢复影片声音':'静音影片'} aria-label={primaryMuted?'恢复影片声音':'静音影片'}
+                onClick={onTogglePrimaryMute}>{primaryMuted?<VolumeX/>:<Volume2/>}</button>
+              <input aria-label="本机影片音量" type="range" min={0} max={1} step={.01} value={volume.value}
+                onChange={e=>volume.change(e.target.valueAsNumber)}/>
+              {isHost && <button type="button" className={!playing?'rp-primary':''} aria-label="选流与影库" title="选流与影库"
+                onClick={()=>{nav.close();openMediaDialog()}}><Clapperboard/><span>选流</span></button>}
+              {canShare && <button type="button" aria-label={isScreenSharing?'投屏导播':'投屏'}
+                title={isScreenSharing ? '投屏导播 · '+(screenCaptureInfo?.height||1080)+'p'+(screenCaptureInfo?.fps||60)+' '+(screenCaptureInfo?.codec||'') : '投屏'}
+                aria-pressed={isScreenSharing} onClick={()=>{nav.close();onOpenScreenShareModal()}}>
+                <MonitorUp/><span>{isScreenSharing?'投屏中':'投屏'}</span></button>}
+              {!isHost && <BilibiliLoginButton onNotify={onNotify}/>}
+            </div>
+            <div className="rp-end">
+              <div className="rp-mic">
+                <button type="button" aria-label={micLabel} title={micLabel} aria-pressed={!!voiceConnected && (mic.active || (!mic.ptt && mic.armed && !mic.deafened))}
+                  onClick={()=>mic.deafened ? mic.resume() : !voiceConnected || mic.ptt ? toggle('voice') : mic.toggle()}>
+                  {voiceConnected && (mic.active || (mic.armed && !mic.deafened)) ? <Mic/> : <MicOff/>}<span>{micLabel}</span>
+                </button>
+                <button type="button" aria-label="语音通话" title="语音通话与喊话" aria-expanded={page==='voice'}
+                  onClick={()=>toggle('voice')}><ChevronUp/></button>
+              </div>
+              <button type="button" aria-label="聊天" title="聊天与弹幕" aria-expanded={page==='chat'} onClick={()=>toggle('chat')}><MessageCircle/><span>聊天</span></button>
+              <button type="button" aria-label="道具" title="道具与音效" aria-expanded={page==='sfx'} onClick={()=>toggle('sfx')}><Smile/><span>道具</span></button>
+              <button type="button" aria-label="快捷调整" title="视角、画质、音量、灯光" aria-expanded={page==='quick'} onClick={()=>toggle('quick')}><SlidersHorizontal/><span>快捷调整</span></button>
+              <button type="button" aria-label="设置" title="设置" aria-expanded={page==='settings'} onClick={()=>toggle('settings')}><Settings2/><span>设置</span></button>
+              <button type="button" aria-label={isFullscreen?'退出全屏':'全屏'} title="全屏 · Shift + F" onClick={onToggleFullscreen}>{isFullscreen?<Minimize/>:<Maximize/>}</button>
+            </div>
+          </div>
+        </div>
       </header>
+      <RoomPanels nav={nav} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
+        houseLightsOn={houseLightsOn} onToggleHouseLights={onToggleHouseLights} onLeaveRoom={onLeaveRoom}
+        quality={quality} diagnostics={diagnostics} review={review} knockCount={knocks.length}>
+        {children}
+      </RoomPanels>
 
       {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}
       {showMediaModal && (
