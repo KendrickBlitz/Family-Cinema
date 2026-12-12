@@ -416,6 +416,7 @@ export default function App() {
     screenAudioVolume: primaryVolume * entryAudioGain,
     spatialAudioEnabled,
     cinemaAudioEnabled,
+    hasMediaElements: Boolean(auth),
     autoDucking,
     levelMeterActive: showObsModal,
   });
@@ -633,8 +634,10 @@ export default function App() {
             const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mime }));
             const audio = new Audio(blobUrl);
             audio.volume = sfxVolRef.current;
-            audio.onended = () => URL.revokeObjectURL(blobUrl);
-            audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+            const revoke = () => URL.revokeObjectURL(blobUrl);
+            audio.onended = revoke;
+            audio.onerror = revoke;
+            audio.play().catch(revoke);
           }
         } catch {}
       } else if (!ev.encrypted && sfxVolRef.current > 0) {
@@ -699,23 +702,37 @@ export default function App() {
           );
           const audio = new Audio(blobUrl);
           audio.volume = Math.min(1, sfxVolRef.current);
-          audio.onended = () => URL.revokeObjectURL(blobUrl);
-          audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+          const revoke = () => URL.revokeObjectURL(blobUrl);
+          audio.onended = revoke;
+          audio.onerror = revoke;
+          audio.play().catch(revoke);
         }
         showToast(`🎙️ [${ev.seatId ? `${ev.seatId}号座 ` : ''}${ev.badgeText}] 座位语音喊话`);
       } catch {}
     });
 
-    sock.on('room:kicked', (d: { reason?: string }) => {
-      alert(d?.reason || '你已被房主移出放映厅');
+    const clearSessionState = () => {
+      pendingAuthRef.current = null;
+      setEntryPhase('idle');
+      entryWakeRef.current = 1;
+      setEntryAudioGain(1);
       setAuth(null);
       setRawRoomState(null);
+      setMessages([]);
+      setLatestMessage(null);
+      setLatestReaction(null);
+      setSounds([]);
+      envelopeCacheRef.current = null;
+    };
+
+    sock.on('room:kicked', (d: { reason?: string }) => {
+      alert(d?.reason || '你已被房主移出放映厅');
+      clearSessionState();
     });
 
     sock.on('connect_error', (err) => {
       if (err.message.includes('SESSION_EXPIRED') || err.message.includes('UNAUTHORIZED')) {
-        setAuth(null);
-        setRawRoomState(null);
+        clearSessionState();
       }
     });
 
@@ -732,12 +749,13 @@ export default function App() {
   // 中场 BGM 同步（同样支持 .enc 密文音频在本地内存解密循环播放）
   useEffect(() => {
     const bgmEl = bgmAudioRef.current;
-    if (!bgmEl || !auth) return;
-    const track = roomState?.bgmTrack;
+    const track = auth ? roomState?.bgmTrack : null;
 
-    if (!track || !track.isPlaying) {
-      bgmEl.pause();
-      bgmEl.removeAttribute('src');
+    if (!bgmEl || !track || !track.isPlaying || (track.encrypted && !e2eePassphrase)) {
+      if (bgmEl) {
+        bgmEl.pause();
+        bgmEl.removeAttribute('src');
+      }
       if (bgmBlobUrlRef.current) {
         URL.revokeObjectURL(bgmBlobUrlRef.current);
         bgmBlobUrlRef.current = null;
@@ -746,26 +764,34 @@ export default function App() {
     }
 
     let cancelled = false;
-    const fullUrl = track.url.startsWith('http') ? track.url : `${auth.serverUrl}${track.url}`;
+    const fullUrl = track.url.startsWith('http') ? track.url : `${auth!.serverUrl}${track.url}`;
 
     (async () => {
-      if (track.encrypted && e2eePassphrase) {
-        const resp = await fetch(fullUrl);
-        const cipherBuf = await resp.arrayBuffer();
-        const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
-        if (!plainBuf || cancelled) return;
-        if (bgmBlobUrlRef.current) URL.revokeObjectURL(bgmBlobUrlRef.current);
-        const blobUrl = URL.createObjectURL(
-          new Blob([plainBuf], { type: track.mimeType || 'audio/mpeg' })
-        );
-        bgmBlobUrlRef.current = blobUrl;
-        bgmEl.src = blobUrl;
-      } else if (!track.encrypted) {
-        bgmEl.src = fullUrl;
-      }
-      bgmEl.loop = true;
-      bgmEl.volume = sfxVolume * 0.6;
-      bgmEl.play().catch(() => {});
+      try {
+        if (track.encrypted && e2eePassphrase) {
+          const resp = await fetch(fullUrl);
+          if (!resp.ok) return;
+          const cipherBuf = await resp.arrayBuffer();
+          const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
+          if (!plainBuf || cancelled) return;
+          if (bgmBlobUrlRef.current) URL.revokeObjectURL(bgmBlobUrlRef.current);
+          const blobUrl = URL.createObjectURL(
+            new Blob([plainBuf], { type: track.mimeType || 'audio/mpeg' })
+          );
+          bgmBlobUrlRef.current = blobUrl;
+          bgmEl.src = blobUrl;
+        } else if (!track.encrypted) {
+          if (bgmBlobUrlRef.current) {
+            URL.revokeObjectURL(bgmBlobUrlRef.current);
+            bgmBlobUrlRef.current = null;
+          }
+          bgmEl.src = fullUrl;
+        }
+        if (cancelled) return;
+        bgmEl.loop = true;
+        bgmEl.volume = sfxVolRef.current * 0.6;
+        bgmEl.play().catch(() => {});
+      } catch {}
     })();
 
     return () => {
@@ -860,8 +886,19 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
-      const shortcut = THEATER_REACTION_SHORTCUTS.find(({ key }) => key === e.key);
+      if (
+        isInputFocused() ||
+        e.repeat ||
+        e.isComposing ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        showObsModal ||
+        document.querySelector('dialog[open]')
+      ) return;
+      const { mode, key } = voiceRef.current.settings;
+      if (mode !== 'activity' && key === e.code) return;
+      const shortcut = THEATER_REACTION_SHORTCUTS.find(({ key: shortcutKey }) => shortcutKey === e.key);
       if (shortcut) {
         socket.emit('theater:react', { type: shortcut.type });
       } else if (e.key.toLowerCase() === 'f' && e.shiftKey) {
@@ -873,7 +910,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [auth?.token, socket, toggleFullscreen]);
+  }, [auth?.token, socket, showObsModal, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
     socket?.emit('room:leave_explicit');
@@ -885,6 +922,10 @@ export default function App() {
     setAuth(null);
     setRawRoomState(null);
     setMessages([]);
+    setLatestMessage(null);
+    setLatestReaction(null);
+    setSounds([]);
+    envelopeCacheRef.current = null;
   };
 
   const handlePickSeat = useCallback(
@@ -901,17 +942,18 @@ export default function App() {
     [socket]
   );
 
-  const handleAdjustSecondaryOffset = async (nextOffset: number) => {
+  const patchRoomStream = roomStreams.patch;
+  const handleAdjustSecondaryOffset = useCallback(async (nextOffset: number) => {
     if (!socket || !roomState?.secondaryStream) return;
     const offsetSec = Math.max(-90, Math.min(90, Number(nextOffset.toFixed(2))));
     if (!e2eePassphrase && !roomState.encryptedMediaEnvelope) {
       socket.emit('sync:set_secondary_offset', { offsetSec });
     } else {
-      await roomStreams.patch((clear) => clear.secondaryStream && {
+      await patchRoomStream((clear) => clear.secondaryStream && {
         ...clear, secondaryStream: { ...clear.secondaryStream, offsetSec },
       }, true);
     }
-  };
+  }, [socket, roomState?.secondaryStream, roomState?.encryptedMediaEnvelope, e2eePassphrase, patchRoomStream]);
 
   const handleApplyCrop = async (pip: SecondaryPipConfig) => {
     if (!secondary) return;
@@ -959,7 +1001,9 @@ export default function App() {
 
       // Stage 2: wait for coarse seek / DVR hold to settle, then run 15 FPS sub-100ms fine verification.
       setAutoAlignProgress(80);
-      const settleDeadline = performance.now() + 18_000;
+      const settleDeadline = performance.now() + (didCoarseSeek
+        ? Math.max(20_000, Math.abs(result.deltaSec) * 1000 + 12_000)
+        : 18_000);
       const minSettleMs = didCoarseSeek ? 1800 : 300;
       const stage2Start = performance.now();
       let settled = false;

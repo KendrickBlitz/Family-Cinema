@@ -20,8 +20,12 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
   const { graph, settings, updateSettings, testing, stopTest } = voice;
 
   useEffect(() => {
-    dialog.current?.showModal();
-    return stopTest;
+    const el = dialog.current;
+    el?.showModal();
+    return () => {
+      stopTest();
+      if (el?.open) el.close();
+    };
   }, [stopTest]);
 
   useEffect(() => {
@@ -35,6 +39,12 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
       navigator.mediaDevices?.removeEventListener('devicechange', refresh);
     };
   }, [graph]);
+
+  useEffect(() => {
+    const player = playback.current;
+    if (!player) return;
+    void setVoiceOutput(player, settings.output).catch(() => {});
+  }, [settings.output]);
 
   useEffect(() => {
     if (!testing || !graph || sharing || !playback.current) return;
@@ -62,8 +72,9 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
         URL.revokeObjectURL(urls.after);
       }
       setClips(undefined);
+      setMessage('');
     };
-  }, [graph, settings.output, sharing, testing]);
+  }, [graph, sharing, testing]);
 
   const playClip = (clip: 'before' | 'after') => {
     const player = playback.current;
@@ -94,7 +105,7 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
   }) | undefined)?.selectAudioOutput;
 
   return <dialog ref={dialog} onClose={onClose} aria-labelledby="voice-settings-title"
-    className="max-h-[90vh] w-[min(32rem,94vw)] rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/65">
+    className="max-h-[90vh] overflow-y-auto w-[min(32rem,94vw)] rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/65">
     <div className="mb-4 flex items-center justify-between">
       <h2 id="voice-settings-title" className="text-lg font-semibold">语音设置</h2>
       <button type="button" className="rounded bg-zinc-800 px-3 py-1" onClick={onClose}>关闭</button>

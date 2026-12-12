@@ -185,6 +185,8 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
         setSelectedSourceId(null);
         setGameDisplayId('');
       }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '无法读取可采集的屏幕或窗口列表');
     } finally {
       setLoadingSources(false);
     }
@@ -239,6 +241,8 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
         if (res.notice) onNotify?.(res.notice);
         onClose();
       }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '启动投屏失败');
     } finally {
       setBusy(false);
     }
@@ -765,11 +769,20 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             {isScreenSharing && (
               <button
                 type="button"
+                disabled={busy}
                 onClick={async () => {
-                  await onStopShare();
-                  onClose();
+                  setBusy(true);
+                  setErrorMsg(null);
+                  try {
+                    await onStopShare();
+                    onClose();
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : '停止投屏失败');
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 px-4 py-2 text-xs font-semibold text-white"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
               >
                 <Square className="w-3.5 h-3.5 fill-current" /> 停止当前投屏
               </button>

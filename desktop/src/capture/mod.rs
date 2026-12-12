@@ -236,6 +236,7 @@ trait VideoSink {
     fn idle(&mut self, _start: Instant) -> Result<()> {
         Ok(())
     }
+    fn reset_device(&mut self) {}
     fn stopped(&self) -> bool;
     fn video(
         &mut self,

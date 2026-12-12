@@ -297,22 +297,44 @@ export class NasLibraryManager {
     const fullPath = this.resolveSafe(meta.relPath);
     const stat = await fsp.stat(fullPath);
 
-    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出
+    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出（选非默认音轨时必须走 FFmpeg 映射）
     const canDirectRange =
       !meta.needsAudioRemux &&
+      meta.audioStreamOrdinal === 0 &&
       params.startSec <= 0.5 &&
       (params.isLanClient || params.wanProfile === 'original');
 
     if (canDirectRange) {
       const range = params.req.headers.range;
       const total = stat.size;
+      if (total <= 0) {
+        return params.reply.code(200).header('Content-Length', 0).send();
+      }
       let start = 0;
       let end = total - 1;
 
       if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        start = parseInt(parts[0], 10) || 0;
-        end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+        if (!m || (!m[1] && !m[2])) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
+        if (!m[1]) {
+          const suffix = parseInt(m[2], 10);
+          if (!Number.isFinite(suffix) || suffix <= 0) {
+            params.reply.header('Content-Range', `bytes */${total}`);
+            return params.reply.code(416).send();
+          }
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = parseInt(m[1], 10);
+          end = m[2] ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
         params.reply.code(206);
         params.reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
       } else {
@@ -422,7 +444,7 @@ export class NasLibraryManager {
   /**
    * 实时将外挂 .srt/.ass 或 .mkv 内封字幕转换为浏览器原生 WebVTT 字幕轨
    */
-  async streamSubtitle(reply: FastifyReply, ticket: string) {
+  async streamSubtitle(req: FastifyRequest, reply: FastifyReply, ticket: string) {
     const meta = this.getTicket(ticket);
     if (!meta) return reply.code(404).send('Not found');
 
@@ -446,6 +468,11 @@ export class NasLibraryManager {
     const ff = spawn('ffmpeg', ['-loglevel', 'error', '-i', inputPath, '-map', '0:s:0', '-f', 'webvtt', 'pipe:1'], {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
+    const onClose = () => {
+      if (!ff.killed) ff.kill('SIGKILL');
+    };
+    req.raw.on('close', onClose);
+    ff.on('exit', () => req.raw.off('close', onClose));
     return reply.send(ff.stdout);
   }
 }

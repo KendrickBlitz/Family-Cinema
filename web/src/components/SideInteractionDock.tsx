@@ -183,7 +183,24 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const clipChunksRef = useRef<BlobPart[]>([]);
   const clipTimerRef = useRef<number | null>(null);
+  const clipPressedRef = useRef(false);
+  const clipStartingRef = useRef(false);
+  const clipAbortedRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clipPressedRef.current = false;
+      clipAbortedRef.current = true;
+      if (clipTimerRef.current) {
+        window.clearTimeout(clipTimerRef.current);
+        clipTimerRef.current = null;
+      }
+      if (mediaRecorderRef.current?.state === 'recording') {
+        try { mediaRecorderRef.current.stop(); } catch {}
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab === 'chat') {
@@ -196,25 +213,27 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     e.preventDefault();
     const trimmed = chatText.trim();
     if (!trimmed || !socket) return;
-    setChatText('');
 
-    if (e2eePassphrase) {
-      const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
-        text: trimmed,
-        color: danmakuColor,
-      });
-      socket.emit('chat:send', {
-        text: '',
-        danmaku: sendAsDanmaku,
-        encryptedChatEnvelope,
-      });
-    } else {
-      socket.emit('chat:send', {
-        text: trimmed,
-        danmaku: sendAsDanmaku,
-        color: danmakuColor,
-      });
-    }
+    try {
+      if (e2eePassphrase) {
+        const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
+          text: trimmed,
+          color: danmakuColor,
+        });
+        socket.emit('chat:send', {
+          text: '',
+          danmaku: sendAsDanmaku,
+          encryptedChatEnvelope,
+        });
+      } else {
+        socket.emit('chat:send', {
+          text: trimmed,
+          danmaku: sendAsDanmaku,
+          color: danmakuColor,
+        });
+      }
+      setChatText('');
+    } catch {}
   };
 
   // 自定义音效与 BGM 上传（开启 E2EE 时在本地加密音频二进制与名称元数据后再上传 .enc 密文块，云盘零明文）
@@ -307,8 +326,16 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
   // 5 秒座位语音喊话（零磁盘落盘！本地直接 AES-256-GCM 加密后通过内存广播）
   const startVoiceClipRecord = async () => {
+    if (clipStartingRef.current || mediaRecorderRef.current?.state === 'recording') return;
+    clipPressedRef.current = true;
+    clipAbortedRef.current = false;
+    clipStartingRef.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!clipPressedRef.current || clipAbortedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
       clipChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
@@ -316,28 +343,35 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
-        if (blob.size < 200 || !socket) return;
-        const rawBuf = await blob.arrayBuffer();
-
-        if (e2eePassphrase) {
-          const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
-          socket.emit('theater:voice_clip_relay', {
-            encryptedAudioB64: arrayBufferToBase64(cipherBuf),
-            mimeType: 'audio/webm',
-          });
-        } else {
-          socket.emit('theater:voice_clip_relay', {
-            plainAudioB64: arrayBufferToBase64(rawBuf),
-            mimeType: 'audio/webm',
-          });
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
         }
+        if (clipAbortedRef.current) return;
+        try {
+          const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
+          if (blob.size < 200 || !socket) return;
+          const rawBuf = await blob.arrayBuffer();
+
+          if (e2eePassphrase) {
+            const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
+            socket.emit('theater:voice_clip_relay', {
+              encryptedAudioB64: arrayBufferToBase64(cipherBuf),
+              mimeType: 'audio/webm',
+            });
+          } else {
+            socket.emit('theater:voice_clip_relay', {
+              plainAudioB64: arrayBufferToBase64(rawBuf),
+              mimeType: 'audio/webm',
+            });
+          }
+        } catch {}
       };
       mediaRecorderRef.current = recorder;
       recorder.start();
       setRecordingClip(true);
       if (clipTimerRef.current) window.clearTimeout(clipTimerRef.current);
       clipTimerRef.current = window.setTimeout(() => {
+        clipPressedRef.current = false;
         if (mediaRecorderRef.current?.state === 'recording') {
           mediaRecorderRef.current.stop();
         }
@@ -345,11 +379,15 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
         clipTimerRef.current = null;
       }, 5000);
     } catch {
+      clipPressedRef.current = false;
       setRecordingClip(false);
+    } finally {
+      clipStartingRef.current = false;
     }
   };
 
   const stopVoiceClipRecord = () => {
+    clipPressedRef.current = false;
     if (clipTimerRef.current) {
       window.clearTimeout(clipTimerRef.current);
       clipTimerRef.current = null;
@@ -571,13 +609,11 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
                 <button
                   type="button"
-                  onMouseDown={startVoiceClipRecord}
-                  onMouseUp={stopVoiceClipRecord}
-                  onMouseLeave={stopVoiceClipRecord}
-                  onTouchStart={startVoiceClipRecord}
-                  onTouchEnd={stopVoiceClipRecord}
-                  onTouchCancel={stopVoiceClipRecord}
-                  className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition ${
+                  onPointerDown={startVoiceClipRecord}
+                  onPointerUp={stopVoiceClipRecord}
+                  onPointerLeave={stopVoiceClipRecord}
+                  onPointerCancel={stopVoiceClipRecord}
+                  className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition touch-none select-none ${
                     recordingClip
                       ? 'bg-rose-600 text-white animate-pulse'
                       : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'

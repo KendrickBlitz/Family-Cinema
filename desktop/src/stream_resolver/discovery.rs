@@ -211,7 +211,9 @@ fn parse(source: &str, v: &Value) -> Result<Vec<Value>> {
                         &mut rows,
                         &r["room_id"],
                         &r["game_nick"],
-                        r.get("game_introduction").unwrap_or(&r["game_roomName"]),
+                        r.get("game_introduction")
+                            .filter(|value| !string(value).is_empty())
+                            .unwrap_or(&r["game_roomName"]),
                         group == "3" || yes(&r["gameLiveOn"]),
                     );
                 }

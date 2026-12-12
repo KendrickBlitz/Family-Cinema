@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 export interface ResolvedStreamOption {
   id: string;
   label: string;
+  qualityLabel?: string;
   url: string;
   audioUrl?: string;
   protocol: 'hls' | 'flv' | 'mp4' | 'other';
@@ -22,6 +23,8 @@ export interface ResolvedStreamOption {
 
 export interface ResolvedStreamResult {
   platform: string;
+  platformKey?: string;
+  roomId?: string | null;
   title: string;
   author?: string;
   isLive: boolean;
@@ -45,11 +48,46 @@ function findYtDlpBinary(): string {
 }
 
 function detectProtocol(url: string, ext?: string): ResolvedStreamOption['protocol'] {
-  const lower = (url || '').toLowerCase();
-  if (lower.includes('.m3u8') || ext === 'm3u8') return 'hls';
-  if (lower.includes('.flv') || ext === 'flv') return 'flv';
-  if (lower.includes('.mp4') || ext === 'mp4') return 'mp4';
+  let pathname = '';
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    pathname = (url || '').split(/[?#]/)[0].toLowerCase();
+  }
+  const cleanExt = (ext || '').toLowerCase();
+  if (pathname.endsWith('.m3u8') || cleanExt === 'm3u8') return 'hls';
+  if (pathname.endsWith('.flv') || cleanExt === 'flv') return 'flv';
+  if (pathname.endsWith('.mp4') || cleanExt === 'mp4') return 'mp4';
   return 'other';
+}
+
+function detectPlatformMeta(rawUrl: string): { platformKey: string; roomId: string | null } {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    const parts = u.pathname.split('/').filter(Boolean);
+    const seg = parts[0] === 'topic' ? (u.searchParams.get('rid')?.trim() || parts.at(-1) || null) : (parts[0] || null);
+    if (host === 'live.bilibili.com' || host === 'www.bilibili.com' || host === 'bilibili.com' || host === 'm.bilibili.com' || host === 'b23.tv') {
+      return { platformKey: 'bilibili', roomId: host === 'live.bilibili.com' ? seg : null };
+    }
+    if (host === 'www.huya.com' || host === 'huya.com' || host === 'm.huya.com') {
+      return { platformKey: 'huya', roomId: seg };
+    }
+    if (host === 'www.douyu.com' || host === 'douyu.com' || host === 'm.douyu.com') {
+      return { platformKey: 'douyu', roomId: seg };
+    }
+    if (host === 'live.douyin.com' || host === 'www.douyin.com' || host === 'douyin.com') {
+      return { platformKey: 'douyin', roomId: seg };
+    }
+    if (host === 'www.twitch.tv' || host === 'twitch.tv' || host === 'm.twitch.tv') {
+      return { platformKey: 'twitch', roomId: seg };
+    }
+    if (host === 'www.youtube.com' || host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtu.be') {
+      const vid = host === 'youtu.be' ? seg : (u.pathname === '/watch' ? u.searchParams.get('v') : seg);
+      return { platformKey: 'youtube', roomId: vid };
+    }
+  } catch {}
+  return { platformKey: 'direct', roomId: null };
 }
 
 function isDirectMediaUrl(url: string): boolean {
@@ -161,6 +199,7 @@ async function tryResolveBilibiliLive(
           options.push({
             id: `bili_${fmtName}_${codecName}_${idx}`,
             label: `${qnLabel} · ${fmtName}/${codecName} · 线路 ${idx + 1}`,
+            qualityLabel: qnLabel,
             url: fullUrl,
             protocol: detectProtocol(fullUrl, fmt.format_name),
             referer: `https://live.bilibili.com/${roomId}`,
@@ -182,6 +221,8 @@ async function tryResolveBilibiliLive(
 
   return {
     platform: 'Bilibili Live',
+    platformKey: 'bilibili',
+    roomId: String(roomId),
     title,
     isLive: true,
     originalUrl: inputUrl,
@@ -301,6 +342,7 @@ async function tryResolveBilibiliVod(
       options.push({
         id: `bili_muxed_${qn}`,
         label: `${qnNames[qn] || `${qn}`} · 音画合一直出 (MP4 · 推荐)`,
+        qualityLabel: qnNames[qn] || `${qn}`,
         url: muxedUrl,
         protocol: 'mp4',
         height: qn >= 80 ? 1080 : qn >= 64 ? 720 : 480,
@@ -363,6 +405,7 @@ async function tryResolveBilibiliVod(
         options.push({
           id: `bili_dash_${v.id}_${codec}`,
           label: `${qLabel} [官方双轨] (${codec})${mbps}`,
+          qualityLabel: qLabel,
           url: vUrl,
           audioUrl: bestAudioUrl,
           protocol: 'mp4',
@@ -379,6 +422,8 @@ async function tryResolveBilibiliVod(
   if (options.length === 0) return null;
   return {
     platform: 'Bilibili Video',
+    platformKey: 'bilibili',
+    roomId: null,
     title,
     author,
     isLive: false,
@@ -405,6 +450,8 @@ export async function resolveStreamUrl(
     const proto = detectProtocol(url);
     return {
       platform: 'Direct Stream',
+      platformKey: 'direct',
+      roomId: null,
       title: decodeURIComponent(path.basename(url.split('?')[0]) || '直链视频流'),
       isLive: proto === 'hls' || proto === 'flv',
       originalUrl: url,
@@ -412,6 +459,7 @@ export async function resolveStreamUrl(
         {
           id: 'direct_0',
           label: `直链原画 (${proto.toUpperCase()})`,
+          qualityLabel: 'Source',
           url,
           protocol: proto,
         },
@@ -547,6 +595,7 @@ export async function resolveStreamUrl(
     const opt: ResolvedStreamOption = {
       id: f.format_id || `fmt_${scoredOptions.length}`,
       label: `${resPart}${modeTag} (${(f.ext || proto).toUpperCase()}${codecTag})${brPart}`,
+      qualityLabel: resPart,
       url: f.url,
       audioUrl: pairedAudioUrl,
       protocol: proto,
@@ -576,6 +625,7 @@ export async function resolveStreamUrl(
     options.push({
       id: 'best',
       label: '最佳可用画质',
+      qualityLabel: 'Source',
       url: parsed.url,
       protocol: detectProtocol(parsed.url),
       referer: defaultReferer,
@@ -583,8 +633,11 @@ export async function resolveStreamUrl(
     });
   }
 
+  const meta = detectPlatformMeta(url);
   return {
     platform: parsed.extractor_key || 'Web Stream',
+    platformKey: meta.platformKey,
+    roomId: meta.roomId,
     title: parsed.title || '在线直播/视频',
     author: parsed.uploader || parsed.channel,
     isLive: Boolean(parsed.is_live),

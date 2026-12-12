@@ -150,7 +150,13 @@ fn read(path: &Path) -> Result<Store> {
 
 fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<()> {
     let _guard = LOCK.lock().unwrap();
-    let mut store = read(path)?;
+    let mut store = match read(path) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Recovering unreadable cookie store: {error:#}");
+            Store::new()
+        }
+    };
     change(&mut store);
     let ciphertext = dpapi(&serde_json::to_vec(&store)?, true)?;
     let dir = path.parent().context("Missing cookie store directory")?;
@@ -253,6 +259,7 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
     }
     let now = now_ms() / 1000;
     if let Some(entries) = value.as_array() {
+        let mut total_len = 0usize;
         for entry in entries {
             if entry.get("domain").is_some_and(|domain| {
                 !domain
@@ -264,10 +271,16 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
             {
                 continue;
             }
-            add(
-                entry["name"].as_str().context("Missing cookie name")?,
-                entry["value"].as_str().context("Missing cookie value")?,
-            )?;
+            let (Some(name), Some(val)) = (entry["name"].as_str(), entry["value"].as_str()) else {
+                continue;
+            };
+            let added_len = name.len() + 1 + val.len() + if total_len == 0 { 0 } else { 2 };
+            if total_len + added_len > MAX_HEADER {
+                continue;
+            }
+            if add(name, val).is_ok() {
+                total_len += added_len;
+            }
         }
     } else {
         let text = value
@@ -290,7 +303,11 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
             }
         } else {
             validate_header(text)?;
-            let text = text.strip_prefix("Cookie:").unwrap_or(text);
+            let text = if text.len() >= 7 && text[..7].eq_ignore_ascii_case("cookie:") {
+                text[7..].trim_start()
+            } else {
+                text
+            };
             for pair in text
                 .split(';')
                 .map(str::trim)

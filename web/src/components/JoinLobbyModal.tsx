@@ -318,7 +318,7 @@ export function JoinLobbyModal({
       setHostLogin(true);
       const healthData = await readHealth(status.localUrl);
       if (!validatePassphrase(Boolean(healthData.e2eeRequired))) return;
-      const password = status.external ? (hostPassword.trim() || status.hostPassword) : status.hostPassword;
+      const password = status.external ? hostPassword.trim() : status.hostPassword;
       if (!password) {
         useLocalAddress(status);
         showError('请输入已有服务的房主管理口令。', 'lobby-password');

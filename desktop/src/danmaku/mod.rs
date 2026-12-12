@@ -65,7 +65,6 @@ impl Subscriptions {
                 url.as_ref()
                     .filter(|url| url.host_str().and_then(Platform::detect) == Some(platform))
                     .and_then(stream_resolver::room_segment)
-                    .map(str::to_owned)
             });
         let supported = matches!(platform.key(), "bilibili" | "douyu" | "huya");
         let room = if supported {
@@ -364,7 +363,7 @@ async fn subscribe(client: &Client, sink: &Sink, room: &str) -> Result<()> {
                 if connected { deadline = Instant::now() + connection.period * 3; }
                 let events = match message {
                     Message::Close(_) => return Ok(()),
-                    Message::Ping(_) => { socket.flush().await?; continue; }
+                    Message::Ping(_) => { timeout(Duration::from_secs(10), socket.flush()).await??; continue; }
                     Message::Binary(data) => (connection.decode)(&data)?,
                     _ => continue,
                 };

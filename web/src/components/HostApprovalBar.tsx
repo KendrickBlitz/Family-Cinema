@@ -274,6 +274,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
         osc.connect(gain);
         gain.connect(ctx.destination);
+        osc.onended = () => {
+          ctx.close().catch(() => {});
+        };
         osc.start();
         osc.stop(ctx.currentTime + 0.45);
       } catch {}
@@ -429,11 +432,15 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         `${serverUrl}/api/nas/browse?subpath=${encodeURIComponent(subpath)}`,
         { headers: { Authorization: `Bearer ${token}` } }
       );
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
         setNasPath(data.currentPath || '');
         setNasItems(data.items || []);
+      } else {
+        onNotify(data.error || '读取电影库目录失败');
       }
+    } catch {
+      onNotify('读取电影库目录失败，请检查网络连接');
     } finally {
       setNasLoading(false);
     }
@@ -444,33 +451,49 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       await loadNasDir(item.relPath);
       return;
     }
-    const resp = await fetch(
-      `${serverUrl}/api/nas/probe?relPath=${encodeURIComponent(item.relPath)}`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (resp.ok) {
-      const info = (await resp.json()) as ProbedMediaInfo;
-      setProbedInfo(info);
-      setSelectedAudioTrack(0);
+    try {
+      const resp = await fetch(
+        `${serverUrl}/api/nas/probe?relPath=${encodeURIComponent(item.relPath)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        setProbedInfo(data as ProbedMediaInfo);
+        setSelectedAudioTrack(0);
+      } else {
+        onNotify(data.error || '探测影片信息失败');
+      }
+    } catch {
+      onNotify('探测影片信息失败，请重试');
     }
   };
 
   const handleStartNasMovie = async () => {
-    if (!probedInfo) return;
-    const resp = await fetch(`${serverUrl}/api/nas/select`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        relPath: probedInfo.relPath,
-        wanProfile: selectedWanProfile,
-        audioTrackIndex: selectedAudioTrack,
-      }),
-    });
-    if (resp.ok) {
-      setShowMediaModal(false);
+    if (!probedInfo || nasLoading) return;
+    setNasLoading(true);
+    try {
+      const resp = await fetch(`${serverUrl}/api/nas/select`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          relPath: probedInfo.relPath,
+          wanProfile: selectedWanProfile,
+          audioTrackIndex: selectedAudioTrack,
+        }),
+      });
+      if (resp.ok) {
+        setShowMediaModal(false);
+      } else {
+        const data = await resp.json().catch(() => ({}));
+        onNotify(data.error || '开启 NAS 影片失败');
+      }
+    } catch {
+      onNotify('开启 NAS 影片失败，请检查网络连接');
+    } finally {
+      setNasLoading(false);
     }
   };
 
@@ -1445,6 +1468,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     <input
                       type="text"
                       value={primaryInputUrl}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && primaryInputUrl.trim()) {
+                          e.preventDefault();
+                          void handleResolvePrimary();
+                        }
+                      }}
                       onChange={(e) => {
                         setPrimaryInputUrl(e.target.value);
                         if (/\.(m3u8|flv|ts|mp4|webm)(\?|$)/i.test(e.target.value)) {
@@ -1608,6 +1637,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     <input
                       type="text"
                       value={secInputUrl}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && secInputUrl.trim()) {
+                          e.preventDefault();
+                          void handleResolveSecondary();
+                        }
+                      }}
                       onChange={(e) => {
                         setSecInputUrl(e.target.value);
                         if (!e.target.value.trim() || /\.(m3u8|flv|ts|mp4|mp3)(\?|$)/i.test(e.target.value)) {
@@ -1671,11 +1706,14 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           ))}
                           <input
                             type="number"
-                            step="0.5"
-                            min={-60}
-                            max={60}
+                            step="any"
+                            min={-90}
+                            max={90}
                             value={secOffset}
-                            onChange={(e) => setSecOffset(Number(e.target.value))}
+                            onChange={(e) => {
+                              const parsed = Number(e.target.value);
+                              if (Number.isFinite(parsed)) setSecOffset(parsed);
+                            }}
                             className="w-16 rounded bg-zinc-900 border border-zinc-700 px-1.5 py-0.5 text-white font-mono"
                           />
                         </div>

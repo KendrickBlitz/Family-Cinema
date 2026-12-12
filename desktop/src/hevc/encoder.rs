@@ -330,15 +330,19 @@ impl HardwareEncoder {
     fn read_output(&self) -> Result<EncodedFrame> {
         unsafe {
             let info = self.transform.GetOutputStreamInfo(self.output_id)?;
-            let supplied = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+            let provides_samples =
+                info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+            let can_provide_samples =
+                info.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32 != 0;
+            let supplied = if provides_samples || (can_provide_samples && info.cbSize == 0) {
+                None
+            } else {
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&MFCreateAlignedMemoryBuffer(
-                    info.cbSize,
+                    info.cbSize.max(64 * 1024),
                     info.cbAlignment.saturating_sub(1),
                 )?)?;
                 Some(sample)
-            } else {
-                None
             };
             let mut out = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: self.output_id,

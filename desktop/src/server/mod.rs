@@ -32,7 +32,7 @@ use socketioxide::SocketIo;
 use soundboard::{SoundboardStore, Upload};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -332,11 +332,13 @@ fn param<'a>(query: &'a Params, field: &str) -> &'a str {
 }
 
 fn raw_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let peer_ip = peer.map(|p| p.ip().to_string()).unwrap_or_default();
     let forwarded = header_text(headers, "x-forwarded-for");
-    if forwarded.is_empty() {
-        peer.map(|p| p.ip().to_string()).unwrap_or_default()
-    } else {
+    // 仅当直连对端是本机/内网反代时信任 X-Forwarded-For，防止公网直连客户端伪造 127.0.0.1 绕过外网限流与 IP 审计
+    if !forwarded.is_empty() && (peer_ip.is_empty() || is_lan_address(&peer_ip)) {
         forwarded.into()
+    } else {
+        peer_ip
     }
 }
 
@@ -346,7 +348,8 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
     let local_port =
         |value: Option<u16>| value.is_some_and(|p| p == 3001 || p == 5173 || p == port);
     let parsed_host = Url::parse(&format!("http://{host}")).ok();
-    let https = header_text(headers, "x-forwarded-proto") == "https"
+    let forwarded_https = header_text(headers, "x-forwarded-proto").eq_ignore_ascii_case("https");
+    let https = forwarded_https
         || (origin.starts_with("https:") && !local_port(parsed_host.as_ref().and_then(Url::port)));
     let basis = if host.is_empty() {
         Url::parse(origin).ok()
@@ -360,7 +363,7 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
             .unwrap_or_else(|| format!("ws://localhost:{port}/livekit"));
     };
     let hostname = url.host_str().unwrap_or("localhost");
-    let scheme = if https && !local_port(url.port()) {
+    let scheme = if forwarded_https || (https && !local_port(url.port())) {
         "wss"
     } else {
         "ws"
@@ -547,7 +550,7 @@ async fn nas_select(
         let movie = app.nas.issue(
             probe,
             nonempty(&body["wanProfile"], "wan_4m"),
-            number(&body["audioTrackIndex"], 0.) as i64,
+            number(&body["audioTrackIndex"], 0.).max(0.) as i64,
         );
         room.movie(movie.clone());
         movie
@@ -618,18 +621,54 @@ async fn resolve(
     ))
 }
 
-fn forbidden_target(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    host.is_empty()
-        || url.path().starts_with("/api/stream/proxy")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(is_metadata)
+fn is_private_or_loopback(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn forbidden_target(url: &Url, allow_lan: bool) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if host.is_empty() || url.path().starts_with("/api/stream/proxy") {
+        return true;
+    }
+    if !allow_lan && host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_metadata(ip) {
+            return true;
+        }
+        if !allow_lan && is_private_or_loopback(ip) {
+            return true;
+        }
+        // 禁止通过代理访问本机 LiveKit 内部管理接口
+        if ip.is_loopback() && url.port() == Some(7880) {
+            return true;
+        }
+    } else if host.eq_ignore_ascii_case("localhost") && url.port() == Some(7880) {
+        return true;
+    }
+    false
 }
 
 fn is_metadata(ip: IpAddr) -> bool {
-    ip.to_canonical() == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
 }
 
 struct ProxyDns;
@@ -654,6 +693,7 @@ impl reqwest::dns::Resolve for ProxyDns {
 
 async fn proxy(
     State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<Params>,
 ) -> ApiResult<Response> {
@@ -674,13 +714,14 @@ async fn proxy(
     {
         return Err(bad("缺少有效代理目标地址"));
     }
+    let allow_lan = is_lan_address(&raw_ip(&headers, Some(peer)));
     let url = crate::relay::http_url(raw).map_err(|_| bad("无效的代理目标 URL"))?;
-    if forbidden_target(&url) {
-        return Err(bad("禁止代理递归或元数据地址"));
+    if forbidden_target(&url, allow_lan) {
+        return Err(bad("禁止代理递归、元数据或内网地址"));
     }
     let referer = param(&query, "referer").trim();
     let token = request_token(&headers, &query);
-    proxy_upstream(&app.proxy_client, url, referer, token, &headers)
+    proxy_upstream(&app.proxy_client, url, referer, token, &headers, allow_lan)
         .await
         .map_err(|err| ApiError(StatusCode::BAD_GATEWAY, err.to_string()))
 }
@@ -691,10 +732,20 @@ async fn proxy_upstream(
     referer: &str,
     token: &str,
     headers: &HeaderMap,
+    allow_lan: bool,
 ) -> Result<Response> {
-    let playlist_url = url.as_str().to_ascii_lowercase().contains(".m3u8");
     for _ in 0..=20 {
-        ensure!(!forbidden_target(&url), "禁止代理递归或元数据地址");
+        ensure!(!forbidden_target(&url, allow_lan), "禁止代理递归、元数据或内网地址");
+        if !allow_lan
+            && let Some(host) = url.host_str()
+            && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+        {
+            let resolved = tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(80)))
+                .await?;
+            for addr in resolved {
+                ensure!(!is_private_or_loopback(addr.ip()), "禁止外网观众代理内网主机");
+            }
+        }
         let mut request = client.get(url.clone()).header(header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         if !referer.is_empty() {
@@ -718,6 +769,7 @@ async fn proxy_upstream(
             .get(header::CONTENT_TYPE)
             .and_then(|s| s.to_str().ok())
             .unwrap_or("application/octet-stream");
+        let playlist_url = url.path().to_ascii_lowercase().ends_with(".m3u8");
         let mut response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::CACHE_CONTROL, "no-cache");

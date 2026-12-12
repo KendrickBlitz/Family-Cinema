@@ -49,6 +49,16 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
             let mut resource = None;
             match dup.AcquireNextFrame(20, &mut info, &mut resource) {
                 Ok(()) => {
+                    if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                        let release = dup.ReleaseFrame();
+                        if let Err(err) = release
+                            && err.code() != DXGI_ERROR_ACCESS_LOST
+                        {
+                            return Err(err.into());
+                        }
+                        sink.idle(start)?;
+                        continue;
+                    }
                     let result = (|| -> Result<()> {
                         let texture: ID3D11Texture2D =
                             resource.context("Missing desktop surface")?.cast()?;
@@ -75,6 +85,7 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
                     drop(dup);
                     processor = None;
                     hdr = None;
+                    sink.reset_device();
                     let mut tries = 0;
                     loop {
                         if sink.stopped() {

@@ -54,6 +54,14 @@ impl VideoSink for Capture<'_> {
         }
         Ok(())
     }
+    fn reset_device(&mut self) {
+        self.encoder = None;
+        self.last_surface = None;
+        self.pending_surface = false;
+        self.submitted.clear();
+        self.output_size = (0, 0);
+        self.keyframe.store(true, Ordering::Release);
+    }
     fn stopped(&self) -> bool {
         self.sink.stopped()
     }
@@ -113,12 +121,13 @@ impl Capture<'_> {
                 || !self.sink.initialized)
         {
             if self.keyframe.swap(false, Ordering::AcqRel) {
-                encoder
-                    .request_keyframe()
-                    .context("Request encoder keyframe")?;
+                let _ = encoder.request_keyframe();
             }
             let time = (start.elapsed().as_nanos() / 100) as i64;
-            self.submitted.insert(time, Instant::now());
+            let now = Instant::now();
+            self.submitted
+                .retain(|_, ts| now.duration_since(*ts) <= Duration::from_secs(2));
+            self.submitted.insert(time, now);
             encoder
                 .submit(self.last_surface.as_ref().unwrap().clone(), time)
                 .context("Submit NV12 surface")?;
@@ -131,15 +140,15 @@ impl Capture<'_> {
             let submitted = self
                 .submitted
                 .remove(&frame.time_100ns)
-                .context("Unknown MFT output timestamp")?;
+                .unwrap_or_else(Instant::now);
             self.total_ms += submitted.elapsed().as_secs_f64() * 1000.;
             self.count += 1;
             self.frame_id = self.frame_id.wrapping_add(1);
             let length = frame.annex_b.len();
-            ensure!(
-                length <= MAX_FRAME,
-                "Encoded access unit exceeds shared slot"
-            );
+            if length > MAX_FRAME {
+                self.keyframe.store(true, Ordering::Release);
+                continue;
+            }
             let mut ring = self.sink.ring.lock().unwrap();
             if let Some(slot) = ring.occupied.iter().position(|used| !*used) {
                 ring.occupied[slot] = true;
