@@ -1,4 +1,7 @@
 import { Room, RoomEvent, type RemoteParticipant } from 'livekit-client';
+import { FrameQueue } from './screenPlayout';
+import { pairMedia } from './pairMedia';
+import { receipt, RECEIPT_TOPIC, ScreenRecovery } from './screenRecovery';
 import { deriveRoomCryptoKey } from './e2eeCrypto';
 
 export type ScreenCodec = 'h265' | 'av1';
@@ -47,7 +50,8 @@ export class ScreenDecoder {
   private height = 0;
   constructor(
     private present: (surface: DecodedScreen) => void,
-    private recover: () => void
+    private recover: () => void,
+    private buffered=false
   ) {}
   reset() {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
@@ -60,7 +64,9 @@ export class ScreenDecoder {
       frame.width !== this.width ||
       frame.height !== this.height ||
       (this.lastId !== undefined && frame.frameId !== (this.lastId + 1) >>> 0) ||
-      (this.decoder?.decodeQueueSize ?? 0) > 8
+      // Hardware decoder creation can take >150ms when several viewers
+      // start together. Keep the first GOP until the first output arrives.
+      (this.decoder?.decodeQueueSize ?? 0) > (this.buffered && !this.surface.revision ? 20 : 8)
     )
       this.reset();
     if (!this.decoder) {
@@ -120,8 +126,13 @@ export async function publishFrame(
   codec: ScreenCodec,
   frame: AccessUnit,
   key: CryptoKey | undefined,
-  active: () => boolean
+  active: () => boolean,
+  reliableRelay = false,
+  recipients?: string[],
 ) {
+  // LiveKit treats an empty list as broadcast.
+  if (recipients?.length === 0) return;
+  const router=pairMedia(room);
   const size = frame.bytes.length + (key ? 28 : 0);
   const count = Math.ceil(size / FRAGMENT);
   const header = new Uint8Array(HEADER);
@@ -133,7 +144,7 @@ export async function publishFrame(
   h.setUint16(10, count);
   h.setUint16(12, frame.width);
   h.setUint16(14, frame.height);
-  h.setFloat64(16, frame.timestampUs);
+  h.setFloat64(16, router?.playout?.stamp(stream) ?? frame.timestampUs);
   h.setUint32(24, stream);
   let bytes = frame.bytes;
   if (key) {
@@ -147,22 +158,52 @@ export async function publishFrame(
     bytes.set(iv);
     bytes.set(new Uint8Array(cipher), 12);
   }
+  let batch:{packet:Uint8Array<ArrayBuffer>;destinations:string[]}[]|undefined;
+  const leaves=key && router?.tree ? await router.tree.prepare(stream,frame.frameId,bytes) : undefined;
+  if(router?.rate && active())router.observeRate(size+HEADER*count,leaves);
   for (let i = 0; i < count && active(); i++) {
     const chunk = bytes.subarray(i * FRAGMENT, (i + 1) * FRAGMENT);
     h.setUint16(8, i);
     const packet = new Uint8Array(HEADER + chunk.length);
     packet.set(header);
     packet.set(chunk, HEADER);
-    await room.localParticipant.publishData(packet, { reliable: false, topic: VIDEO_TOPIC });
+    const destinations = router ? router.sendFrame(packet,leaves) : recipients;
+    if (!destinations || destinations.length) {
+      // The lossy SDK queue can silently drop the tail of a keyframe burst.
+      // A slow relay gets its own bounded whole-frame queue in sync mode.
+      if(router?.relayQueue && destinations){
+        (batch??=[]).push({packet,destinations});
+      } else {
+        await room.localParticipant.publishData(packet, {
+          reliable: !router || reliableRelay,
+          topic: VIDEO_TOPIC,
+          destinationIdentities: destinations,
+        });
+      }
+    }
+  }
+  if(batch && router?.relayQueue) {
+    const packets=batch;
+    router.relayQueue.enqueue(frame.keyframe,size,async()=>{
+      for(const {packet,destinations} of packets){
+        if(!active())return;
+        await room.localParticipant.publishData(packet,{reliable:true,topic:VIDEO_TOPIC,destinationIdentities:destinations});
+      }
+    },()=>router.onRouteReady?.());
   }
 }
 export function endStream(room: Room, stream: number) {
+  const router=pairMedia(room);
+  router?.playout?.stop(stream);
+  router?.relayQueue?.clear();
+  router?.tree?.stop(stream);
   const data = new Uint8Array(4);
   new DataView(data.buffer).setUint32(0, stream);
   return room.localParticipant.publishData(data, { reliable: true, topic: END_TOPIC }).catch(() => {});
 }
 
 interface Assembly {
+  forwarded:boolean;
   header: Uint8Array<ArrayBuffer>;
   parts: Map<number, Uint8Array>;
   started: number;
@@ -180,6 +221,8 @@ export function receiveScreen(
     generation = 0,
     lastPli = -Infinity,
     queued = 0;
+  let queuedBytes = 0;
+  let enabled = true;
   let tail = Promise.resolve();
   let lastCompleted = -1;
   let announced: string | null = null;
@@ -192,7 +235,7 @@ export function receiveScreen(
     const now = performance.now();
     const destination = expectedSender();
     if (
-      !destination ||
+      !enabled || !destination ||
       destination === room.localParticipant.identity ||
       room.state !== 'connected' ||
       now - lastPli < 250
@@ -207,9 +250,29 @@ export function receiveScreen(
       })
       .catch(() => {});
   };
-  const decoder = new ScreenDecoder(present, request);
+  const decoder = new ScreenDecoder(present, request,!!pairMedia(room)?.playout);
+  const frames=new FrameQueue();
+  const recovery = new ScreenRecovery(request);
+  let lastReceipt = -Infinity;
+  let receivedId = -1;
+  let reportedId = -1;
+  function report() {
+    const now = performance.now();
+    if (reportedId >= receivedId || now - lastReceipt < 45 || !owner ||
+        owner !== expectedSender() || room.state !== 'connected') return;
+    lastReceipt = now;
+    reportedId = receivedId;
+    void room.localParticipant.publishData(receipt(stream, reportedId), {
+      topic: RECEIPT_TOPIC, reliable: false, destinationIdentities: [owner],
+    }).catch(() => {});
+  }
   function reset() {
     generation++;
+    recovery.reset();
+    lastReceipt = -Infinity;
+    receivedId = reportedId = -1;
+    frames.reset();
+    pair?.playout?.reset();
     partial.clear();
     decoder.reset();
     announced = null;
@@ -222,16 +285,18 @@ export function receiveScreen(
     lastPli = -Infinity;
   }
   function expire() {
+    if (!enabled) return;
     const sender = expectedSender();
     if (owner && owner !== sender) reset();
     if (sender !== announced && room.state === 'connected') {
       announced = sender;
       request();
     }
+    report();
     for (const [id, frame] of partial) {
-      if (performance.now() - frame.started > 150) {
+      if (performance.now() - frame.started > (pair ? 150 : 350)) {
         partial.delete(id);
-        request();
+        if (pair || id > lastCompleted) request();
       }
     }
   }
@@ -242,15 +307,20 @@ export function receiveScreen(
     _kind?: unknown,
     topic?: string
   ) {
+    const forwarded=_kind===treeSource;
     if (!participant || participant.identity !== expectedSender()) return;
+    if (topic===VIDEO_TOPIC && pair && !forwarded && _kind!==directSource && !pair.isRelay(participant) &&
+        (packet.length<HEADER || !pair.tree?.acceptsServer(participant.sid,
+          new DataView(packet.buffer,packet.byteOffset).getUint32(24)))) return;
     const h = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
     if (topic === END_TOPIC && packet.length === 4) {
+      pair?.tree?.stopInput(participant.sid);
       retire(h.getUint32(0));
       if (h.getUint32(0) === stream) reset();
       return;
     }
     if (
-      topic !== VIDEO_TOPIC ||
+      !enabled || topic !== VIDEO_TOPIC ||
       packet.length <= HEADER ||
       packet.length > HEADER + FRAGMENT ||
       h.getUint16(0) !== MAGIC
@@ -296,16 +366,18 @@ export function receiveScreen(
         partial.delete(partial.keys().next().value!);
         request();
       }
-      frame = { header, parts: new Map(), started: performance.now() };
+      frame = { forwarded, header, parts: new Map(), started: performance.now() };
       partial.set(id, frame);
     } else {
+      if (frame.forwarded!==forwarded) return;
       const canonical = frame.header;
       if (!header.every((byte, i) => byte === canonical[i])) return;
     }
     frame.parts.set(idx, packet.subarray(HEADER));
     if (frame.parts.size !== count) return;
     partial.delete(id);
-    if (queued >= 6) {
+    const reserved = count * FRAGMENT;
+    if (pair ? queued >= 6 : queued >= 20 || queuedBytes + reserved > 12 * 1024 * 1024) {
       request();
       return;
     }
@@ -314,9 +386,14 @@ export function receiveScreen(
     const epoch = generation,
       codec = type === 1 ? 'h265' : 'av1';
     queued++;
+    queuedBytes += reserved;
     tail = tail
       .then(async () => {
         if (epoch !== generation) return;
+        if (forwarded && (!passphrase || !await pair?.tree?.verify(participant.sid,incoming,id,assembled))) {
+          request();
+          return;
+        }
         if (!supported.has(codec)) {
           if ((retryAfter.get(codec) ?? 0) > performance.now()) return;
           if (!(await decoderSupported(codec))) {
@@ -338,15 +415,30 @@ export function receiveScreen(
           );
         }
         if (epoch === generation && owner === expectedSender() && id > lastCompleted) {
-          lastCompleted = id;
-          decoder.push(codec, {
-            frameId: id,
-            width,
-            height,
-            timestampUs,
-            keyframe: Boolean(flags & 1),
-            bytes,
-          });
+          pair?.tree?.received(participant.sid,incoming);
+          const frame={frameId:id,width,height,timestampUs,keyframe:Boolean(flags&1),bytes};
+          const due=pair?.playout?.deadline(participant.identity,incoming,timestampUs);
+          if (!pair) {
+            receivedId = Math.max(receivedId, id);
+            report();
+            recovery.push(id, frame.keyframe, bytes.length, timestampUs, () => {
+              if (epoch !== generation || owner !== expectedSender() || id <= lastCompleted) return;
+              lastCompleted = id;
+              try {
+                decoder.push(codec, frame);
+              } catch {
+                decoder.reset();
+                request();
+              }
+            });
+          } else if(due===undefined){
+            lastCompleted=id;
+            decoder.push(codec,frame);
+          }else frames.push(id,frame.keyframe,bytes.length,due,()=>{
+            if(epoch!==generation||owner!==expectedSender())return;
+            lastCompleted=id;
+            try{decoder.push(codec,frame)}catch{decoder.reset();request()}
+          },request);
         }
       })
       .catch((error) => {
@@ -359,6 +451,7 @@ export function receiveScreen(
       })
       .finally(() => {
         queued--;
+        queuedBytes -= reserved;
       });
   }
   function retire(id: number) {
@@ -366,15 +459,20 @@ export function receiveScreen(
     if (retired.length > 8) retired.shift();
   }
   function left(participant: RemoteParticipant) {
+    pair?.tree?.stopInput(participant.sid);
     if (participant.identity === owner) reset();
   }
+  const pair = pairMedia(room);
+  const directSource=Symbol('direct'),treeSource=Symbol('tree');
+  if (pair) pair.onFrame = (packet,peer,forwarded)=>receive(packet,peer,forwarded?treeSource:directSource,VIDEO_TOPIC);
   room
     .on(RoomEvent.DataReceived, receive)
     .on(RoomEvent.ParticipantDisconnected, left)
     .on(RoomEvent.Disconnected, reset)
     .on(RoomEvent.Reconnecting, reset);
-  return () => {
+  const dispose = () => {
     clearInterval(interval);
+    if (pair) pair.onFrame = undefined;
     reset();
     room
       .off(RoomEvent.DataReceived, receive)
@@ -382,4 +480,12 @@ export function receiveScreen(
       .off(RoomEvent.Disconnected, reset)
       .off(RoomEvent.Reconnecting, reset);
   };
+  return Object.assign(dispose, {
+    setWatching(next: boolean) {
+      if (next === enabled) return;
+      enabled = next;
+      reset();
+      if (enabled) expire();
+    },
+  });
 }

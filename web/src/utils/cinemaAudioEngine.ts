@@ -66,7 +66,7 @@ export class CinemaAudioEngine {
   private mediaElementSources = new Map<HTMLMediaElement, MediaElementAudioSourceNode>();
   private streamSources = new Map<
     string,
-    { source: MediaStreamAudioSourceNode; gain: GainNode; input: ReturnType<typeof createRemoteAudioInput> }
+    { source: MediaStreamAudioSourceNode; gain: GainNode; delay?:DelayNode; input: ReturnType<typeof createRemoteAudioInput> }
   >();
 
   private enabled = false;
@@ -302,11 +302,31 @@ export class CinemaAudioEngine {
     this.streamSources.set(id, { source: src, gain, input });
   }
 
+  // Insert a single delay only on opted-in screen audio. Never add a dry
+  // parallel path and never touch the microphone graph or media elements.
+  public delayScreen(id:string,ms:number) {
+    const node=this.streamSources.get(id),ctx=this.ctx;
+    if(!ctx||!node||!id.startsWith('screen_'))return;
+    if(!node.delay){
+      if(ms<=0)return;
+      const delay=ctx.createDelay(.25);
+      delay.delayTime.value=Math.min(170,ms)/1000;
+      node.source.disconnect(node.gain);
+      node.source.connect(delay);
+      delay.connect(node.gain);
+      node.delay=delay;
+      return;
+    }
+    const param=node.delay.delayTime;
+    param.setTargetAtTime(Math.max(0,Math.min(ms,170))/1000,ctx.currentTime,.24);
+  }
+
   public detachMediaStream(id: string) {
     const existing = this.streamSources.get(id);
     if (!existing) return;
     try {
       existing.source.disconnect();
+      existing.delay?.disconnect();
       existing.gain.disconnect();
     } catch {}
     existing.input.dispose();

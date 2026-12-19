@@ -255,6 +255,16 @@ impl HardwareEncoder {
     pub fn name(&self) -> &str {
         &self.name
     }
+    /// Change only the active transform. Never flush or recreate it on rejection.
+    pub fn set_bitrate(&self, bps: u32) -> Result<()> {
+        ensure!((100_000..=100_000_000).contains(&bps), "Invalid bitrate");
+        unsafe {
+            self.transform
+                .cast::<ICodecAPI>()?
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps))?;
+        }
+        Ok(())
+    }
     pub fn request_keyframe(&self) -> Result<()> {
         unsafe {
             self.transform

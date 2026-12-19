@@ -35,6 +35,8 @@ import {
 } from '../utils/e2eeCrypto';
 
 interface SideInteractionDockProps {
+  lab?: boolean;
+  noMedia?: boolean;
   nav: RoomNavigation;
   currentTeam?: FavoriteTeam;
   onOpenTeamPicker: () => void;
@@ -65,6 +67,9 @@ interface SideInteractionDockProps {
   denoiseStatus: string;
   activeSpeakers: string[];
   mediaParticipants: string[];
+  mediaPath?: import('../utils/pairMedia').MediaPath;
+  treeStatus?: string;
+  memberPaths?: import('../utils/pairMedia').MemberPaths;
   spatialAudioEnabled: boolean;
   onToggleSpatialAudio: (v: boolean) => void;
   cinemaAudioEnabled: boolean;
@@ -84,6 +89,7 @@ interface SideInteractionDockProps {
 }
 
 export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
+  lab, noMedia,
   nav,
   currentTeam,
   onOpenTeamPicker,
@@ -113,7 +119,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onToggleMic,
   denoiseStatus,
   activeSpeakers,
-  mediaParticipants,
+  mediaParticipants, mediaPath, memberPaths, treeStatus,
   spatialAudioEnabled,
   onToggleSpatialAudio,
   cinemaAudioEnabled,
@@ -491,12 +497,16 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
           </div>
         )}
 
-        {activeTab === 'voice' && (
+        {noMedia && activeTab === 'voice' && <p>实验房间暂未接入语音和投屏。</p>}
+        {!noMedia && activeTab === 'voice' && (
           <div className="space-y-3 text-xs">
             <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-zinc-400">
-                  {voiceConnected
+                  {voiceConnected && treeStatus && <span className="block text-xs text-emerald-300" data-tree-status>{treeStatus}</span>}
+                  {voiceConnected && mediaPath
+                    ? <span data-media-path={mediaPath}>🔒 {{waiting:'等待对方加入',checking:'尝试 P2P 直连…',direct:'P2P 直连',mixed:'直连与中继并用',relay:'自建服务器中继'}[mediaPath]}</span>
+                    : voiceConnected
                     ? e2eePassphrase
                       ? '🔒 LiveKit 帧级 E2EE 已连接'
                       : '🟢 LiveKit 已连接'
@@ -650,6 +660,11 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                         <span className="text-[10px] text-zinc-400">
                           {m.isLan ? '🏠内网' : '🌐外网'} · {m.seatId ? `${m.seatId}座` : '未入座'}
                         </span>
+                        {voiceConnected && m.userId !== user.userId && memberPaths?.[m.userId] && (
+                          <span data-peer-path={memberPaths[m.userId]} className={memberPaths[m.userId]==='direct'?'text-[10px] text-emerald-400':'text-[10px] text-amber-300'}>
+                            {{direct:'P2P 直连',checking:'协商中',relay:'服务器中继'}[memberPaths[m.userId]]}
+                          </span>
+                        )}
                         {voiceConnected && m.userId !== user.userId && !mediaParticipants.includes(m.userId) && (
                           <span className="text-[10px] text-amber-300">实时音视频未连通</span>
                         )}
@@ -665,6 +680,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                                 canScreenShare: !m.canScreenShare,
                               })
                             }
+                            hidden={noMedia}
                             title={m.canScreenShare ? '撤回投屏权限' : '授权投屏'}
                             className={`p-1 rounded ${
                               m.canScreenShare
@@ -793,6 +809,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               </div>
             </div>
 
+            {!lab && <>
             <div className="flex flex-wrap gap-1">
               {(
                 [
@@ -963,6 +980,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 </button>
               </div>
             </form>
+            </>}
           </div>
         )}
 

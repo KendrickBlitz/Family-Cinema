@@ -1,0 +1,55 @@
+name: cinema-lab
+x-sandbox: &sandbox
+  image: docker.m.daocloud.io/library/node:22-bookworm-slim
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 192
+  restart: unless-stopped
+  networks: [edge]
+  logging:
+    driver: local
+    options:
+      max-size: 5m
+      max-file: "2"
+
+services:
+  coordinator:
+    <<: *sandbox
+    container_name: cinema-lab
+    command: ["node","/app/dist/coordinator.js"]
+    volumes: ["./app:/app:ro"]
+    env_file: [secrets.env]
+    environment:
+      LAB_HOST: 0.0.0.0
+      LIVEKIT_INTERNAL_HOST: http://cinema-lab-livekit:7880
+      LAB_LIVEKIT_URL: ${LAB_LIVEKIT_URL:-}
+    cpus: 1
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3407/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+
+  livekit:
+    <<: *sandbox
+    profiles: [media]
+    container_name: cinema-lab-livekit
+    command: ["/lk/livekit-server", "--config", "/lk/config.yaml"]
+    env_file: [media.env]
+    volumes:
+      - ./media/livekit-server:/lk/livekit-server:ro
+      - ./media/config.yaml:/lk/config.yaml:ro
+    ports:
+      - "192.168.0.119:17882:17882/udp"
+      - "192.168.0.119:17881:17881/tcp"
+      - "192.168.0.119:13478:13478/udp"
+    cpus: 2
+    mem_limit: 768m
+
+networks:
+  edge:
+    external: true
+    name: cinema-updates_default

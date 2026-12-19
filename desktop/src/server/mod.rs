@@ -59,6 +59,7 @@ pub struct Settings {
 }
 
 pub struct Server {
+    io: SocketIo,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -69,6 +70,13 @@ impl Server {
     }
 
     pub async fn stop(mut self) {
+        // Closing the embedded service can bypass the host UI entirely.
+        if let Some(room) = self.io.of("/") {
+            if !room.clone().sockets().is_empty() {
+                let _ = room.emit("room:closed", &json!({"reason":"房主已结束放映"})).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
         self.stop.cancel();
         if timeout(Duration::from_secs(2), &mut self.task)
             .await
@@ -212,6 +220,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         .layer(cors)
         .with_state(app.clone());
 
+    let io = app.io.clone();
     let shutdown = stop.clone();
     let listener =
         turn_tcp::RoomListener::new(listener, app.cfg.public_mode, stop.clone()).tap_io(|stream| {
@@ -230,7 +239,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         })
         .await;
     });
-    Ok(Server { stop, task })
+    Ok(Server { io, stop, task })
 }
 
 impl Shared {

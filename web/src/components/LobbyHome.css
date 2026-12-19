@@ -191,7 +191,7 @@
 }
 
 .lobby-field small { color: var(--muted); font-size: 12px; font-weight: 450; }
-.lobby-field input {
+.lobby-field input, .lobby-field #lab-tree, .lobby-field #lab-budget {
   display: block;
   width: 100%;
   min-width: 0;
@@ -205,6 +205,7 @@
   font-weight: 450;
 }
 
+.lobby-field #lab-tree option, .lobby-field #lab-budget option { background: Canvas; color: CanvasText; }
 .lobby-field input::placeholder { color: var(--muted); opacity: 1; }
 .lobby-muted { color: var(--muted); font-size: 13px; line-height: 1.55; }
 

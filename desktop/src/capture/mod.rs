@@ -20,7 +20,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -194,6 +194,7 @@ struct Sink {
     mapping: Mapping,
     size: usize,
     stopped: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     ring: Arc<Mutex<Ring>>,
     initialized: bool,
 }
@@ -236,6 +237,7 @@ trait VideoSink {
     fn idle(&mut self, _start: Instant) -> Result<()> {
         Ok(())
     }
+    fn paused(&self) -> bool;
     fn stopped(&self) -> bool;
     fn video(
         &mut self,
@@ -249,6 +251,9 @@ trait VideoSink {
 }
 
 impl VideoSink for Sink {
+    fn paused(&self) -> bool {
+        self.initialized && self.paused.load(Ordering::Acquire)
+    }
     fn stopped(&self) -> bool {
         Sink::stopped(self)
     }
@@ -289,8 +294,10 @@ impl VideoSink for Sink {
 struct Session {
     input: Input,
     stopped: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     ring: Arc<Mutex<Ring>>,
     keyframe: Arc<AtomicBool>,
+    target: Arc<AtomicU32>,
     request: Option<String>,
 }
 impl Drop for Session {
@@ -344,6 +351,28 @@ impl Sessions {
     ) -> Option<Result<()>> {
         let sid = p["sessionId"].as_str().unwrap_or("");
         match method {
+            "setVideoStandby" => {
+                if let Some(s) = self.active.get(sid)
+                    && !matches!(s.input, Input::Audio { .. })
+                    && let Some(paused) = p["paused"].as_bool()
+                {
+                    if !paused {
+                        s.keyframe.store(true, Ordering::Release);
+                    }
+                    s.paused.store(paused, Ordering::Release);
+                }
+                Some(Ok(()))
+            }
+            "setCaptureBitrate" => {
+                if let Some(s) = self.active.get(sid)
+                    && let Input::Encoded(_, _, _, ceiling) = s.input
+                    && let Some(rate) = p["bps"].as_u64()
+                    && (100_000..=u64::from(ceiling)).contains(&rate)
+                {
+                    s.target.store(rate as u32, Ordering::Release);
+                }
+                Some(Ok(()))
+            }
             "requestKeyframe" => {
                 if let Some(s) = self.active.get(sid) {
                     s.keyframe.store(true, Ordering::Release);
@@ -471,8 +500,10 @@ impl Sessions {
         let session = Session {
             input,
             stopped: Default::default(),
+            paused: Default::default(),
             ring: Default::default(),
             keyframe: Arc::new(AtomicBool::new(true)),
+            target: Default::default(),
             request: Some(id.to_string()),
         };
         let mut sink = Sink {
@@ -481,10 +512,12 @@ impl Sessions {
             mapping,
             size,
             stopped: session.stopped.clone(),
+            paused: session.paused.clone(),
             ring: session.ring.clone(),
             initialized: false,
         };
         let keyframe = session.keyframe.clone();
+        let target = session.target.clone();
         std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
@@ -493,9 +526,9 @@ impl Sessions {
                     let result = match input {
                         Input::Video(Source::Screen(h), v) => dxgi_screen::run(h, v, &mut sink),
                         Input::Video(Source::Window(h), v) => wgc_window::run(h, v, &mut sink),
-                        Input::Encoded(source, v, codec, bitrate) => {
-                            native_share::run(source, v, codec, bitrate, keyframe, &mut sink)
-                        }
+                        Input::Encoded(source, v, codec, bitrate) => native_share::run(
+                            source, v, codec, bitrate, keyframe, target, &mut sink,
+                        ),
                         Input::Audio { pid, window } => wasapi::run(pid, window, &mut sink),
                     };
                     unsafe { RoUninitialize() };
@@ -638,12 +671,14 @@ mod tests {
             "audio".into(),
             Session {
                 stopped: stopped.clone(),
+                paused: Default::default(),
                 input: Input::Audio {
                     pid: 42,
                     window: None,
                 },
                 ring: Default::default(),
                 keyframe: Default::default(),
+                target: Default::default(),
                 request: None,
             },
         );

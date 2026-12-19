@@ -130,8 +130,8 @@
     const s = sessions.get(data?.sessionId);
     if (!s) return;
     if (data.kind === 'encodedStats') {
-      const { codec, encoder, encodeMs, width, height, fps } = data;
-      s.onStats({ codec, encoder, encodeMs, width, height, fps });
+      const { codec, encoder, encodeMs, width, height, fps, targetBps, encodedBps, rateRejected } = data;
+      s.onStats({ codec, encoder, encodeMs, width, height, fps, targetBps, encodedBps, rateRejected });
       return;
     }
     if (data.kind === 'captureEnded') {
@@ -243,6 +243,13 @@
     probeHardwareCodecs: () => invoke('probeHardwareCodecs'),
     ocrHudImage: imageBase64 => invoke('ocrHudImage', { imageBase64 }),
     probeHevcEncoder: () => invoke('probeHevcEncoder'),
+    getWindowCovered: () => invoke('getWindowCovered'),
+    setVideoStandby(source, paused) {
+      const sessionId = typeof source === 'string' ? source :
+        Array.from(sessions.values()).find(s => s.track === source)?.id;
+      if (sessionId) native.postMessage({ id: '', method: 'setVideoStandby', params: {sessionId, paused} });
+    },
+    onWindowClosing: callback => subscribe('windowClosing', callback),
     onWindowMinimized(callback) {
       minimizeListeners.add(callback);
       callback(minimized);
@@ -256,6 +263,9 @@
         const result = await invoke('startEncodedCapture', params);
         if (!result.ok) throw new Error(result.error);
       } catch (e) { finish(s); throw e; }
+    },
+    setCaptureBitrate(sessionId, bps) {
+      native.postMessage({ id: '', method: 'setCaptureBitrate', params: { sessionId, bps } });
     },
     requestKeyframe(sessionId) {
       native.postMessage({ id: '', method: 'requestKeyframe', params: { sessionId } });

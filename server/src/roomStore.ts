@@ -103,6 +103,15 @@ export class TheaterRoomStore {
     return false;
   }
 
+  finishIfUnhosted() {
+    if (this.hasOnlineHost()) return;
+    const sessions = [...this.sessions.values()];
+    const knocks = this.listKnocks();
+    this.knockQueue.clear();
+    for (const session of sessions) this.revokeSession(session.sessionId);
+    return { sessions, knocks };
+  }
+
   enqueueKnock(params: {
     lobbySocketId: string;
     nickname: string;

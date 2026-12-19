@@ -32,6 +32,7 @@ use crate::{relay::Loopback, sys::dialogs};
 
 pub const CLASS: PCWSTR = w!("SyncStage3D.WebView2");
 const VOICE_KEY_TIMER: usize = 0x5343;
+const CLOSE_TIMER: usize = 0x5344;
 
 #[derive(Clone, Copy)]
 struct VoiceKey {
@@ -266,6 +267,24 @@ unsafe extern "system" fn window_proc(
                 WTS_SESSION_UNLOCK => SESSION_LOCKED.set(false),
                 _ => {}
             },
+            WM_CLOSE => {
+                // Give the WebView one turn to send the explicit leave event
+                // while the embedded server and its WebSockets are still alive.
+                if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
+                    if let Ok(view) = c.CoreWebView2() {
+                        let msg = HSTRING::from(r#"{"kind":"windowClosing"}"#);
+                        if view.PostWebMessageAsJson(&msg).is_ok()
+                            && SetTimer(Some(hwnd), CLOSE_TIMER, 250, None) != 0
+                        {
+                            return LRESULT(0);
+                        }
+                    }
+                }
+            }
+            WM_TIMER if wparam.0 == CLOSE_TIMER => {
+                let _ = KillTimer(Some(hwnd), CLOSE_TIMER);
+                return DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
             WM_TIMER if wparam.0 == VOICE_KEY_TIMER => {
                 poll_voice_key();
                 return LRESULT(0);

@@ -16,6 +16,9 @@ web/.vite-tmp/
 config/livekit.yaml
 config/livekit-local.yaml
 config/Caddyfile
+deploy/room-lab/*.env
+deploy/room-lab/app/
+deploy/room-lab/media/
 
 # Runtime data & large downloaded binaries (livekit-server.exe / yt-dlp.exe)
 data/

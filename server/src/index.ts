@@ -652,6 +652,24 @@ async function main() {
     }
   });
 
+  let hostTimeout: ReturnType<typeof setTimeout> | undefined;
+  function finishIfUnhosted() {
+    const ended = roomStore.finishIfUnhosted();
+    if (!ended) return;
+    const notice = {reason:'房主已结束放映'};
+    for (const knock of ended.knocks) {
+      lobbyNs.sockets.get(knock.lobbySocketId)?.emit('lobby:rejected', notice);
+    }
+    for (const session of ended.sessions) {
+      const guest = session.activeSocketId && io.sockets.sockets.get(session.activeSocketId);
+      if (guest) {
+        guest.emit('room:closed', notice);
+        guest.disconnect(true);
+      }
+      void kickFromLivekitRoom(session.userId).catch(() => {});
+    }
+  }
+
   const lastSoundAt = new Map<string, number>();
   const lastReactAt = new Map<string, number>();
   const lastSyncAllAt = new Map<string, number>();
@@ -667,6 +685,7 @@ async function main() {
 
     if (session.role === 'host') {
       socket.emit('host:knock_list', { knocks: roomStore.listKnocks() });
+      clearTimeout(hostTimeout);
       lobbyNs.emit('lobby:status', { hostOnline: true });
     }
 
@@ -714,6 +733,10 @@ async function main() {
           canScreenShare: guestSession.canScreenShare,
         });
 
+        if (!roomStore.validateSession(guestSession.sessionId)) {
+          guestLobbySock.emit('lobby:rejected', {reason:'房主已结束放映'});
+          return;
+        }
         guestLobbySock.emit('lobby:approved', {
           token: roomToken,
           user: {
@@ -777,7 +800,9 @@ async function main() {
     });
 
     socket.on('room:leave_explicit', () => {
+      if (roomStore.validateSession(session.sessionId)?.activeSocketId !== socket.id) return;
       roomStore.revokeSession(session.sessionId);
+      if (session.role === 'host') finishIfUnhosted();
       socket.disconnect(true);
       io.emit('room:state', snapshotNow());
     });
@@ -1053,7 +1078,14 @@ async function main() {
     });
 
     socket.on('disconnect', () => {
+      const hostLost = session.role === 'host' &&
+        roomStore.validateSession(session.sessionId)?.activeSocketId === socket.id;
       roomStore.unbindSocket(session.sessionId, socket.id);
+      if (hostLost && !roomStore.hasOnlineHost()) {
+        clearTimeout(hostTimeout);
+        hostTimeout = setTimeout(finishIfUnhosted, RECONNECT_GRACE_SEC * 1000);
+        hostTimeout.unref();
+      }
       io.emit('room:state', snapshotNow());
       lobbyNs.emit('lobby:status', { hostOnline: roomStore.hasOnlineHost() });
     });

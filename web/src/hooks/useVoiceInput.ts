@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Room, Track } from 'livekit-client';
+import { publishMedia, unpublishMedia } from '../utils/pairMedia';
 import type { DenoiseMode } from '../types';
 import { createVoiceInput, readVoiceSettings, type VoiceSettings } from '../utils/voiceInput';
 
@@ -129,7 +130,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
     let didPublish = false;
     publishQueue.current = publishQueue.current.then(async () => {
       if (cancelled || graph.track.readyState !== 'live') return;
-      await room.localParticipant.publishTrack(graph.track, { source: Track.Source.Microphone, dtx: true });
+      await publishMedia(room, graph.track, { source: Track.Source.Microphone, dtx: true });
       didPublish = true;
       if (!cancelled && roomRef.current === room) setPublished(graph);
     }).catch(error => {
@@ -140,7 +141,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
       graph.setSending(false);
       setPublished(current => current === graph ? undefined : current);
       publishQueue.current = publishQueue.current.then(async () => {
-        if (didPublish) await room.localParticipant.unpublishTrack(graph.track, false);
+        if (didPublish) await unpublishMedia(room, graph.track, false);
       }).catch(() => {});
     };
   }, [connected, graph, roomRef]);

@@ -54,6 +54,9 @@ interface ObsScreenShareModalProps {
     limitation?: string;
     encoder?: string;
     encodeMs?: number;
+    targetBps?: number;
+    encodedBps?: number;
+    rateRejected?: boolean;
   } | null;
 }
 
@@ -260,7 +263,9 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             </p>
             {isScreenSharing && (screenCaptureInfo?.encoder || screenCaptureInfo?.encodeMs != null) && (
               <p className="text-xs text-zinc-400">
-                {[screenCaptureInfo.encoder, screenCaptureInfo.encodeMs != null && `每帧编码 ${screenCaptureInfo.encodeMs} ms`].filter(Boolean).join(' · ')}
+                {[screenCaptureInfo.encoder, screenCaptureInfo.encodeMs != null && `每帧编码 ${screenCaptureInfo.encodeMs} ms`,
+                  screenCaptureInfo.targetBps && `${screenCaptureInfo.rateRejected?'固定':'动态'}目标 ${(screenCaptureInfo.targetBps/1e6).toFixed(2)} Mbps`,
+                  screenCaptureInfo.encodedBps != null && `实际 ${(screenCaptureInfo.encodedBps/1e6).toFixed(2)} Mbps`].filter(Boolean).join(' · ')}
                 {screenCaptureInfo.encoder === 'OpenH264' && ' · 当前使用 CPU 编码。可尝试自动优选后重新推流。'}
               </p>
             )}

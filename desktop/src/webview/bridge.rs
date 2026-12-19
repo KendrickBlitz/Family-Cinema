@@ -141,6 +141,33 @@ pub(super) fn dispatch(
         queue.send(Event::Reply(reply(call.id, result)));
         return;
     }
+    if call.method == "getWindowCovered" {
+        // Do not treat focus on a second monitor or a small dialog as occlusion.
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let covered = unsafe {
+            let hwnd = HWND(queue.hwnd as _);
+            let front = GetForegroundWindow();
+            let (mut a, mut b) = (RECT::default(), RECT::default());
+            let covered_at = |x, y| {
+                let hit = WindowFromPoint(POINT { x, y });
+                hit == front || GetAncestor(hit, GA_ROOT) == front
+            };
+            front != hwnd
+                && !front.is_invalid()
+                && IsWindowVisible(front).as_bool()
+                && GetWindowLongW(front, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) == 0
+                && GetWindowRect(hwnd, &mut a).is_ok() && GetWindowRect(front, &mut b).is_ok()
+                && b.left <= a.left + 8 && b.top <= a.top + 8
+                && b.right >= a.right - 8 && b.bottom >= a.bottom - 8
+                && covered_at(a.left + 18, a.top + 36)
+                && covered_at(a.right - 18, a.top + 36)
+                && covered_at((a.left + a.right) / 2, (a.top + a.bottom) / 2)
+                && covered_at(a.left + 18, a.bottom - 18)
+                && covered_at(a.right - 18, a.bottom - 18)
+        };
+        queue.send(Event::Reply(reply(call.id, Ok(json!(covered)))));
+        return;
+    }
     if call.method == "getWindowMinimized" {
         let minimized = unsafe {
             windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(queue.hwnd as _)).as_bool()

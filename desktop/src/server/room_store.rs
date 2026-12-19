@@ -203,6 +203,22 @@ impl RoomStore {
         }
     }
 
+    pub fn reconnect_grace_ms(&self) -> u64 {
+        self.grace_ms
+    }
+
+    // End only the current gathering. Keep the listener available for the next host.
+    pub fn finish_if_unhosted(&mut self) -> Option<(Vec<Session>, Vec<Knock>)> {
+        if self.host_online() {
+            return None;
+        }
+        let sessions = std::mem::take(&mut self.sessions);
+        for s in &sessions {
+            self.share(&s.user, false);
+        }
+        Some((sessions, std::mem::take(&mut self.knocks)))
+    }
+
     pub fn revoke(&mut self, user_id: &str) -> Option<Session> {
         let pos = self
             .sessions
@@ -244,10 +260,13 @@ impl RoomStore {
         let yaw = p["yaw"].as_f64()?;
         let pitch = p["pitch"].as_f64()?;
         let time = now();
-        let s = self.sessions.iter_mut().find(|s| {
-            s.user.user_id == user && s.socket == Some(socket) && s.seat.is_some()
-        })?;
-        if s.look.is_some_and(|look| time.saturating_sub(look.updated_at) < 65) {
+        let s = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.user.user_id == user && s.socket == Some(socket) && s.seat.is_some())?;
+        if s.look
+            .is_some_and(|look| time.saturating_sub(look.updated_at) < 65)
+        {
             return None;
         }
         let look = TheaterLook {
@@ -431,7 +450,10 @@ impl RoomStore {
 
     pub fn set_house_lights(&mut self, session: &str, socket: Sid, on: bool) -> bool {
         if self.state.house_lights_on == on
-            || !self.sessions.iter().any(|s| s.session_id == session && s.socket == Some(socket))
+            || !self
+                .sessions
+                .iter()
+                .any(|s| s.session_id == session && s.socket == Some(socket))
         {
             return false;
         }
@@ -463,6 +485,25 @@ impl RoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_last_host_ends_the_gathering() {
+        let mut room = RoomStore::new("home_hybrid", false, 30., 60);
+        let a = room.create("A".into(), Role::Host, true, true, &Value::Null);
+        let b = room.create("B".into(), Role::Host, true, true, &Value::Null);
+        let c = room.create("C".into(), Role::Viewer, true, true, &Value::Null);
+        room.bind(&a.session_id, Sid::new(), true);
+        room.bind(&b.session_id, Sid::new(), true);
+        room.bind(&c.session_id, Sid::new(), true);
+        room.share(&c.user, true);
+        room.revoke(&a.user.user_id);
+        assert!(room.finish_if_unhosted().is_none());
+        assert!(room.session(&c.session_id).is_some());
+        room.revoke(&b.user.user_id);
+        assert_eq!(room.finish_if_unhosted().unwrap().0.len(), 1);
+        assert!(room.session(&c.session_id).is_none());
+        assert!(room.state.screen_sharer_identity.is_none());
+    }
 
     #[test]
     fn seats_reconnect_grace_and_share_revocation() {

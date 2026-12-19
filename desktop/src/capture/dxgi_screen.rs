@@ -44,6 +44,10 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
     let start = Instant::now();
     let mut deadline = start;
     while !sink.stopped() {
+        if sink.paused() {
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;

@@ -69,12 +69,16 @@ interface Window {
     probeHevcEncoder?: () => Promise<string | null>;
     probeHardwareCodecs?: () => Promise<{hevc: string | null; av1: string | null}>;
     ocrHudImage?: (imageBase64: string) => Promise<{ ok: true; text: string }>;
+    getWindowCovered?: () => Promise<boolean>;
+    setVideoStandby?: (source: string | MediaStreamTrack, paused: boolean) => void;
+    onWindowClosing?: (callback: () => void) => () => void;
     onWindowMinimized?: (callback: (minimized: boolean) => void) => () => void;
     startEncodedCapture?: (params: {sessionId: string; sourceId: string; codec: 'h265' | 'av1';
       width: number; height: number; fps: number; bitrate: number},
       onFrame: (frame: import('./utils/webcodecsScreen').AccessUnit) => void,
       onStats: (stats: import('./utils/nativeScreenShare').NativeStats) => void,
       onEnded: (reason: string) => void) => Promise<void>;
+    setCaptureBitrate?: (sessionId: string, bps: number) => void;
     requestKeyframe?: (sessionId: string) => void;
     stopEncodedCapture?: (sessionId: string) => Promise<void>;
     setRefererRule: (payload: { url: string; referer: string }) => void;

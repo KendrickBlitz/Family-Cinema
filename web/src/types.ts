@@ -178,6 +178,12 @@ export interface AuthUser {
 }
 
 export interface AuthSessionBundle {
+  roomCode?: string;
+  preferDirect?: boolean;
+  syncPlayout?: boolean;
+  adaptiveRate?: boolean;
+  treeBudget?: number;
+  treeRole?: import('./utils/videoTree').TreeRole;
   serverUrl: string;
   token: string;
   user: AuthUser;

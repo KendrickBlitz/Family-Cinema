@@ -8,6 +8,7 @@ struct Capture<'a> {
     codec: GUID,
     bitrate: u32,
     keyframe: Arc<AtomicBool>,
+    target: Arc<AtomicU32>,
     encoder: Option<HardwareEncoder>,
     last_surface: Option<ID3D11Texture2D>,
     output_size: (u32, u32),
@@ -17,6 +18,8 @@ struct Capture<'a> {
     total_ms: f64,
     last_report: Instant,
     count: u32,
+    bytes: u64,
+    rejected: bool,
 }
 pub(super) fn run(
     source: Source,
@@ -24,6 +27,7 @@ pub(super) fn run(
     codec: GUID,
     bitrate: u32,
     keyframe: Arc<AtomicBool>,
+    target: Arc<AtomicU32>,
     sink: &mut Sink,
 ) -> Result<()> {
     let mut capture = Capture {
@@ -31,6 +35,9 @@ pub(super) fn run(
         codec,
         bitrate,
         keyframe,
+        target,
+        rejected: false,
+        bytes: 0,
         encoder: None,
         submitted: HashMap::new(),
         last_surface: None,
@@ -48,6 +55,9 @@ pub(super) fn run(
 }
 
 impl VideoSink for Capture<'_> {
+    fn paused(&self) -> bool {
+        self.sink.paused()
+    }
     fn idle(&mut self, start: Instant) -> Result<()> {
         if self.last_surface.is_some() {
             self.encode(start)?;
@@ -112,6 +122,15 @@ impl Capture<'_> {
                 || self.keyframe.load(Ordering::Acquire)
                 || !self.sink.initialized)
         {
+            // Only the capture thread touches the MFT. A rejected rate must not end the share.
+            let next = self.target.load(Ordering::Acquire);
+            if next != 0 && next != self.bitrate && !self.rejected {
+                if encoder.set_bitrate(next).is_ok() {
+                    self.bitrate = next;
+                } else {
+                    self.rejected = true;
+                }
+            }
             if self.keyframe.swap(false, Ordering::AcqRel) {
                 encoder
                     .request_keyframe()
@@ -136,6 +155,7 @@ impl Capture<'_> {
             self.count += 1;
             self.frame_id = self.frame_id.wrapping_add(1);
             let length = frame.annex_b.len();
+            self.bytes += length as u64;
             ensure!(
                 length <= MAX_FRAME,
                 "Encoded access unit exceeds shared slot"
@@ -163,10 +183,14 @@ impl Capture<'_> {
                 "width": out_size.0, "height": out_size.1,
                 "fps": (f64::from(self.count) / duration).round(),
                 "encoder": encoder.name(),
+                "targetBps": self.bitrate,
+                "encodedBps": (self.bytes as f64 * 8. / duration).round(),
+                "rateRejected": self.rejected,
                 "encodeMs": (10. * self.total_ms / f64::from(self.count)).round() / 10.
             })));
             self.last_report = Instant::now();
             self.count = 0;
+            self.bytes = 0;
             self.total_ms = 0.;
         }
         Ok(())

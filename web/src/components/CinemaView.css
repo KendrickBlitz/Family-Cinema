@@ -148,3 +148,23 @@
   .rp-tools .rp-start input { display:block; flex:1; }
   .rp-tools .rp-start button span { display:inline; }
 }
+
+.rp-meta .rp-watch { display:flex; gap:2px; flex:none; align-items:center; white-space:nowrap; }
+.rp-watch button[aria-pressed=true] { background:#ffdaa724; color:var(--rp-warm); }
+.rp-viewers { color:var(--rp-warm); white-space:nowrap; }
+.rp-watch-resume {
+  position:absolute; top:44%; left:50%; transform:translate(-50%,-50%); z-index:6;
+  background:#101014df; border:1px solid #ffffff24; border-radius:14px;
+  padding:12px 24px; color:#ffdbb8; font-size:14px; text-align:center;
+}
+.rp-watch-resume span { display:block; color:#cccbd1; font-size:12px; margin-bottom:6px; }
+.rp-watch-resume:hover { border-color:#ffdbb877; }
+.rp-sheet .rp-toggle select { background:#252529; color:inherit; padding:5px 8px; border-radius:7px; }
+@media(max-width:540px) {
+  .rp-meta:has(.rp-watch) { flex-wrap:wrap; }
+  .rp-meta:has(.rp-watch) strong { max-width:35vw; }
+  .rp-meta .rp-watch button { padding:4px 6px; }
+}
+
+.rp-meta:has([data-volunteer]) { flex-wrap:wrap; }
+.rp-meta [data-volunteer] { flex:none; color:var(--rp-warm); }

@@ -1,4 +1,33 @@
-import { LinearFilter, SRGBColorSpace, Texture } from 'three';
+import { CanvasTexture, LinearFilter, SRGBColorSpace, Texture, type MeshBasicMaterial } from 'three';
+
+// WebView2 uploads the decoded 2D canvas much faster to RGBA8 than SRGB8_ALPHA8.
+// Keep the sRGB source metadata and decode the sampled pixels in both shaders.
+export class CinemaCanvasTexture extends CanvasTexture {
+  constructor(canvas: HTMLCanvasElement) {
+    super(canvas);
+    this.colorSpace = SRGBColorSpace;
+    this.internalFormat = 'RGBA8';
+    this.generateMipmaps = false;
+    this.minFilter = LinearFilter;
+  }
+}
+
+export function decodeScreenSRGB(texture: Texture) {
+  return texture.colorSpace === SRGBColorSpace &&
+    (texture instanceof CinemaCanvasTexture || 'isVideoTexture' in texture);
+}
+
+export function bindCinemaTexture(material: MeshBasicMaterial, texture: CinemaCanvasTexture | CinemaVideoTexture) {
+  // Three sets this flag itself for video. Remove our canvas override on every
+  // switch back to video so only one sRGB transfer is applied.
+  if (texture instanceof CinemaCanvasTexture) {
+    material.defines = { ...material.defines, DECODE_VIDEO_TEXTURE: '' };
+  } else {
+    delete material.defines?.DECODE_VIDEO_TEXTURE;
+  }
+  material.map = texture;
+  material.needsUpdate = true;
+}
 
 // Three r170's VideoTexture schedules a recursive callback that survives dispose().
 // Use its WebGL video upload and colour path with one cancellable subscription.

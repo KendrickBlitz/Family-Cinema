@@ -59,18 +59,29 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
         let start = Instant::now();
         let mut deadline = start;
         let mut processor = None;
+        let mut dormant = false;
+        let mut latest = None;
         while !sink.stopped() {
             ensure!(
                 !closed.load(Ordering::Acquire)
                     && unsafe { IsWindow(Some(HWND(handle as _))).as_bool() },
                 "Target window closed"
             );
-            if rx.recv_timeout(Duration::from_millis(40)).is_err() {
+            let paused = sink.paused();
+            if paused != dormant {
+                dormant = paused;
+                let _ = session.SetMinUpdateInterval(TimeSpan {
+                    Duration: if paused { 2_500_000 } else { 5_000_000 / i64::from(config.fps) },
+                });
+            }
+            if rx.recv_timeout(Duration::from_millis(40)).is_err() && latest.is_none() {
+                if paused {
+                    continue;
+                }
                 sink.idle(start)?;
                 continue;
             }
             // Drain the bounded frame pool at each tick so stale frames never build up.
-            let mut latest = None;
             for _ in 0..2 {
                 if let Ok(frame) = pool.TryGetNextFrame() {
                     latest = Some(frame)
@@ -78,7 +89,12 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
                     break;
                 }
             }
-            let Some(frame) = latest else { continue };
+            // Keep one current surface for a static window, without conversion or encoding.
+            if paused {
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+            let Some(frame) = latest.take() else { continue };
             let current = frame.ContentSize()?;
             if current != size {
                 frame.Close()?;

@@ -2,7 +2,7 @@ import type { DecodedScreen } from '../utils/webcodecsScreen';
 import React, { useEffect, useRef } from 'react';
 import { frameCinema, type CinemaView } from '../utils/cinemaView';
 import * as THREE from 'three';
-import { CinemaVideoTexture } from '../utils/cinemaVideoTexture';
+import { bindCinemaTexture, CinemaCanvasTexture, CinemaVideoTexture } from '../utils/cinemaVideoTexture';
 import { createScreenLight } from '../utils/screenLight';
 import { getScreenLight } from '../hooks/useScreenLight';
 import { createDanmakuSurface, DM_HEIGHT, DM_WIDTH } from '../utils/danmakuSurface';
@@ -28,6 +28,7 @@ import {
 interface Theater3DStageProps {
   view: CinemaView;
   renderPaused: boolean;
+  screenIdle?: boolean;
   decodedScreenRef?: React.RefObject<DecodedScreen | null>;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
   roomState: RoomStateSnapshot | null;
@@ -129,7 +130,7 @@ interface ParticleBurst {
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   view,
   activeVideoRef, decodedScreenRef,
-  renderPaused,
+  renderPaused, screenIdle,
   roomState,
   members,
   myUserId,
@@ -152,7 +153,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const state = {
     view,
-    activeVideoRef, decodedScreenRef,
+    activeVideoRef, decodedScreenRef, screenIdle,
     onPickSeat, socket,
     members,
     myUserId,
@@ -555,7 +556,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     // ==================== 8. 视频纹理与银幕光照 ====================
     let boundCanvas: HTMLCanvasElement | null = null;
     let revision = -1, canvasWidth = 0, canvasHeight = 0;
-    let videoTexture: THREE.Texture | null = null;
+    let videoTexture: CinemaCanvasTexture | CinemaVideoTexture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
     let projection = 0;
     const restingLeft = leftBounce.color.clone(), restingRight = rightBounce.color.clone();
@@ -591,20 +592,23 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       houseLights.intensity = 1.9 * lightLevel;
 
       // 动态热切换当前活跃的 <video>（直链流、NAS 影片或 LiveKit 投屏流），零 WebGL 重建
-      const surface = cur.decodedScreenRef?.current;
+      if (cur.screenIdle && videoTexture) {
+        videoTexture.dispose();
+        videoTexture = null;
+        boundVideo = null;
+        boundCanvas = null;
+        revision = -1;
+      }
+      const surface = cur.screenIdle ? null : cur.decodedScreenRef?.current;
       const canvas = surface?.canvas;
-      const activeVideoEl = canvas ? null : cur.activeVideoRef.current;
+      const activeVideoEl = canvas || cur.screenIdle ? null : cur.activeVideoRef.current;
       if (canvas && (boundCanvas !== canvas || canvas.width !== canvasWidth || canvas.height !== canvasHeight)) {
         videoTexture?.dispose();
         boundVideo = null;
         boundCanvas = canvas;
         canvasWidth = canvas.width; canvasHeight = canvas.height;
-        videoTexture = new THREE.CanvasTexture(canvas);
-        videoTexture.colorSpace = THREE.SRGBColorSpace;
-        videoTexture.generateMipmaps = false;
-        videoTexture.minFilter = THREE.LinearFilter;
-        screenMat.map = videoTexture;
-        screenMat.needsUpdate = true;
+        videoTexture = new CinemaCanvasTexture(canvas);
+        bindCinemaTexture(screenMat, videoTexture);
         revision = -1;
       }
       if (surface && videoTexture && revision !== surface.revision) {
@@ -615,8 +619,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         videoTexture?.dispose();
         videoTexture = new CinemaVideoTexture(activeVideoEl);
         videoTexture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
-        screenMat.map = videoTexture;
-        screenMat.needsUpdate = true;
+        bindCinemaTexture(screenMat, videoTexture);
         boundCanvas = null;
         boundVideo = activeVideoEl;
       }

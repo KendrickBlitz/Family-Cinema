@@ -1,9 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bakeScreenTransfer, cols, rows, width, height, layers } from '../src/utils/screenTransport.ts';
-import { CinemaVideoTexture } from '../src/utils/cinemaVideoTexture.ts';
+import { CanvasTexture, MeshBasicMaterial, SRGBColorSpace, ShaderChunk } from 'three';
+import { bindCinemaTexture, CinemaCanvasTexture, CinemaVideoTexture, decodeScreenSRGB } from '../src/utils/cinemaVideoTexture.ts';
 
 const data = bakeScreenTransfer();
+
+test('native screen uses RGBA8 with one shader conversion and switches cleanly to video', () => {
+  const material = new MeshBasicMaterial();
+  material.defines = { KEEP: 1 };
+  const native = new CinemaCanvasTexture({ width: 1920, height: 1080 });
+  const video = new CinemaVideoTexture(new EventTarget());
+  const hardware = new CanvasTexture({});
+  hardware.colorSpace = SRGBColorSpace;
+  assert.equal(native.internalFormat, 'RGBA8');
+  assert.equal(native.colorSpace, SRGBColorSpace);
+  assert.equal(native.generateMipmaps, false);
+  assert.equal(decodeScreenSRGB(native), true);
+  assert.equal(decodeScreenSRGB(video), true);
+  assert.equal(decodeScreenSRGB(hardware), false);
+  assert.match(ShaderChunk.map_fragment, /#ifdef DECODE_VIDEO_TEXTURE[\s\S]*sRGBTransferEOTF/);
+  for (const texture of [native, video, native, video]) {
+    const version = material.version;
+    bindCinemaTexture(material, texture);
+    assert.equal(material.map, texture);
+    assert.equal(material.version, version+1);
+    assert.equal(material.defines.KEEP, 1);
+    assert.equal('DECODE_VIDEO_TEXTURE' in material.defines, texture === native);
+  }
+  for (const item of [native,video,hardware,material]) item.dispose();
+});
 function energy(layer, x, y, accept = () => true) {
   const offset = ((layers.indexOf(layer) * height + y) * width + x) * rows * cols;
   let sum = 0;

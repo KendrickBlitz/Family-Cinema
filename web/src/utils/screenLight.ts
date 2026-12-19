@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { LightSettings } from '../hooks/useScreenLight';
+import { decodeScreenSRGB } from './cinemaVideoTexture';
 import { bakeScreenTransfer, cols, rows, width, height, layers } from './screenTransport';
 
 const vertexShader = `
@@ -7,12 +8,12 @@ const vertexShader = `
 `;
 
 // Integrate only the visible crop. Black bars occupy real unlit screen area.
-// Three r170 decodes sRGB canvas textures in hardware, and video in the shader.
+// Match the main screen's linear-light sampling for both video and decoded canvases.
 const downsample = `
   uniform sampler2D picture;
   uniform vec4 crop;
   uniform vec2 size;
-  uniform bool video;
+  uniform bool decodeSRGB;
   void main() {
     vec3 sum = vec3(0.);
     for (int j=0; j<8; ++j) for (int i=0; i<8; ++i) {
@@ -20,7 +21,7 @@ const downsample = `
       uv = (uv-.5) / size + .5;
       if (any(greaterThan(abs(uv-.5),vec2(.5)))) continue;
       vec4 c = texture2D(picture,crop.xy + uv*crop.zw);
-      sum += video ? sRGBTransferEOTF(c).rgb : c.rgb;
+      sum += decodeSRGB ? sRGBTransferEOTF(c).rgb : c.rgb;
     }
     gl_FragColor = vec4(sqrt(sum/64.),1.);
   }
@@ -126,7 +127,7 @@ export function createScreenLight(renderer: THREE.WebGLRenderer) {
   const ortho = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
   const input = {
     picture: {value:null as THREE.Texture|null}, crop: {value:new THREE.Vector4()},
-    size: {value:new THREE.Vector2()}, video: {value:false},
+    size: {value:new THREE.Vector2()}, decodeSRGB: {value:false},
   };
   const filter = {
     patches:{value:patches.texture}, weights:{value:coefficients}, history:{value:back.texture},
@@ -210,7 +211,7 @@ export function createScreenLight(renderer: THREE.WebGLRenderer) {
     try {
       if (changed) {
         input.picture.value = texture;
-        input.video.value = 'isVideoTexture' in texture;
+        input.decodeSRGB.value = decodeScreenSRGB(texture);
         crop.set(offset.x, offset.y, repeat.x, repeat.y);
         input.size.value.set(scale.x,scale.y);
         renderer.setRenderTarget(patches);

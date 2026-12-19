@@ -12,7 +12,6 @@ const EVENTS: &[&str] = &[
     "host:decide_knock",
     "host:set_screenshare_perm",
     "host:kick_member",
-    "room:leave_explicit",
     "sync:ping",
     "player:report",
     "room:set_stream",
@@ -156,7 +155,57 @@ async fn lobby_status(app: &App) {
     }
 }
 
+fn finish_room(app: &App, ended: Option<(Vec<Session>, Vec<Knock>)>) {
+    let Some((members, knocks)) = ended else {
+        return;
+    };
+    let reason = json!({"reason":"房主已结束放映"});
+    for knock in knocks {
+        if let Some(guest) = app
+            .io
+            .of("/lobby")
+            .and_then(|ns| ns.get_socket(knock.lobby_socket_id))
+        {
+            let _ = guest.emit("lobby:rejected", &reason);
+        }
+    }
+    for member in members {
+        if let Some(guest) = app.io.of("/").and_then(|ns| ns.get_socket(member.socket?)) {
+            let _ = guest.emit("room:closed", &reason);
+            let _ = guest.disconnect();
+        }
+        let app = app.clone();
+        tokio::spawn(async move { app.cfg.livekit.remove(&member.user.user_id).await });
+    }
+}
+
 fn attach(app: &App, socket: &SocketRef, session_id: String) {
+    // A client can send DISCONNECT immediately after leave. Commit the leave
+    // synchronously before the disconnect handler cancels the playback queue.
+    {
+        let server = Arc::downgrade(app);
+        let id = session_id.clone();
+        socket.on("room:leave_explicit", move |socket: SocketRef| {
+            if let Some(app) = server.upgrade() {
+                let ended = {
+                    let mut room = app.room.lock().unwrap();
+                    room.session(&id)
+                        .filter(|s| s.socket == Some(socket.id))
+                        .and_then(|s| {
+                            room.revoke(&s.user.user_id);
+                            if s.host() {
+                                room.finish_if_unhosted()
+                            } else {
+                                None
+                            }
+                        })
+                };
+                finish_room(&app, ended);
+                let _ = socket.disconnect();
+            }
+            async {}
+        });
+    }
     let (send, mut receive) = mpsc::channel(32);
     // Socketioxide invokes the closure in packet order before spawning its future.
     // Queue there so playback controls and stream changes run in that same order.
@@ -182,7 +231,37 @@ fn attach(app: &App, socket: &SocketRef, session_id: String) {
         cancel.cancel();
         async move {
             if let Some(app) = disconnected.upgrade() {
-                app.room.lock().unwrap().unbind(&session, socket.id);
+                let pending = {
+                    let mut room = app.room.lock().unwrap();
+                    let host = room
+                        .session(&session)
+                        .is_some_and(|s| s.host() && s.socket == Some(socket.id));
+                    room.unbind(&session, socket.id);
+                    if host && !room.host_online() {
+                        room.session(&session)
+                            .map(|s| (s.disconnected_at, room.reconnect_grace_ms()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((at, grace)) = pending {
+                    let weak = Arc::downgrade(&app);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(grace)).await;
+                        let Some(app) = weak.upgrade() else { return };
+                        let ended = {
+                            let mut room = app.room.lock().unwrap();
+                            if !room
+                                .session(&session)
+                                .is_some_and(|s| s.disconnected_at == at)
+                            {
+                                return;
+                            }
+                            room.finish_if_unhosted()
+                        };
+                        finish_room(&app, ended);
+                    });
+                }
                 app.state().await;
                 lobby_status(&app).await;
             }
@@ -313,11 +392,6 @@ async fn handle(app: &App, socket: &SocketRef, session: &Session, event: &str, p
         "host:decide_knock" if host => decide(app, &p).await,
         "host:set_screenshare_perm" if host => permission(app, &p).await,
         "host:kick_member" if host && p["userId"] != id => kick(app, str_value(&p["userId"])).await,
-        "room:leave_explicit" => {
-            app.room.lock().unwrap().revoke(id);
-            socket.close_connection();
-            app.state().await;
-        }
         "sync:ping" => {
             let when = now();
             let client = p
@@ -362,7 +436,10 @@ async fn handle(app: &App, socket: &SocketRef, session: &Session, event: &str, p
         "bgm:set" if host => bgm(app, &p).await,
         "theater:set_lights" => {
             let changed = p["on"].as_bool().is_some_and(|on| {
-                app.room.lock().unwrap().set_house_lights(&session.session_id, socket.id, on)
+                app.room
+                    .lock()
+                    .unwrap()
+                    .set_house_lights(&session.session_id, socket.id, on)
             });
             if changed {
                 app.state().await;

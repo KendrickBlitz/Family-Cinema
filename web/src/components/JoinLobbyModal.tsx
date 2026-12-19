@@ -5,6 +5,7 @@ import {
   Mic, Plus, RefreshCw, Settings2, Wifi,
 } from 'lucide-react';
 import { LobbyConnectionDetails, LobbyDeployGuide } from './LobbyConnectionDetails';
+import { RoomLabEntry, coordinator } from './RoomLabEntry';
 import { LobbyAsciiWordmark } from './LobbyAsciiWordmark';
 import { LobbySettings, savedAvatarColor } from './LobbySettings';
 import { FavoriteTeamPullCord, LobbyTeamBackdrop } from './LobbyTeamTheme';
@@ -105,7 +106,9 @@ export function JoinLobbyModal({
   const openFirewallPorts = desktop?.openFirewallPorts;
   const pickMoviesFolder = desktop?.pickMoviesFolder;
   const stopLocalServer = desktop?.stopLocalServer;
-  const [task, setTask] = useState<RoomTask>(() => desktopMode && !initialPassphrase() ? 'host' : 'guest');
+  const [lab, setLab] = useState(() => Boolean(import.meta.env.VITE_ROOM_COORDINATOR));
+  const [labBusy, setLabBusy] = useState(false);
+  const [task, setTask] = useState<RoomTask>(() => (desktopMode || coordinator) && !initialPassphrase() ? 'host' : 'guest');
   const [hostSlot, setHostSlot] = useState<EndpointSlot>(() => initialSlot('host'));
   const [guestSlot, setGuestSlot] = useState<EndpointSlot>(() => initialSlot('guest'));
   const [urls, setUrls] = useState(initialUrls);
@@ -114,7 +117,7 @@ export function JoinLobbyModal({
   const [nickname, setNickname] = useState(() => localStorage.getItem('syncstage_nick') || '');
   const [note, setNote] = useState('');
   const [hostPassword, setHostPassword] = useState('');
-  const [passphrase, setPassphrase] = useState(initialPassphrase);
+  const [passphrase, setPassphrase] = useState(() => lab ? '' : initialPassphrase());
   const [keyFingerprint, setKeyFingerprint] = useState('');
   const [secretOpen, setSecretOpen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -142,7 +145,7 @@ export function JoinLobbyModal({
 
   const slot = task === 'host' ? hostSlot : guestSlot;
   const localCreate = task === 'host' && desktopMode && slot !== 'cloud' && !existingServer;
-  const connecting = localBusy || hostLogin || checkingConnection || Boolean(guestStatus);
+  const connecting = labBusy || localBusy || hostLogin || checkingConnection || Boolean(guestStatus);
   const serverUrl = task === 'host' && slot === 'lan' && existingServer && manualLocalUrl ? manualLocalUrl : urls[slot];
   const normalizedServer = normalizeServerAddress(serverUrl, slot);
   const checkedHealth = health?.url === normalizedServer && health.tick === healthTick ? health : null;
@@ -177,7 +180,7 @@ export function JoinLobbyModal({
   }, [passphrase]);
 
   useEffect(() => {
-    if (localCreate || !normalizedServer) return;
+    if (lab || localCreate || !normalizedServer) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       let data: Health | undefined;
@@ -187,7 +190,7 @@ export function JoinLobbyModal({
       if (!controller.signal.aborted) setHealth({ url: normalizedServer, tick: healthTick, data });
     }, 300);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [normalizedServer, healthTick, localCreate]);
+  }, [normalizedServer, healthTick, localCreate, lab]);
 
   useEffect(() => () => {
     const socket = request.current;
@@ -463,7 +466,7 @@ export function JoinLobbyModal({
       <main className="lobby-home__content">
         <div className="lobby-intro">
           <h1>一起看，也一起聊<span>。</span></h1>
-          <p>和朋友同步放映、分享屏幕，边看边聊。</p>
+          <p>{lab ? '智能开房实验 · 多房间同步观影' : '和朋友同步放映、分享屏幕，边看边聊。'}</p>
         </div>
         <div className="lobby-columns">
           <section className="lobby-panel" aria-label="房间操作">
@@ -471,6 +474,8 @@ export function JoinLobbyModal({
               <button type="button" aria-pressed={task === 'host'} disabled={connecting} onClick={() => switchTask('host')}><Plus size={17} /> 创建房间</button>
               <button type="button" aria-pressed={task === 'guest'} disabled={connecting} onClick={() => switchTask('guest')}><DoorOpen size={17} /> 加入房间</button>
             </div>
+            {lab ? <RoomLabEntry key={task} task={task} avatar={avatar} team={favoriteTeam}
+              enter={onAuthenticated} onBusy={setLabBusy}/> :
             <form key={task} ref={form} onSubmit={submit} className="lobby-form" aria-label={task === 'host' ? '创建房间' : '加入房间'}>
               <fieldset disabled={connecting} className="lobby-form-fields">
                 {task === 'host' && <>
@@ -608,7 +613,9 @@ export function JoinLobbyModal({
                   {!connecting && <ArrowRight size={17} aria-hidden="true" />}
                 </button>
               )}
-            </form>
+            </form>}
+            {coordinator && <button type="button" className="lobby-button mt-3" disabled={connecting}
+              onClick={()=>setLab(!lab)}>{lab?'切换到常规开房':'切换到智能开房实验'}</button>}
           </section>
 
           <aside className={`lobby-screen${favoriteTeam ? '' : ' lobby-screen--wordmark'}`}>

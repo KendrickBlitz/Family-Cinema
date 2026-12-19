@@ -1,3 +1,4 @@
+import { useScreenPreferences, setScreenPreferences } from '../hooks/useScreenWatching';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Armchair, Captions, ChevronLeft, ChevronRight, Headphones, Mic, Monitor, Shield,
@@ -141,7 +142,7 @@ export function RoomPanels({ nav, actions, host, cameraMode, changeCamera, house
           <label className="rp-toggle">显示弹幕<input type="checkbox" checked={actions.comments} onChange={e=>actions.onComments(e.target.checked)}/></label>
           {lights}
         </> : <>
-          <hr/><LoadOption/>
+          <hr/><LoadOption/><ScreenOptions/>
           <label className="rp-toggle">进房动画<input type="checkbox" checked={actions.animation} onChange={e=>actions.onAnimation(e.target.checked)}/></label>
         </>}
         {link('light',Eclipse)}
@@ -154,11 +155,31 @@ export function RoomPanels({ nav, actions, host, cameraMode, changeCamera, house
       {page==='knocks' && host && review}
       {page==='advanced' && <div className="rp-diagnostics">{diagnostics}</div>}
       {page==='leave' && <div className="rp-leave">
-        <p>确定退出放映厅？{!host && '下次加入需要重新审核。'}</p>
+        <p>{host ? '确定退出放映厅？最后一位房主退出后，所有来宾将自动返回大厅。' : '确定退出放映厅？下次加入需要重新审核。'}</p>
         <button type="button" className="rp-action" onClick={nav.back}>留在房间</button>
         <button type="button" className="rp-action text-rose-300" onClick={onLeaveRoom}>确认退出</button>
       </div>}
       {children}
     </div>
   </aside>;
+}
+
+function ScreenOptions() {
+  const prefs = useScreenPreferences();
+  return <>
+    <h3>投屏与性能 <small>仅本机</small></h3>
+    {([['autoWatch','进房自动观看投屏'],['pauseVideo','后台暂停接收画面'],
+      ['keepSound','后台保留投屏声音'],['resume','返回前台自动恢复观看'],
+      ['pausePreview','投屏时后台关闭本机预览'],['standby','无人观看 5 秒后暂停视频编码']] as const)
+      .map(([key, title]) => <label key={key} className="rp-toggle">{title}
+        <input type="checkbox" checked={prefs[key]} onChange={e => setScreenPreferences({[key]:e.target.checked})}
+          disabled={!prefs.pauseVideo && (key === 'keepSound' || key === 'resume')} />
+      </label>)}
+    <label className="rp-toggle">后台判定
+      <select value={prefs.background} onChange={e => setScreenPreferences({background:e.target.value as typeof prefs.background})}>
+        <option value="covered">窗口不可见</option><option value="blur">失去焦点</option>
+        <option value="minimized">仅最小化</option>
+      </select>
+    </label>
+  </>;
 }

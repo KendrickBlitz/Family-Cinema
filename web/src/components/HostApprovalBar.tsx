@@ -1,3 +1,4 @@
+import type { WatchMode } from '../utils/screenAudience';
 import { RoomPanels, type RoomActions, type RoomNavigation } from './RoomPanels';
 import { Mic, MicOff, Settings2, MessageCircle, Smile, ChevronUp, Clapperboard, Maximize, Minimize } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
@@ -57,6 +58,8 @@ import type { Channel } from '../utils/liveDiscovery';
 interface HostApprovalBarProps {
   captureTools?: React.ReactNode;
   serverUrl: string;
+  roomCode?: string;
+  noMedia?: boolean;
   token: string;
   e2eePassphrase: string;
   e2eeMediaActive: boolean;
@@ -89,6 +92,10 @@ interface HostApprovalBarProps {
   onToggleHouseLights: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  watch: { mode: WatchMode; choose: (mode: WatchMode) => void; active: boolean;
+    canRelay: boolean; volunteer: boolean; setVolunteer: (enabled: boolean) => void };
+  relayStatus: string;
+  viewers?: {count: number; standby: boolean};
   isScreenSharing: boolean;
   screenCaptureInfo: {
     sourceName: string;
@@ -133,6 +140,7 @@ function formatSize(bytes: number): string {
 export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   captureTools,
   serverUrl,
+  roomCode, noMedia,
   token,
   e2eePassphrase,
   e2eeMediaActive,
@@ -165,7 +173,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onToggleHouseLights,
   isFullscreen,
   onToggleFullscreen,
-  isScreenSharing,
+  watch, viewers, relayStatus, isScreenSharing,
   screenCaptureInfo,
   onOpenScreenShareModal,
   nav, actions, children,
@@ -271,6 +279,17 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
   const copyInviteLink = async () => {
     let base = serverUrl;
+    if (roomCode) {
+      const url = new URL(serverUrl);
+      if (!url.pathname.endsWith('/')) url.pathname += '/';
+      url.searchParams.set('room',roomCode);
+      url.hash = new URLSearchParams({e2ee:e2eePassphrase}).toString();
+      try {
+        await navigator.clipboard.writeText(url.href);
+        onNotify('已复制含暗语的实验房间邀请链接');
+      } catch { onNotify('复制失败，请检查剪贴板权限'); }
+      return;
+    }
     if (
       /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(base) &&
       window.syncstageDesktop?.getLocalServerStatus
@@ -554,7 +573,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   };
 
   const isHost = user.role === 'host';
-  const canShare = isHost || user.canScreenShare;
+  const canShare = !noMedia && (isHost || user.canScreenShare);
   const members = roomState?.members || [];
   const lanCount = members.filter((m) => m.isLan).length;
   const wanCount = members.length - lanCount;
@@ -851,14 +870,14 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                                 socket?.emit('host:decide_knock', {
                                   knockId: k.knockId,
                                   approved: true,
-                                  canScreenShare: true,
+                                  canScreenShare: !noMedia,
                                 })
                               }
                               className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 py-1 font-medium text-white"
                             >
-                              <Check className="w-3.5 h-3.5" /> 批准+可投屏
+                              <Check className="w-3.5 h-3.5" /> {noMedia?'批准入场':'批准+可投屏'}
                             </button>
-                            <button
+                            {!noMedia && <button
                               type="button"
                               onClick={() =>
                                 socket?.emit('host:decide_knock', {
@@ -870,7 +889,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                               className="rounded-lg bg-zinc-700 hover:bg-zinc-600 px-2.5 py-1 font-medium text-zinc-100"
                             >
                               仅观看
-                            </button>
+                            </button>}
                             <button
                               type="button"
                               onClick={() =>
@@ -895,7 +914,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       <header className="rp-controls" aria-label="放映厅控制">
         <div className="rp-top">
           <div className="rp-brand"><span aria-hidden="true"><i/><i/><i/></span>
-            <div>SyncStage <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
+            <div>{roomCode ? '实验房 '+roomCode : 'SyncStage'} <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
           </div>
           <div className="rp-spacer"/>
           {isHost && knocks.length>0 && <button type="button" className="rp-knock"
@@ -920,6 +939,25 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         <div className="rp-bottom">
           <div className="rp-meta">
             <strong>{title}</strong>
+            {isScreenSharing && viewers && <span className="rp-viewers" role="status">
+              {viewers.standby ? '投屏待机 · 无人观看' : viewers.count + ' 人观看'}
+            </span>}
+            {watch.active && watch.canRelay && <>
+              {relayStatus && <span className="rp-viewers" role="status">{relayStatus}</span>}
+              <button type="button" data-volunteer aria-pressed={watch.volunteer}
+                title="关闭后会将下游观众切换到其他节点或投屏者直连，不会退出房间"
+                onClick={() => watch.setVolunteer(!watch.volunteer)}>
+                {watch.volunteer ? '停止协助转发' : '允许协助转发'}
+              </button>
+            </>}
+            {watch.active && roomState?.sourceMode === 'webrtc_screenshare' &&
+              <div role="group" aria-label="本机观看投屏" className="rp-watch">
+                {(['video','audio','off'] as const).map(mode =>
+                  <button type="button" key={mode} data-watch={mode} aria-pressed={watch.mode === mode}
+                    onClick={() => watch.choose(mode)}>
+                    {mode === 'video' ? '观看' : mode === 'audio' ? '仅收听' : '停止观看'}
+                  </button>)}
+              </div>}
             {overUploadWarn && !isCloudNode && <small>上行接近上限</small>}
             {playbackIssue && <button type="button" onClick={()=>toggle('advanced')}>播放诊断</button>}
             {roomState?.secondaryStream && <button type="button" onClick={()=>toggle('quick')}>双路调整</button>}
@@ -1235,14 +1273,14 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               {!isHost && <BilibiliLoginButton onNotify={onNotify}/>}
             </div>
             <div className="rp-end">
-              <div className="rp-mic">
+              {!noMedia && <div className="rp-mic">
                 <button type="button" aria-label={micLabel} title={micLabel} aria-pressed={!!voiceConnected && (mic.active || (!mic.ptt && mic.armed && !mic.deafened))}
                   onClick={()=>mic.deafened ? mic.resume() : !voiceConnected || mic.ptt ? toggle('voice') : mic.toggle()}>
                   {voiceConnected && (mic.active || (mic.armed && !mic.deafened)) ? <Mic/> : <MicOff/>}<span>{micLabel}</span>
                 </button>
                 <button type="button" aria-label="语音通话" title="语音通话与喊话" aria-expanded={page==='voice'}
                   onClick={()=>toggle('voice')}><ChevronUp/></button>
-              </div>
+              </div>}
               <button type="button" aria-label="聊天" title="聊天与弹幕" aria-expanded={page==='chat'} onClick={()=>toggle('chat')}><MessageCircle/><span>聊天</span></button>
               <button type="button" aria-label="道具" title="道具与音效" aria-expanded={page==='sfx'} onClick={()=>toggle('sfx')}><Smile/><span>道具</span></button>
               <button type="button" aria-label="快捷调整" title="视角、画质、音量、灯光" aria-expanded={page==='quick'} onClick={()=>toggle('quick')}><SlidersHorizontal/><span>快捷调整</span></button>

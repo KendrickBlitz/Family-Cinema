@@ -1,3 +1,4 @@
+import { observeRoomExit } from './utils/roomExit';
 import { useRoomPanels } from './components/RoomPanels';
 import { readCinemaView, saveCinemaView } from './utils/cinemaView';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
@@ -67,7 +68,9 @@ export default function App() {
   const entryWakeRef = useRef(1);
   const pendingAuthRef = useRef<AuthSessionBundle | null>(null);
 
+  const [exitNotice, setExitNotice] = useState('');
   const handleStartRoomEntry = useCallback((bundle: AuthSessionBundle) => {
+    setExitNotice('');
     if (!roomEntryAnimation) {
       setAuth(bundle);
       return;
@@ -398,10 +401,15 @@ export default function App() {
   );
 
   const voice = useVoiceAndScreen({
+    preferDirect: auth?.preferDirect,
+    treeRole: auth?.treeRole,
+    treeBudget: auth?.treeBudget,
+    syncPlayout: auth?.syncPlayout,
+    adaptiveRate: auth?.adaptiveRate,
     livekitUrl: auth?.livekitUrl || null,
     livekitToken: auth?.livekitToken || null,
     e2eePassphrase,
-    e2eeRequired: Boolean(rawRoomState?.e2eeRequired),
+    e2eeRequired: Boolean(auth?.roomCode || rawRoomState?.e2eeRequired),
     publicRoom: Boolean(rawRoomState?.publicMode || rawRoomState?.deployMode === 'cloud'),
     socket,
     screenVideoRef: screenShareVideoRef,
@@ -502,6 +510,13 @@ export default function App() {
   }, [secondaryKey]);
 
   useEffect(() => {
+    setMessages([]);
+    setLatestMessage(null);
+    setLatestReaction(null);
+    setSounds([]);
+  }, [auth?.token]);
+
+  useEffect(() => {
     setLayoutMode('theater_pip');
     setSplitRatio(50);
     setPipPlacement({});
@@ -511,6 +526,24 @@ export default function App() {
     setKnocks([]);
     liveDanmaku.setEnabled(false);
   }, [auth?.token, liveDanmaku.setEnabled]);
+
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+  const returnToLobby = useCallback((notice = '') => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    autoAlignAbortRef.current?.abort();
+    pendingAuthRef.current = null;
+    setEntryPhase('idle');
+    entryWakeRef.current = 1;
+    setEntryAudioGain(1);
+    setShowVoiceSettings(false);
+    setShowObsModal(false);
+    setShowFavoriteTeam(false);
+    setToastBanner(null);
+    setExitNotice(notice);
+    setAuth(null);
+    setRawRoomState(null);
+    setMessages([]);
+  }, []);
 
   const syncPlayerRef = useRef(syncPlayer);
   useEffect(() => { recordEvent(auth ? 'room' : 'lobby'); }, [auth?.token]);
@@ -525,8 +558,10 @@ export default function App() {
   useEffect(() => {
     if (!auth) return;
 
-    const sock = io(auth.serverUrl, {
-      auth: { token: auth.token },
+    const endpoint = auth.roomCode ? new URL(auth.serverUrl) : null;
+    const sock = io(endpoint?.origin || auth.serverUrl, {
+      ...(endpoint && {path:endpoint.pathname.replace(/\/$/,'')+'/socket.io'}),
+      auth: { token: auth.token, roomCode: auth.roomCode },
       transports: ['websocket', 'polling'],
     });
     setSocket(sock);
@@ -575,6 +610,7 @@ export default function App() {
       }
     );
 
+    let active = true;
     sock.on('chat:message', async (msg: ChatMessageItem) => {
       let resolvedMsg = msg;
       if (msg.encryptedChatEnvelope) {
@@ -588,6 +624,7 @@ export default function App() {
           color: clear?.color || '#ffffff',
         };
       }
+      if (!active) return;
       setMessages((prev) => [...prev.slice(-150), resolvedMsg]);
       if (!msg.encryptedChatEnvelope || !resolvedMsg.text.startsWith('🔒 [')) {
         setLatestMessage(resolvedMsg);
@@ -704,20 +741,15 @@ export default function App() {
       } catch {}
     });
 
-    sock.on('room:kicked', (d: { reason?: string }) => {
-      alert(d?.reason || '你已被房主移出放映厅');
-      setAuth(null);
-      setRawRoomState(null);
-    });
-
-    sock.on('connect_error', (err) => {
-      if (err.message.includes('SESSION_EXPIRED') || err.message.includes('UNAUTHORIZED')) {
-        setAuth(null);
-        setRawRoomState(null);
-      }
+    const stopObserving = observeRoomExit(sock, auth.user.role !== 'host', returnToLobby);
+    const removeClosing = window.syncstageDesktop?.onWindowClosing?.(() => {
+      if (sock.connected) sock.emit('room:leave_explicit');
     });
 
     return () => {
+      stopObserving();
+      removeClosing?.();
+      active = false;
       for (const a of reactionAudioPoolRef.current.values()) {
         a.pause();
       }
@@ -725,7 +757,7 @@ export default function App() {
       sock.disconnect();
       setSocket(null);
     };
-  }, [auth?.serverUrl, auth?.token, e2eePassphrase, hydrateEncryptedSoundList, showToast]);
+  }, [auth?.serverUrl, auth?.token, auth?.roomCode, e2eePassphrase, hydrateEncryptedSoundList, showToast, returnToLobby]);
 
   // 中场 BGM 同步（同样支持 .enc 密文音频在本地内存解密循环播放）
   useEffect(() => {
@@ -803,7 +835,6 @@ export default function App() {
 
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
-  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
 
   useEffect(() => {
     const mode = voice.settings.mode;
@@ -874,17 +905,8 @@ export default function App() {
   }, [auth?.token, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-    panels.close();
     socket?.emit('room:leave_explicit');
-    socket?.disconnect();
-    pendingAuthRef.current = null;
-    setEntryPhase('idle');
-    entryWakeRef.current = 1;
-    setEntryAudioGain(1);
-    setAuth(null);
-    setRawRoomState(null);
-    setMessages([]);
+    returnToLobby();
   };
 
   const handlePickSeat = useCallback(
@@ -1082,8 +1104,9 @@ export default function App() {
   const sharingScreen = roomState?.sourceMode === 'webrtc_screenshare';
   const captureKey = !auth ? undefined : sharingScreen ? roomState?.screenSharerIdentity || undefined
     : roomState?.sourceMode === 'nas_movie' ? roomState.nasMovie?.ticket : roomState?.streamUrl;
-  const captureTools = useFrameCapture(captureKey, () => sharingScreen
-    ? voice.localPreviewSuspended ? null : voice.decodedScreenRef.current?.canvas ?? screenShareVideoRef.current
+  const screenIdle = sharingScreen && (voice.watching.mode !== 'video' || voice.audience.standby);
+  const captureTools = useFrameCapture(screenIdle ? undefined : captureKey, () => sharingScreen
+    ? voice.localPreviewSuspended || screenIdle ? null : voice.decodedScreenRef.current?.canvas ?? screenShareVideoRef.current
     : directVideoRef.current, showToast);
   if (!auth) {
     const appVersion = window.syncstageDesktop?.appVersion;
@@ -1096,6 +1119,12 @@ export default function App() {
           <JoinLobbyModal onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
             entryPhase={entryPhase} roomEntryAnimation={roomEntryAnimation} onRoomEntryAnimationChange={handleRoomEntryAnimationChange}
             onOpenVoice={() => setShowVoiceSettings(true)} onOpenTeam={() => setShowFavoriteTeam(true)} />
+          {exitNotice && (
+            <div role="alert" data-room-exit className="fixed top-5 left-1/2 z-[100] flex max-w-[92vw] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/20 bg-zinc-900/95 px-4 py-3 text-sm text-white shadow-xl">
+              <span>{exitNotice}</span>
+              <button type="button" className="shrink-0 text-amber-200" onClick={() => setExitNotice('')}>知道了</button>
+            </div>
+          )}
           {toastBanner && (
             <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
               {toastBanner}
@@ -1135,7 +1164,12 @@ export default function App() {
 
       <div className="room-ui-top">
       <HostApprovalBar
-        captureTools={captureTools}
+        captureTools={screenIdle ? null : captureTools}
+        watch={voice.watching}
+        viewers={voice.audience}
+        relayStatus={voice.treeStatus}
+        roomCode={auth.roomCode}
+        noMedia={!!auth.roomCode && !auth.livekitUrl}
         serverUrl={auth.serverUrl}
         token={auth.token}
         e2eePassphrase={e2eePassphrase}
@@ -1198,6 +1232,8 @@ export default function App() {
         playbackIssue={syncPlayer.streamError || voice.e2eeError}
       >
         <SideInteractionDock
+          lab={Boolean(auth.roomCode)}
+          noMedia={!!auth.roomCode && !auth.livekitUrl}
           nav={panels}
           currentTeam={currentTeam}
           onOpenTeamPicker={() => setShowFavoriteTeam(true)}
@@ -1228,6 +1264,9 @@ export default function App() {
           denoiseStatus={voice.denoiseStatus}
           activeSpeakers={voice.activeSpeakers}
           mediaParticipants={voice.mediaParticipants}
+          mediaPath={auth.roomCode ? voice.mediaPath : undefined}
+          memberPaths={voice.memberPaths}
+          treeStatus={voice.treeStatus}
           spatialAudioEnabled={spatialAudioEnabled}
           onToggleSpatialAudio={handleToggleSpatialAudio}
           cinemaAudioEnabled={cinemaAudioEnabled}
@@ -1295,7 +1334,8 @@ export default function App() {
             style={split ? (splitHorizontal ? { gridTemplateRows: tracks } : { gridTemplateColumns: tracks }) : undefined}>
             <Theater3DStage
               view={view}
-              renderPaused={voice.localPreviewSuspended}
+              renderPaused={voice.localPreviewSuspended || (sharingScreen && voice.watching.background)}
+              screenIdle={screenIdle}
               decodedScreenRef={activeVideoRef === screenShareVideoRef ? voice.decodedScreenRef : undefined}
               activeVideoRef={activeVideoRef}
               roomState={roomState}
@@ -1330,6 +1370,11 @@ export default function App() {
           {showCrop && secondary && (
             <CameraCropModal key={secondaryKey} videoRef={secondaryAudioRef} pip={effectivePip}
               onApply={(pip) => void handleApplyCrop(pip)} onClose={() => setShowCrop(false)} />
+          )}
+          {screenIdle && !voice.isScreenSharing && (
+            <button type="button" className="rp-watch-resume" onClick={() => voice.watching.choose('video')}>
+              <span>{voice.watching.mode === 'audio' ? '正在仅收听投屏' : '已停止观看投屏'}</span>开始观看
+            </button>
           )}
           {(toastBanner || syncPlayer.streamError || voice.e2eeError || voice.screenNotice) && (
             <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5">
