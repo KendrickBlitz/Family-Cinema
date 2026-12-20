@@ -70,6 +70,11 @@ interface Window {
     probeHardwareCodecs?: () => Promise<{hevc: string | null; av1: string | null}>;
     ocrHudImage?: (imageBase64: string) => Promise<{ ok: true; text: string }>;
     getWindowCovered?: () => Promise<boolean>;
+    openRtxVideo?: (size: number[]) => {
+      ready: Promise<ArrayBuffer>;
+      frame(level: number): Promise<number>;
+      close(): void;
+    };
     setVideoStandby?: (source: string | MediaStreamTrack, paused: boolean) => void;
     onWindowClosing?: (callback: () => void) => () => void;
     onWindowMinimized?: (callback: (minimized: boolean) => void) => () => void;
@@ -129,6 +134,12 @@ interface Window {
       item: import('./types').LiveDanmakuItem;
     }) => void) => () => void;
     onLiveDanmakuStatus?: (callback: (event: import('./types').LiveDanmakuStatusEvent) => void) => () => void;
+    roomInvitation?: (action:'enable'|'disable'|'status'|'take'|'clipboard') =>
+      Promise<{enabled?:boolean;invite?:string;code?:number}>;
+    roomDevice?: (params: {
+      origin:string; action:'status'|'create'|'forget'; nickname?:string;
+      avatar?: import('./types').FanAvatar; keyCheck?:string; invitation?:string;
+    }) => Promise<Partial<import('./types').AuthSessionBundle> & {ready?:boolean; pending?:boolean; error?:string; reason?:string}>;
     getLocalServerStatus?: () => Promise<LocalServerStatus>;
     startLocalServer?: (opts?: {
       port?: number;
@@ -145,6 +156,7 @@ interface Window {
     prepareUpdate?: (version: string) => Promise<{ ok: true; version: string }>;
     installPreparedUpdate?: (version: string, reopen: boolean) => Promise<{ ok: true }>;
     onUpdateProgress?: (callback: (event: DesktopUpdateProgress) => void) => () => void;
+    networkProfile?: () => Promise<{lan:boolean;ipv6Route:boolean;gateway:boolean;publicWan:boolean|null}>;
     detectPublicIp?: () => Promise<{ ip: string }>;
     openFirewallPorts?: () => Promise<{ ok: boolean; error?: string }>;
     pickMoviesFolder?: () => Promise<{

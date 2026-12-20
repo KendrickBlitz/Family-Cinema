@@ -106,7 +106,7 @@ export function JoinLobbyModal({
   const openFirewallPorts = desktop?.openFirewallPorts;
   const pickMoviesFolder = desktop?.pickMoviesFolder;
   const stopLocalServer = desktop?.stopLocalServer;
-  const [lab, setLab] = useState(() => Boolean(import.meta.env.VITE_ROOM_COORDINATOR));
+  const [lab, setLab] = useState(() => Boolean(coordinator && (!initialPassphrase() || new URLSearchParams(location.search).has('room'))));
   const [labBusy, setLabBusy] = useState(false);
   const [task, setTask] = useState<RoomTask>(() => (desktopMode || coordinator) && !initialPassphrase() ? 'host' : 'guest');
   const [hostSlot, setHostSlot] = useState<EndpointSlot>(() => initialSlot('host'));
@@ -466,15 +466,30 @@ export function JoinLobbyModal({
       <main className="lobby-home__content">
         <div className="lobby-intro">
           <h1>一起看，也一起聊<span>。</span></h1>
-          <p>{lab ? '智能开房实验 · 多房间同步观影' : '和朋友同步放映、分享屏幕，边看边聊。'}</p>
+          <p>{lab ? '创建私人放映厅，或加入朋友的房间。' : '常规开房 · 局域网、家庭公网与云服务器'}</p>
         </div>
         <div className="lobby-columns">
           <section className="lobby-panel" aria-label="房间操作">
-            <div className="lobby-task-switch" role="group" aria-label="房间操作方式">
+            {!lab && <div className="lobby-task-switch" role="group" aria-label="房间操作方式">
               <button type="button" aria-pressed={task === 'host'} disabled={connecting} onClick={() => switchTask('host')}><Plus size={17} /> 创建房间</button>
               <button type="button" aria-pressed={task === 'guest'} disabled={connecting} onClick={() => switchTask('guest')}><DoorOpen size={17} /> 加入房间</button>
-            </div>
-            {lab ? <RoomLabEntry key={task} task={task} avatar={avatar} team={favoriteTeam}
+            </div>}
+            {lab ? <RoomLabEntry avatar={avatar} team={favoriteTeam} nickname={nickname} onNickname={setNickname}
+              onClassic={(address,mode) => {
+                clearMessage();
+                if (address) {
+                  const [url,hash] = address.split('#');
+                  setPassphrase(new URLSearchParams(hash || '').get('e2ee') || '');
+                  setTask('guest');
+                  setUrls(previous => ({...previous,[guestSlot]:url}));
+                } else {
+                  setTask('host');
+                  setHostSlot(mode ?? 'lan');
+                  setExistingServer(false);
+                  setManualLocalUrl('');
+                }
+                setLab(false);
+              }}
               enter={onAuthenticated} onBusy={setLabBusy}/> :
             <form key={task} ref={form} onSubmit={submit} className="lobby-form" aria-label={task === 'host' ? '创建房间' : '加入房间'}>
               <fieldset disabled={connecting} className="lobby-form-fields">
@@ -614,8 +629,8 @@ export function JoinLobbyModal({
                 </button>
               )}
             </form>}
-            {coordinator && <button type="button" className="lobby-button mt-3" disabled={connecting}
-              onClick={()=>setLab(!lab)}>{lab?'切换到常规开房':'切换到智能开房实验'}</button>}
+            {coordinator && !lab && <button type="button" className="lobby-button mt-3" disabled={connecting}
+              onClick={()=>setLab(true)}>返回首页</button>}
           </section>
 
           <aside className={`lobby-screen${favoriteTeam ? '' : ' lobby-screen--wordmark'}`}>

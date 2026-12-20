@@ -1,48 +1,79 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { inspectNetwork,profileLabels,type Profile } from '../hooks/useNetworkProfile';
+import { useEffect, useRef, useState } from 'react';
+import { parseRoomInvite, prepareKnock, type KnockEnvelope } from '../utils/roomInvite';
 import { io, type Socket } from 'socket.io-client';
-import { ArrowRight, Check, Copy, Loader2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Cloud, DoorOpen, Home, Wifi, Check, ChevronDown, KeyRound, Loader2, Plus, Settings2, ShieldCheck } from 'lucide-react';
 import type { AuthSessionBundle, FanAvatar } from '../types';
 import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
 import { decryptJsonPayload, encryptJsonPayload, generateRandomPassphrase } from '../utils/e2eeCrypto';
 
-// Desktop releases keep normal hosting as the default. Explicit lab builds
-// can still point at a local coordinator and open that form on startup.
+// Local experiments can still override the service without changing the desktop build.
 export const coordinator: string = import.meta.env.VITE_ROOM_COORDINATOR ??
   (window.syncstageDesktop ? 'https://cinema.superbingbing.cn:12443/lab' : '');
 
-function invitation(raw: string) {
-  try {
-    const url = new URL(raw);
-    if (url.origin + url.pathname.replace(/\/$/,'') !== coordinator) return;
-    const code = url.searchParams.get('room');
-    const secret = new URLSearchParams(url.hash.slice(1)).get('e2ee');
-    if (code && /^\d{6}$/.test(code) && secret) return { code, secret };
-  } catch { /* A bare room number is also supported. */ }
-}
-
+const invitation = (raw:string) => parseRoomInvite(raw,coordinator);
+let dismissedInvite = '';
+let consuming = false;
 type Ticket = Pick<AuthSessionBundle,'token'|'user'|'roomCode'|'livekitToken'|'livekitUrl'>;
 
 // Never persist the invite or room key.
-export function RoomLabEntry({task, avatar, team, enter, onBusy}: {
-  task:'host'|'guest'; avatar:FanAvatar; team?:FavoriteTeam;
+export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, enter, onBusy}: {
+  nickname:string; onNickname:(name:string)=>void; onClassic:(address?:string,mode?:'lan'|'home_wan'|'cloud')=>void; avatar:FanAvatar; team?:FavoriteTeam;
   enter:(auth:AuthSessionBundle)=>void; onBusy:(busy:boolean)=>void;
 }) {
-  const host = task === 'host';
+  const device = window.syncstageDesktop?.roomDevice;
+  const supportsDevice = !!device && (coordinator === 'https://cinema.superbingbing.cn:12443/lab' ||
+    (coordinator === 'http://127.0.0.1:3407' && import.meta.env.VITE_DEVICE_TEST === '1'));
+  const [authorized,setAuthorized] = useState<boolean|null>(supportsDevice ? null : false);
+  const [unconfirmed,setUnconfirmed] = useState(false);
+  const [authorize,setAuthorize] = useState(false);
+  const [legacy,setLegacy] = useState(!supportsDevice);
+  const [joining,setJoining] = useState(false);
+  const [forgetting,setForgetting] = useState(false);
+  const [direct,setDirect] = useState(()=>localStorage.getItem('ss_direct') !== 'off');
   const remote = coordinator.startsWith('https://');
-  const [preferDirect,setPreferDirect] = useState(true);
+  const preferDirect = remote && direct;
+  const [profile,setProfile]=useState<Profile>({});
+  const [inspect,setInspect]=useState(false);
+  useEffect(()=>{
+    if(!inspect||!remote)return;
+    let live=true;
+    setProfile({pending:true});
+    void inspectNetwork(coordinator,preferDirect).then(p=>{if(live)setProfile(p)});
+    return ()=>{live=false};
+  },[inspect,preferDirect,remote]);
   const [syncChoice,setSyncChoice] = useState<boolean>();
-  const [treeBudget,setTreeBudget] = useState(24);
-  const [treeRole,setTreeRole] = useState<import('../utils/videoTree').TreeRole>('off');
+  const [treeBudget,setTreeBudget] = useState(0);
+  const settings = useRef<HTMLDetailsElement>(null);
+  const bridge = window.syncstageDesktop?.roomInvitation;
+  const [protocol,setProtocol] = useState(false);
+  const [suggestion,setSuggestion] = useState('');
+  const [challenge,setChallenge] = useState('');
+  const [legacyKey,setLegacyKey] = useState(false);
+  const [clipboard,setClipboard] = useState(()=>localStorage.getItem('ss_invite_clipboard')!=='off');
+  const [treeRole,setTreeRole] = useState<import('../utils/videoTree').TreeRole>('viewer');
   const [adaptiveRate,setAdaptiveRate] = useState(true);
-  const sync=remote && (syncChoice??(preferDirect && treeRole!=='off'));
+  const sync=remote && (syncChoice??true);
   const [access,setAccess] = useState('');
-  const [initial] = useState(() => !host ? invitation(location.href) : undefined);
-  const [secret,setSecret] = useState(() => host ? generateRandomPassphrase() : initial?.secret || '');
+  const [initial] = useState(() => invitation(location.href));
+  const [secret,setSecret] = useState(initial?.secret || '');
   const [code,setCode] = useState(initial?.code || '');
-  const [nickname,setNickname] = useState('');
+  const [joinOpen,setJoinOpen] = useState(!!initial);
+  const codeInput = useRef<HTMLInputElement>(null);
+  useEffect(()=>{if(joinOpen)codeInput.current?.focus()},[joinOpen]);
+  const [fromLink,setFromLink] = useState(!!initial);
+  const [customKey,setCustomKey] = useState('');
+  const inFlight = useRef(false);
   const [error,setError] = useState('');
   const [status,setStatus] = useState('');
-  const [copied,setCopied] = useState(false);
+  useEffect(()=>{
+    if(!supportsDevice) return;
+    let active = true;
+    void device!({action:'status',origin:coordinator}).then(result=>{
+      if(active){setAuthorized(!!result.ready || !!result.pending);setUnconfirmed(!!result.pending);setError(result.error||'');}
+    }).catch(()=>{if(active)setAuthorized(false);});
+    return ()=>{active=false;};
+  },[device,supportsDevice]);
   const pending = useRef<Socket|null>(null);
   useEffect(()=>()=>{ pending.current?.disconnect(); },[]);
   function busy(text:string) {
@@ -50,6 +81,8 @@ export function RoomLabEntry({task, avatar, team, enter, onBusy}: {
     onBusy(Boolean(text));
   }
   function stop(message='') {
+    inFlight.current=false;
+    setChallenge('');
     const socket = pending.current;
     pending.current = null;
     socket?.disconnect();
@@ -57,22 +90,77 @@ export function RoomLabEntry({task, avatar, team, enter, onBusy}: {
     setError(message);
   }
   function paste(raw:string) {
+    setJoinOpen(true);
+    setAuthorize(false);
+    setAccess('');
+    setLegacyKey(false);
     const link = invitation(raw.trim());
     setError('');
     if (link) {
+      setFromLink(!!link.secret);
       setCode(link.code);
       setSecret(link.secret);
-    } else if (/^[\d ]*$/.test(raw)) {
-      setCode(raw.replace(/ /g,'').slice(0,6));
-    } else setError('请使用当前实验节点的完整链接，或输入六位房间号。');
+    } else {
+      setFromLink(false);
+      setSecret('');
+      setCode(raw);
+    }
   }
-  async function submit(e:FormEvent) {
-    e.preventDefault();
-    if (status) return;
+  const launch = useRef<(value:string)=>void>(()=>{});
+  launch.current = value => {
+    const link = invitation(value);
+    if(!link || inFlight.current) return;
+    if(settings.current)settings.current.open=false;
+    setSuggestion('');dismissedInvite=value;
+    paste(value);
+    void submit(false,link);
+  };
+  useEffect(()=>{
+    if(!bridge || !supportsDevice) return;
+    let active=true;
+    void bridge('status').then(r=>{if(active)setProtocol(!!r.enabled)}).catch(()=>{});
+    async function scan(){
+      if(!active || consuming || inFlight.current) return;
+      consuming=true;
+      try {
+        const {code}=await bridge!('take');
+        if(code && active){ launch.current('syncstage://join/'+code);return; }
+        if(!remote || !clipboard || !active) return;
+        const {invite}=await bridge!('clipboard');
+        if(active)setSuggestion(invite && invite!==dismissedInvite && invitation(invite)?invite:'');
+      }catch { /* Manual paste remains available. */ }
+      finally {consuming=false}
+    }
+    // Defer until React has committed the mounted lobby.
+    const timer=setTimeout(scan,80);
+    window.addEventListener('syncstage-invite',scan);
+    window.addEventListener('focus',scan);
+    return ()=>{active=false;clearTimeout(timer);window.removeEventListener('focus',scan);window.removeEventListener('syncstage-invite',scan)};
+  },[bridge,remote,clipboard,supportsDevice]);
+  async function submit(host:boolean,link?:{code:string;secret:string}) {
+    if (inFlight.current || (host && authorized===null)) return;
+    const roomCode = link?.code || code.replace(/\s/g,'');
+    if (!host && !/^\d{6}$/.test(roomCode)) {
+      try {
+        const address = new URL(code.trim());
+        if (/^https?:$/.test(address.protocol) && !address.username && !address.password &&
+            !code.trim().startsWith(coordinator)) return onClassic(code.trim());
+      } catch { /* show a local validation message */ }
+      return setError('请粘贴完整邀请链接，或输入六位房间号。');
+    }
+    if (host && (remote || supportsDevice) && !authorized && !authorize) {
+      setAuthorize(true);setError('');return;
+    }
+    if (host && (remote || supportsDevice) && !authorized && !access.trim()) return setError(legacy?'请输入旧开房码。':'请输入一次性设备邀请码。');
+    if (host && supportsDevice && !authorized && !legacy && !/^SS-[a-zA-Z0-9_-]{22}$/.test(access.trim()))
+      return setError('请填写 SS- 开头的设备邀请码。旧开房码请切换到「仅本次使用旧开房码」。');
     const nick = nickname.trim() || (host ? '房主' : '来宾');
-    if (!host && !/^\d{6}$/.test(code)) return setError('请输入六位房间号或粘贴邀请链接。');
-    const key = secret.trim();
-    if (key.length < 6) return setError('请输入至少 6 位暗语。');
+    let key = host ? customKey.trim() || generateRandomPassphrase() : (link?.secret ?? secret.trim());
+    if ((key || host) && key.length < 6) return setError('请输入至少 6 位暗语。');
+    try { if (nickname.trim()) localStorage.setItem('syncstage_nick',nick); } catch { /* session only */ }
+    if(remote)void inspectNetwork(coordinator,preferDirect);
+    inFlight.current=true;
+    setJoining(!host);
     const casualAvatar = {...avatar,badgeText:avatar.badgeText || nick.slice(0,8)};
     const profile = {nickname:nick,avatar:applyFavoriteTeam(casualAvatar,team)};
     const finish = (bundle:Ticket) => {
@@ -85,54 +173,194 @@ export function RoomLabEntry({task, avatar, team, enter, onBusy}: {
       busy('正在创建…');
       try {
         const keyCheck = await encryptJsonPayload(key, { lab:1 });
+        if (supportsDevice && !legacy) {
+          const result = await device!({origin:coordinator,action:'create',...profile,keyCheck,
+            invitation:authorized ? undefined : access.trim()});
+          if(result.error || !result.token || !result.roomCode || !result.user) {
+            if(result.reason==='authorization') {
+              setUnconfirmed(false);setAuthorized(false);setAuthorize(true);setAccess('');
+            }
+            return stop(result.error || '创建失败');
+          }
+          setAccess('');
+          finish(result as Ticket);
+          return;
+        }
         const res = await fetch(coordinator+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({...profile,keyCheck,access:access.trim()}),signal:AbortSignal.timeout(8000)});
         const result = await res.json();
         if (!res.ok) return stop(result.error || '创建失败');
         finish(result);
-      } catch { stop('无法创建房间，请检查实验服务是否启动。'); }
+      } catch { stop('创建失败，请检查网络后重试。也可在网络设置中使用常规开房。'); }
       return;
     }
     busy('正在连接…');
-    const s = io(new URL(coordinator).origin+'/lobby',{path:new URL(coordinator).pathname.replace(/\/$/,'')+'/socket.io',auth:{roomCode:code},transports:['websocket'],forceNew:true,
+    const s = io(new URL(coordinator).origin+'/lobby',{path:new URL(coordinator).pathname.replace(/\/$/,'')+'/socket.io',auth:{roomCode},transports:['websocket'],forceNew:true,
       reconnection:false,autoConnect:false,timeout:8000});
     pending.current = s;
-    s.once('lobby:status',async ({keyCheck})=>{
+    let offer:Awaited<ReturnType<typeof prepareKnock>>|undefined;
+    let checkText='';
+    s.once('lobby:status',async ({keyCheck,numberJoin,host:owner,count,capacity})=>{
+      checkText=keyCheck;
+      if(!key){
+        if(!numberJoin){
+          setLegacyKey(true);
+          return stop('房主暂不支持房间号加入，请粘贴完整邀请链接或填写暗语。');
+        }
+        try {
+          offer=await prepareKnock(roomCode);
+          if(s!==pending.current)return;
+          setChallenge((owner ? owner+' · '+count+'/'+capacity+' 人 · ' : '')+'敲门核对码 '+offer.fingerprint);
+          s.emit('lobby:knock',{...profile,joinKey:offer.guest});
+        } catch { if(s===pending.current)stop('无法生成加密请求，请使用完整邀请链接。'); }
+        return;
+      }
       const check = await decryptJsonPayload<{lab:number}>(key,keyCheck);
       if (s !== pending.current) return;
       if (check?.lab !== 1) return stop('暗语不匹配，请重新粘贴邀请链接。');
       s.emit('lobby:knock',profile);
     });
     s.once('lobby:waiting',({hostOnline})=>busy(hostOnline?'正在等待房主批准…':'房主暂时离线，等待重连…'));
-    s.once('lobby:approved',finish);
+    s.once('lobby:approved',async (ticket:Ticket & {sealed?:KnockEnvelope})=>{
+      if(!offer) return finish(ticket);
+      // The coordinator closes the lobby socket immediately after approval.
+      s.off('disconnect');
+      try {
+        if(!ticket.sealed || ticket.roomCode!==roomCode)throw Error();
+        key=await offer.open(ticket.sealed);
+        if((await decryptJsonPayload<{lab:number}>(key,checkText))?.lab!==1)throw Error();
+        if(s===pending.current)finish(ticket);
+      } catch {if(s===pending.current)stop('邀请验证失败，请重新申请或使用完整链接。')}
+    });
     s.once('lobby:error',e=>stop(e.message));
     s.once('lobby:rejected',e=>stop(e.reason));
-    s.once('connect_error',()=>stop('无法连接实验服务。'));
+    s.once('connect_error',()=>stop('无法连接智能开房服务。'));
     s.once('disconnect',()=>{if(s===pending.current) stop('连接已断开，请重新敲门。')});
     s.connect();
   }
-  return <form className="lobby-form" onSubmit={submit} data-room-lab>
+  const needsKey = legacyKey && !fromLink && /^\d{6}$/.test(code.replace(/\s/g,''));
+  return <form className="lobby-form smart-room" data-room-lab onKeyDown={e=>{
+    if (e.key!=='Enter' || e.nativeEvent.isComposing || !(e.target instanceof HTMLInputElement)) return;
+    e.preventDefault();
+    if(settings.current?.open) {settings.current.open=false;return}
+    void submit(!joinOpen);
+  }} onSubmit={e=>{
+    e.preventDefault();
+    if(!settings.current?.open) void submit(!joinOpen);
+  }}>
     <fieldset className="lobby-form-fields" disabled={!!status}>
-      <p className="lobby-muted">{remote ? '云端实验 · 默认每房 6 人，支持同步选流、语音和投屏。' : '本机实验 · 支持敲门、聊天和同步选流。暂不支持语音、投屏与文件分享。'}</p>
-      {remote && <label className="lobby-muted" style={{display:'flex',gap:8,alignItems:'center',cursor:'pointer'}}>
-        <input id="lab-direct" type="checkbox" checked={preferDirect} onChange={e=>setPreferDirect(e.target.checked)}/>
-        <span>优先与每位成员 P2P 直连 · 对方可获知你的 IP。取消勾选只走中继。</span>
+      <div className="smart-room-title">
+        {joinOpen ? <button id="smart-back" className="smart-back" type="button" onClick={()=>{
+          setJoinOpen(false);setCode('');setSecret('');setLegacyKey(false);setFromLink(false);setError('');
+        }}><ArrowLeft size={16}/>返回</button> : <strong>智能开房</strong>}
+        {joinOpen ? <span>加入朋友的房间</span> : supportsDevice && <span><ShieldCheck size={15}/>{authorized===null?'检查本机授权…':authorized?(unconfirmed?'本机授权待确认':'本机已授权'):'首次开房需授权'}</span>}
+      </div>
+      <label className="lobby-field">你的昵称
+        <input id="lab-name" autoComplete="nickname" value={nickname} placeholder="选填，朋友会看到这个名字" maxLength={20}
+          onChange={e=>onNickname(e.target.value)}/>
+      </label>
+      {authorize && !authorized && <section className="smart-grant">
+        <label className="lobby-field"><KeyRound size={15}/> {legacy?'旧开房码':'一次性设备邀请码'}
+          <input id="lab-access" type="password" autoComplete="off" autoFocus maxLength={160} value={access}
+            placeholder={legacy?'只用于本次开房':'SS- 开头，仅需输入一次'}
+            onChange={e=>{setAccess(e.target.value);setError('');}}/>
+        </label>
+        <p className="lobby-muted">{legacy?'旧开房码不会保存在本机。':'请向管理员索取。授权保存在这个 Windows 用户下，加入别人的房间无需授权。'}</p>
+        <div className="smart-grant-actions">
+          {supportsDevice && <button type="button" onClick={()=>{setLegacy(!legacy);setAccess('');setError('');}}>
+            {legacy?'改用设备邀请码':'仅本次使用旧开房码'}</button>}
+          <button type="button" onClick={()=>{setAuthorize(false);setAccess('');setError('');setLegacy(!supportsDevice);}}>取消</button>
+        </div>
+      </section>}
+      <div className="smart-actions">
+        {!joinOpen && <button type="button" className="lobby-submit" id="smart-create" disabled={authorized===null}
+        onClick={()=>void submit(true)}>
+        {status&&!joining?<Loader2 size={18} className="lobby-spin"/>:<Plus size={18}/>}
+        {status&&!joining?status:authorized&&unconfirmed?'重试授权并创建房间':authorize&&!legacy&&!authorized?'授权并创建房间':'创建房间'}
+        </button>}
+        {!authorize && !joinOpen && <button type="button" className="lobby-button" id="smart-open-join"
+          onClick={()=>{setError('');setJoinOpen(true)}}><DoorOpen size={18}/>加入房间</button>}
+      </div>
+      {suggestion && !code && !status && <div className="invite-suggestion">
+        <button type="button" onClick={()=>launch.current(suggestion)}><span>检测到邀请 · {invitation(suggestion)?.code}</span>申请加入 <ArrowRight size={14}/></button>
+        <button type="button" aria-label="忽略邀请" onClick={()=>{dismissedInvite=suggestion;setSuggestion('')}}>×</button>
+      </div>}
+      <div className="smart-join" hidden={!joinOpen}>
+        <input ref={codeInput} id="lab-code" autoComplete="off" aria-label="房间号或邀请链接" value={code}
+          placeholder="输入六位房间号或粘贴邀请链接" onChange={e=>paste(e.target.value)}/>
+        <button type="button" className="lobby-submit" id="smart-join" onClick={()=>void submit(false)}>
+          加入房间 <ArrowRight size={15}/>
+        </button>
+      </div>
+      {fromLink && <span className="smart-ready"><Check size={15}/>已读取邀请及加密暗语</span>}
+      {needsKey && <label className="lobby-field">房间加密暗语
+        <input id="lab-key" type="password" autoComplete="off" value={secret} maxLength={128}
+          placeholder="请向房主索取，或直接粘贴完整链接" onChange={e=>setSecret(e.target.value)}/>
       </label>}
-      {remote && preferDirect && <label className="lobby-field">H.265 / AV1 两跳投屏实验
-        <select id="lab-tree" value={treeRole} onChange={e=>setTreeRole(e.target.value as typeof treeRole)}>
-          <option value="off">关闭 · 保持原来的直连</option>
-          <option value="viewer">普通成员 · 可投屏或接收</option>
-          <option value="auto">自动选择 · 允许我协助转发给最多 2 人</option>
-          <option value="branch">固定转发 · 仅用于旧版实验</option>
-        </select>
-        <span className="lobby-muted">投屏者选普通成员。观众愿意分担上行时选自动，网络变差会改道。</span>
-      </label>}
-      {remote && preferDirect && treeRole==='auto' && <label className="lobby-field">协助转发的视频上行预算
-        <select id="lab-budget" value={treeBudget} onChange={e=>setTreeBudget(Number(e.target.value))}>
-          {[6,12,18,24,36,48,72].map(v=><option key={v} value={v}>{v} Mbps</option>)}
-        </select>
-        <span className="lobby-muted">按可用上行填写，另留语音和协议开销。只在本次进房生效。</span>
-      </label>}
+    </fieldset>
+    {challenge && <span className="smart-ready" data-challenge>{challenge}</span>}
+    {status && joining && <div className="lobby-waiting" role="status">{status}
+      <button type="button" className="lobby-button" onClick={()=>stop()}>取消请求</button>
+    </div>}
+    {error && <p role="alert" className="lobby-message lobby-message--error">{error}</p>}
+    {remote && <p className="lobby-muted smart-privacy">{preferDirect?'优先直连，网络不稳时转中继。直连双方可见 IP。':'仅使用服务器中继。'}默认每房 6 人。</p>}
+    <details onToggle={e=>setInspect(e.currentTarget.open)} ref={settings} className="lobby-disclosure smart-network" onKeyDown={e=>{
+      if(e.key==='Escape')e.currentTarget.open=false
+    }}>
+      <summary onClick={e=>{if(status)e.preventDefault()}}><Settings2 size={16}/>高级网络设置 <small>{remote?(preferDirect?'自动选路':'仅中继'):'手动配置'}</small><ChevronDown size={15}/></summary>
+      <fieldset className="lobby-disclosure__body" disabled={!!status}>
+        {remote&&<div className="smart-scan">
+          <strong>{preferDirect?'自动选路':'服务器中继'}<small>{profile.pending?'检测中…':'自建节点协调'}</small></strong>
+          <p>{preferDirect?'为每位好友单独选路，直连恢复稳定后自动切回。':'已关闭好友直连。'}</p>
+          {!profile.pending&&profileLabels(profile,preferDirect).map(([label,value])=><div key={label}>{label}<span>{value}</span></div>)}
+        </div>}
+        <div className="smart-modes" role="group" aria-label="手动开房">
+          <button type="button" className="lobby-button" onClick={()=>onClassic(undefined,'lan')}><Wifi size={17}/>局域网</button>
+          <button type="button" className="lobby-button" onClick={()=>onClassic(undefined,'home_wan')}><Home size={17}/>家庭公网</button>
+          <button type="button" className="lobby-button" onClick={()=>onClassic(undefined,'cloud')}><Cloud size={17}/>云服务器</button>
+        </div>
+        {remote && <>
+          <label className="smart-choice">
+            <span>隐藏我的 IP<small>仅使用服务器中继，关闭好友直连</small></span>
+            <input id="lab-private" type="checkbox" checked={!direct} onChange={e=>{
+              setDirect(!e.target.checked);localStorage.setItem('ss_direct',e.target.checked?'off':'on');
+            }}/>
+          </label>
+          {preferDirect && <>
+            <label className="smart-choice">
+              <span>允许协助好友转发<small>仅本次入房有效，会额外占用上传带宽</small></span>
+              <input type="checkbox" id="lab-assist" checked={treeRole==='auto'||treeRole==='branch'}
+                onChange={e=>setTreeRole(e.target.checked?'auto':'viewer')}/>
+            </label>
+            {treeRole==='auto' && <label className="smart-choice">
+              <span>转发上传上限</span>
+              <select id="lab-budget" value={treeBudget} onChange={e=>setTreeBudget(Number(e.target.value))}>
+                <option value={0}>自动估算</option>
+                {[6,12,18,24,36,48,72].map(v=><option key={v} value={v}>{v} Mbps</option>)}
+              </select>
+            </label>}
+          </>}
+          {bridge && <>
+            <label className="smart-choice"><span>识别剪贴板邀请<small>仅在大厅打开或重新获得焦点时检查</small></span>
+              <input type="checkbox" checked={clipboard} onChange={e=>{setClipboard(e.target.checked);setSuggestion('');localStorage.setItem('ss_invite_clipboard',e.target.checked?'on':'off')}}/>
+            </label>
+            <label className="smart-choice"><span>用本程序打开桌面邀请<small>点击 syncstage:// 链接会自动敲门</small></span>
+              <input id="lab-protocol" type="checkbox" checked={protocol} onChange={e=>{
+                void bridge(e.target.checked?'enable':'disable').then(r=>setProtocol(!!r.enabled)).catch(()=>setError('无法更改桌面邀请设置，请检查打开方式。'));
+              }}/>
+            </label>
+          </>}
+        </>}
+        <details className="smart-advanced">
+          <summary>投屏与加密 <ChevronDown size={14}/></summary>
+          {remote && preferDirect && <label className="lobby-field">投屏分发方式
+            <select id="lab-tree" value={treeRole} onChange={e=>setTreeRole(e.target.value as typeof treeRole)}>
+              <option value="viewer">智能选择 · 不协助转发</option>
+              <option value="auto">智能选择 · 允许协助转发</option>
+              <option value="off">关闭两跳分发</option>
+              <option value="branch">固定转发 · 开发测试</option>
+            </select>
+          </label>}
       {remote && <label className="lobby-muted" style={{display:'flex',gap:8,alignItems:'center',cursor:'pointer'}}>
         <input id="lab-sync" type="checkbox" checked={sync} onChange={e=>setSyncChoice(e.target.checked)}/>
         <span>同步观影 · H.265 / AV1 缓冲约 85–200 毫秒，补偿投屏伴音。投屏者和观众都需开启。</span>
@@ -141,35 +369,21 @@ export function RoomLabEntry({task, avatar, team, enter, onBusy}: {
         <input id="lab-rate" type="checkbox" checked={adaptiveRate} onChange={e=>setAdaptiveRate(e.target.checked)}/>
         <span>动态码率 · 我投屏时按上行拥塞调整画质，最高不超过设置值。</span>
       </label>}
-      {remote && host && <label className="lobby-field">实验开房码
-        <input id="lab-access" type="password" autoComplete="off" required value={access} placeholder="仅房主需要，切勿随邀请发出"
-          onChange={e=>setAccess(e.target.value)}/>
-      </label>}
-      <label className="lobby-field">你的昵称
-        <input id="lab-name" value={nickname} placeholder={host?'房主':'来宾'} maxLength={20}
-          onChange={e=>setNickname(e.target.value)}/>
-      </label>
-      {!host && <label className="lobby-field">房间号或邀请链接
-        <input id="lab-code" autoComplete="off" value={code} placeholder="输入六位房间号，或粘贴完整链接"
-          onChange={e=>paste(e.target.value)}/>
-      </label>}
-      <label className="lobby-field">加密暗语
-        <span className="lobby-secret-input">
-          <input id="lab-key" type="password" autoComplete="off" value={secret} maxLength={128}
-            placeholder="粘贴邀请链接可自动填写" onChange={e=>{setSecret(e.target.value);setCopied(false)}}/>
-          {host && <button type="button" className="lobby-button" onClick={async()=>{
-            try {await navigator.clipboard.writeText(secret.trim());setCopied(true)}
-            catch {setError('无法复制，请进房后分享邀请链接。')}
-          }}>{copied?<Check size={15}/>:<Copy size={15}/>} {copied?'已复制':'复制暗语'}</button>}
-        </span>
-      </label>
-      <p className="lobby-muted">{host?'已自动生成暗语。进房后点「分享链接」即可邀请，退出会关闭房间。':'输入房间号时，请另填房主发来的暗语。'}</p>
-    </fieldset>
-    {error && <p role="alert" className="lobby-message lobby-message--error">{error}</p>}
-    {status && !host ? <div className="lobby-waiting" role="status">{status}
-      <button type="button" className="lobby-button" onClick={()=>stop()}>取消请求</button>
-    </div> : <button type="submit" disabled={!!status} className="lobby-submit">
-      {status || (host?'创建实验房间':'敲门申请加入')}{status?<Loader2 size={17}/>:<ArrowRight size={17}/>}
-    </button>}
+        <label className="lobby-field">自定义开房暗语
+          <input type="password" autoComplete="off" value={customKey} maxLength={128} placeholder="留空时每次随机生成"
+            onChange={e=>setCustomKey(e.target.value)}/>
+        </label>
+        </details>
+        {supportsDevice && authorized && <button type="button" className="lobby-button lobby-button--danger"
+          onClick={async()=>{
+            if(!forgetting){setForgetting(true);return;}
+            try {
+              await device!({action:'forget',origin:coordinator});
+              setAuthorized(false);setForgetting(false);setAuthorize(false);setAccess('');setError('');
+            } catch {setError('无法清除本机授权。');}
+          }}>{forgetting?'确认清除？下次开房需要新邀请码':'清除本机授权'}</button>}
+      </fieldset>
+      <button type="button" className="lobby-submit" onClick={()=>{if(settings.current)settings.current.open=false}}>完成</button>
+    </details>
   </form>;
 }

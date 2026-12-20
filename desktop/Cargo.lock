@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "syncstage-desktop"
-version = "5.1.1"
+version = "5.1.5"
 dependencies = [
  "aes-gcm",
  "anyhow",

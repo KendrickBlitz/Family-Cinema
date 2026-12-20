@@ -16,6 +16,35 @@ use tokio::{process::Command, time::timeout};
 
 type Igd = Gateway<Tokio>;
 
+// Read-only. Never call Mappings::create, change the firewall, or expose a
+// router address to the UI. UDP connect asks the OS for a route without
+// transmitting packets. A route alone is not proof of Internet reachability.
+pub(crate) async fn network_profile() -> serde_json::Value {
+    let lan = super::config::lan_ips().into_iter().find(|ip| {
+        !ip.is_loopback() && std::net::UdpSocket::bind((*ip, 0)).is_ok()
+    });
+    let v6_route = std::net::UdpSocket::bind("[::]:0")
+        .and_then(|sock| {
+            sock.connect("[2606:4700:4700::1111]:443")?;
+            sock.local_addr()
+        })
+        .is_ok_and(|addr| matches!(addr.ip(), IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000));
+    let gateway = match lan {
+        Some(ip) => timeout(Duration::from_secs(4), discover(ip)).await.ok().flatten(),
+        None => None,
+    };
+    let public_wan = match &gateway {
+        Some(router) => router_ip(router).await.map(|ip| is_valid_public_ipv4(&ip)),
+        None => None,
+    };
+    serde_json::json!({
+        "lan": lan.is_some_and(|ip| ip.is_private()),
+        "ipv6Route": v6_route,
+        "gateway": gateway.is_some(),
+        "publicWan": public_wan,
+    })
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {

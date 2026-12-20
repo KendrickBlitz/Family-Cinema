@@ -246,7 +246,10 @@ pub(super) fn dispatch(
                 platform().and_then(|platform| cookies::save(platform, &call.params["cookie"]))
             }
             "clearPlatformCookie" => platform().and_then(cookies::clear),
+            "networkProfile" => Ok(crate::sys::upnp::network_profile().await),
             "detectPublicIp" => Ok(json!({"ip":local.detect_public_ip().await})),
+            "roomInvitation" => crate::sys::invites::handle(&call.params),
+            "roomDevice" => crate::sys::device_access::handle(&call.params).await,
             "getLocalServerStatus" => local.status().await,
             "startLocalServer" => local.start(&call.params).await,
             "stopLocalServer" => local.stop().await,

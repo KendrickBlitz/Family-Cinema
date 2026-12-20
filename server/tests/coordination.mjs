@@ -22,14 +22,14 @@ async function lab(t, options={}) {
     clients.push(socket);
     return socket;
   }
-  async function create(nickname) {
+  async function create(nickname,numberJoin) {
     const secret=generateRandomPassphrase();
     const res=await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({nickname,keyCheck:await encryptJsonPayload(secret,{lab:1})})});
     assert.equal(res.status,200);
     const {token,roomCode,livekitToken}=await res.json();
     assert.match(roomCode,/^\d{6}$/);
-    const host=dial({token,roomCode});
+    const host=dial({token,roomCode,numberJoin});
     const state=await event(host,'room:state');
     assert.equal(state.members[0].nickname,nickname);
     assert.equal(state.e2eeRequired,true);
@@ -207,4 +207,48 @@ test('seven-seat tree lab admits six guests and rejects the eighth participant',
   const rejected=event(extra.socket,'lobby:rejected');
   room.host.emit('host:decide_knock',{knockId:extra.knockId,approved:true});
   assert.equal((await rejected).reason,'座位已满');
+});
+
+test('number-only joins require host approval and a private response bound to the knock',async t=>{
+  const {prepareKnock,sealKnock}=await import('../../web/src/utils/roomInvite.ts');
+  const {create,dial}=await lab(t);
+  const {host,roomCode,secret}=await create('Host',1);
+  const guest=dial({roomCode},'/lobby');
+  const status=await event(guest,'lobby:status');
+  assert.equal(status.numberJoin,true);
+  const request=await prepareKnock(roomCode);
+  const list=event(host,'host:knock_list');
+  guest.emit('lobby:knock',{nickname:'Guest',joinKey:request.guest});
+  const [knock]=(await list).knocks;
+  assert.equal(knock.joinKey,request.guest);
+  const sealed=await sealKnock(roomCode,knock.joinKey,secret);
+  const reply=event(guest,'lobby:approved');
+  host.emit('host:decide_knock',{knockId:knock.knockId,approved:true,sealed});
+  const ticket=await reply;
+  assert(!JSON.stringify(ticket).includes(secret));
+  assert.equal(await request.open(ticket.sealed),secret);
+  const other=await prepareKnock(roomCode);
+  await assert.rejects(other.open(ticket.sealed));
+  await assert.rejects(request.open(await sealKnock('different',knock.joinKey,secret)));
+  const viewer=dial({roomCode,token:ticket.token});
+  assert.equal((await event(viewer,'room:state')).members.length,2);
+  const old=await create('Old');
+  const unsupported=dial({roomCode:old.roomCode},'/lobby');
+  assert.equal((await event(unsupported,'lobby:status')).numberJoin,false);
+  const failed=event(unsupported,'lobby:error');
+  unsupported.emit('lobby:knock',{nickname:'Guest',joinKey:request.guest});
+  assert.match((await failed).message,/完整邀请链接/);
+});
+
+test('approved clients can measure node load and a bounded upload', async t=>{
+  const {create}=await lab(t,{limit:4});
+  const {host}=await create('host');
+  const info=await host.timeout(1500).emitWithAck('network:status');
+  assert.equal(info.occupancy,25);
+  assert.ok(info.busy>=0 && info.busy<=100);
+  assert.equal(info.probe,131072);
+  const send=data=>host.timeout(1500).emitWithAck('network:upload',data);
+  assert.equal(await send(Buffer.alloc(32)),false);
+  assert.equal(await send(Buffer.alloc(info.probe)),true);
+  assert.equal(await send(Buffer.alloc(info.probe)),false);
 });

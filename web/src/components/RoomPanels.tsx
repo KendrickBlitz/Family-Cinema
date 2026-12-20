@@ -6,12 +6,14 @@ import {
 } from 'lucide-react';
 import { cinemaDistances, cinemaHeights, type CinemaView } from '../utils/cinemaView';
 import type { TheaterCameraMode } from '../types';
+import { PicturePanel } from './PicturePanel';
+import { ScanLine } from 'lucide-react';
 import { ScreenLightPanel } from './ScreenLightPanel';
 import { LoadOption } from './PlaybackTools';
 import './RoomPanels.css';
 
 const titles = {
-  settings: '设置', video: '画面与影院', audio: '声音与混音', voice: '语音通话', light: '银幕光照',
+  settings: '设置', video: '画面与影院', audio: '声音与混音', voice: '语音通话', light: '银幕光照', picture: '画面增强',
   chat: '聊天', sfx: '道具与音效', seats: '座位与主队', members: '房间成员', danmaku: '弹幕',
   room: '房间管理', knocks: '敲门审核', advanced: '播放与诊断', quick: '快捷调整', leave: '退出放映厅',
 };
@@ -78,12 +80,12 @@ const cameras: [TheaterCameraMode, string][] = [
 ];
 
 interface Props {
-  nav: RoomNavigation; actions: RoomActions; host: boolean; children: ReactNode;
+  nav: RoomNavigation; sharing:boolean; actions: RoomActions; host: boolean; children: ReactNode;
   cameraMode: TheaterCameraMode; changeCamera: (mode: TheaterCameraMode) => void;
   houseLightsOn: boolean; onToggleHouseLights: () => void; onLeaveRoom: () => void;
   quality: ReactNode; diagnostics: ReactNode; review: ReactNode; knockCount: number;
 }
-export function RoomPanels({ nav, actions, host, cameraMode, changeCamera, houseLightsOn, onToggleHouseLights,
+export function RoomPanels({ nav, sharing, actions, host, cameraMode, changeCamera, houseLightsOn, onToggleHouseLights,
   children, quality, diagnostics, review, knockCount, onLeaveRoom }: Props) {
   const {page,push} = nav;
   const {view,onView} = actions;
@@ -105,7 +107,7 @@ export function RoomPanels({ nav, actions, host, cameraMode, changeCamera, house
     <div className="rp-heading">
       {nav.nested && <button type="button" onClick={nav.back} aria-label="返回"><ChevronLeft size={19}/></button>}
       <h2>{page && titles[page]}</h2>
-      {page && ['audio','light','danmaku','advanced'].includes(page) && <small>仅本机</small>}
+      {page && ['audio','light','picture','danmaku','advanced'].includes(page) && <small>仅本机</small>}
       {page === 'room' && <small>全房同步</small>}
       <button type="button" onClick={nav.close} aria-label="收起侧栏"><X size={18}/></button>
     </div>
@@ -143,10 +145,12 @@ export function RoomPanels({ nav, actions, host, cameraMode, changeCamera, house
           {lights}
         </> : <>
           <hr/><LoadOption/><ScreenOptions/>
-          <label className="rp-toggle">进房动画<input type="checkbox" checked={actions.animation} onChange={e=>actions.onAnimation(e.target.checked)}/></label>
+          <label className="rp-toggle">进房与灯光动画<input type="checkbox" checked={actions.animation} onChange={e=>actions.onAnimation(e.target.checked)}/></label>
         </>}
+        {link('picture',ScanLine,'缩放 · 锐化 · 降噪 · 去色带')}
         {link('light',Eclipse)}
       </>}
+      {page==='picture' && <PicturePanel sharing={sharing}/>}
       {page==='light' && <ScreenLightPanel/>}
       {page==='room' && host && <>
         {lights}{link('knocks', Bell, knockCount ? knockCount+' 人等待入场' : '暂无申请')}

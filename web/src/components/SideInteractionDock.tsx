@@ -69,6 +69,7 @@ interface SideInteractionDockProps {
   mediaParticipants: string[];
   mediaPath?: import('../utils/pairMedia').MediaPath;
   treeStatus?: string;
+  routeLabels?: Record<string,string>;
   memberPaths?: import('../utils/pairMedia').MemberPaths;
   spatialAudioEnabled: boolean;
   onToggleSpatialAudio: (v: boolean) => void;
@@ -119,7 +120,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onToggleMic,
   denoiseStatus,
   activeSpeakers,
-  mediaParticipants, mediaPath, memberPaths, treeStatus,
+  mediaParticipants, mediaPath, memberPaths, routeLabels, treeStatus,
   spatialAudioEnabled,
   onToggleSpatialAudio,
   cinemaAudioEnabled,
@@ -658,11 +659,11 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                           {m.nickname} {m.userId === user.userId ? '(我)' : ''}
                         </span>
                         <span className="text-[10px] text-zinc-400">
-                          {m.isLan ? '🏠内网' : '🌐外网'} · {m.seatId ? `${m.seatId}座` : '未入座'}
+                          {!lab && (m.isLan ? '🏠内网 · ' : '🌐外网 · ')}{m.seatId ? `${m.seatId}座` : '未入座'}
                         </span>
                         {voiceConnected && m.userId !== user.userId && memberPaths?.[m.userId] && (
                           <span data-peer-path={memberPaths[m.userId]} className={memberPaths[m.userId]==='direct'?'text-[10px] text-emerald-400':'text-[10px] text-amber-300'}>
-                            {{direct:'P2P 直连',checking:'协商中',relay:'服务器中继'}[memberPaths[m.userId]]}
+                            {{direct:routeLabels?.[m.userId]||'P2P 直连',checking:'协商中',relay:'服务器中继'}[memberPaths[m.userId]]}
                           </span>
                         )}
                         {voiceConnected && m.userId !== user.userId && !mediaParticipants.includes(m.userId) && (

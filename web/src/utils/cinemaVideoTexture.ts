@@ -1,10 +1,13 @@
 import { CanvasTexture, LinearFilter, SRGBColorSpace, Texture, type MeshBasicMaterial } from 'three';
 
+export let cinemaUploads = 0;
+
 // WebView2 uploads the decoded 2D canvas much faster to RGBA8 than SRGB8_ALPHA8.
 // Keep the sRGB source metadata and decode the sampled pixels in both shaders.
 export class CinemaCanvasTexture extends CanvasTexture {
   constructor(canvas: HTMLCanvasElement) {
     super(canvas);
+    this.onUpdate = () => { cinemaUploads++; };
     this.colorSpace = SRGBColorSpace;
     this.internalFormat = 'RGBA8';
     this.generateMipmaps = false;
@@ -37,6 +40,10 @@ export class CinemaVideoTexture extends Texture {
   private dirty = true;
   private lastTime = -1;
   private lastUpload = -Infinity;
+  private lastPresented = -1;
+  private lastDecoded = -1;
+  private frameInterval = 1000/30;
+  private lastCallback = -1;
   private prepared = false;
   private closed = false;
   private uploadedSrc = '';
@@ -52,6 +59,7 @@ export class CinemaVideoTexture extends Texture {
     this.generateMipmaps = false;
     // Only hold a frame that Three actually uploaded, not just a decoded frame.
     this.onUpdate = () => {
+      cinemaUploads++;
       if (!this.uploadedSrc && !video.srcObject) this.uploadedSrc = video.currentSrc;
       this.uploadedTicket = this.nasTicket;
     };
@@ -65,6 +73,8 @@ export class CinemaVideoTexture extends Texture {
 
   private resetSource = () => {
     this.uploadedSrc = '';
+    this.lastPresented = this.lastDecoded = this.lastCallback = -1;
+    this.frameInterval = 1000/30;
     this.dirty = true;
   };
 
@@ -79,9 +89,18 @@ export class CinemaVideoTexture extends Texture {
   }
 
   private invalidate = () => { this.dirty = true; };
-  private onFrame = () => {
+  private onFrame = (now:number, frame:VideoFrameCallbackMetadata) => {
     if (this.closed) return;
-    this.dirty = true;
+    const presented=frame?.presentedFrames;
+    if (!presented || presented!==this.lastPresented) {
+      // Keep only the newest frame. The browser's presentation clock handles
+      // fractional refresh ratios without a second timer or an audio delay.
+      if(this.lastCallback>=0 && now>this.lastCallback && now-this.lastCallback<250)
+        this.frameInterval += .2*(now-this.lastCallback-this.frameInterval);
+      this.lastCallback=now;
+      this.lastPresented=presented;
+      this.dirty=true;
+    }
     this.pending = this.video.requestVideoFrameCallback(this.onFrame);
   };
 
@@ -100,8 +119,17 @@ export class CinemaVideoTexture extends Texture {
     const video = this.video;
     if (this.closed || this.prepared || video.readyState < 2) return;
     if (!this.dirty) {
-      if (this.pending !== undefined && now - this.lastUpload < 120) return;
+      const elapsed=now-this.lastUpload;
+      if (this.pending !== undefined && elapsed < Math.max(65,3*this.frameInterval)) return;
       if (video.currentTime === this.lastTime && (!video.srcObject || video.paused)) return;
+      // If callbacks are missing, a high-refresh display may advance
+      // currentTime many times per decoded frame. Gate on actual frame count.
+      if (video.getVideoPlaybackQuality) {
+        const {totalVideoFrames,droppedVideoFrames}=video.getVideoPlaybackQuality();
+        const decoded=totalVideoFrames-droppedVideoFrames;
+        if (decoded>0 && decoded===this.lastDecoded && elapsed<250) return;
+        this.lastDecoded=decoded;
+      }
     }
     this.lastTime = video.currentTime;
     this.lastUpload = now;

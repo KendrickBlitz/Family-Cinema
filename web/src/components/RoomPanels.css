@@ -128,3 +128,24 @@ body:has(.room-shell) dialog[aria-labelledby=voice-settings-title] {
 @media(prefers-reduced-motion:reduce){
   .rp-sheet,.rp-controls *,.rp-sheet * { transition:none!important; animation:none!important; }
 }
+
+.rp-picture { padding:0 3px 6px; }
+.picture-section { display:flex;align-items:center;justify-content:space-between;margin:4px 5px 9px;font-weight:600; }
+.rp-picture [aria-label="影院画质"] button {padding-inline:3px;}
+.picture-section span { font-variant-numeric:tabular-nums;font-size:12px;color:var(--rp-warm); }
+.rp-picture p+.picture-section { border-top:1px solid var(--rp-line);padding-top:15px; }
+.rp-picture p { color:var(--rp-sub); line-height:1.6; font-size:12px; margin:10px 5px 14px; }
+.picture-filters { padding:4px; border:1px solid var(--rp-line); border-radius:14px; background:#ffffff04; }
+.picture-filters .rp-level span { min-width:68px; }
+.picture-filters .rp-toggle { border-bottom:1px solid var(--rp-line); border-radius:0; margin-bottom:4px; }
+.rp-picture .picture-compare { margin:14px 0; border:1px solid #ffcb9938; color:var(--rp-warm); touch-action:none; user-select:none; }
+.rp-picture .picture-compare:disabled { opacity:.42; }
+.rp-picture .rp-text { margin-left:auto; padding:4px; }
+
+.picture-rtx { margin-top:12px; padding:0 4px; border:1px solid var(--rp-line); border-radius:14px; }
+.picture-rtx[data-active=true] { background:linear-gradient(110deg,#60d9ae0e,transparent);border-color:#73debb40; }
+.picture-rtx .rp-toggle { margin:0; }
+.picture-rtx small { color:#90dfc7; font-size:10px; margin-left:5px; background:#66e2bf14; padding:2px 5px; border-radius:5px; }
+.picture-rtx .rp-toggle+.rp-toggle { border-top:1px solid var(--rp-line); border-radius:0; }
+.rp-picture [data-rtx=active] { color:#90dfc7; font-variant-numeric:tabular-nums; }
+.picture-note { margin:0 5px; color:var(--rp-sub); font-size:12px; line-height:1.7; }

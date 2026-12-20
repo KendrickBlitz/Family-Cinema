@@ -1,3 +1,6 @@
+import { InviteMenu, KnockHint, NetworkBadge, type Sample } from './RoomShortcuts';
+import { sealKnock } from '../utils/roomInvite';
+import type { MediaPath } from '../utils/pairMedia';
 import type { WatchMode } from '../utils/screenAudience';
 import { RoomPanels, type RoomActions, type RoomNavigation } from './RoomPanels';
 import { Mic, MicOff, Settings2, MessageCircle, Smile, ChevronUp, Clapperboard, Maximize, Minimize } from 'lucide-react';
@@ -95,6 +98,10 @@ interface HostApprovalBarProps {
   watch: { mode: WatchMode; choose: (mode: WatchMode) => void; active: boolean;
     canRelay: boolean; volunteer: boolean; setVolunteer: (enabled: boolean) => void };
   relayStatus: string;
+  memberPaths: import('../utils/pairMedia').MemberPaths;
+  preferDirect?: boolean;
+  sampleNetwork: Sample;
+  mediaPath: MediaPath;
   viewers?: {count: number; standby: boolean};
   isScreenSharing: boolean;
   screenCaptureInfo: {
@@ -173,7 +180,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onToggleHouseLights,
   isFullscreen,
   onToggleFullscreen,
-  watch, viewers, relayStatus, isScreenSharing,
+  watch, viewers, relayStatus, memberPaths, preferDirect, sampleNetwork, mediaPath, isScreenSharing,
   screenCaptureInfo,
   onOpenScreenShareModal,
   nav, actions, children,
@@ -286,7 +293,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       url.hash = new URLSearchParams({e2ee:e2eePassphrase}).toString();
       try {
         await navigator.clipboard.writeText(url.href);
-        onNotify('已复制含暗语的实验房间邀请链接');
+        onNotify('已复制含暗语的房间邀请链接');
       } catch { onNotify('复制失败，请检查剪贴板权限'); }
       return;
     }
@@ -791,7 +798,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const diagnostics = <>
           <PlaybackTools source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
             error={playbackIssue} label={playbackIssue ? '反馈此问题' : undefined} />
-          {!isCloudNode && (
+          {!roomCode && !isCloudNode && (
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
                 overUploadWarn
@@ -846,6 +853,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             </button>
           )}
   </>;
+  async function approve(request:KnockRequestItem,canScreenShare:boolean){
+    try {
+      const sealed=request.joinKey && roomCode
+        ? await sealKnock(roomCode,request.joinKey,e2eePassphrase) : undefined;
+      socket?.emit('host:decide_knock',{knockId:request.knockId,approved:true,canScreenShare,sealed});
+    } catch { onNotify('无法加密本次邀请，请让好友重新敲门。'); }
+  }
   const review = isHost && <div id="room-knock-review">
                   {knocks.length === 0 ? (
                     <p className="text-xs text-zinc-500 py-4 text-center">当前无人敲门等候</p>
@@ -859,33 +873,22 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-x-2">
                             <span className="font-semibold text-white">{k.nickname}</span>
                             <span className="text-[10px] text-zinc-400">
-                              {k.isLan ? '🏠 局域网' : `🌐 外网 (${k.ipMasked})`}
+                              {roomCode ? '批准后协商连接' : k.isLan ? '🏠 局域网' : `🌐 外网 (${k.ipMasked})`}
                             </span>
                           </div>
+                          {k.joinKey && <KnockHint value={k.joinKey}/>}
                           {k.note && <p className="text-zinc-400 mt-1">备注：{k.note}</p>}
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             <button
                               type="button"
-                              onClick={() =>
-                                socket?.emit('host:decide_knock', {
-                                  knockId: k.knockId,
-                                  approved: true,
-                                  canScreenShare: !noMedia,
-                                })
-                              }
+                              onClick={()=>void approve(k,!noMedia)}
                               className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 py-1 font-medium text-white"
                             >
                               <Check className="w-3.5 h-3.5" /> {noMedia?'批准入场':'批准+可投屏'}
                             </button>
                             {!noMedia && <button
                               type="button"
-                              onClick={() =>
-                                socket?.emit('host:decide_knock', {
-                                  knockId: k.knockId,
-                                  approved: true,
-                                  canScreenShare: false,
-                                })
-                              }
+                              onClick={()=>void approve(k,false)}
                               className="rounded-lg bg-zinc-700 hover:bg-zinc-600 px-2.5 py-1 font-medium text-zinc-100"
                             >
                               仅观看
@@ -914,13 +917,17 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       <header className="rp-controls" aria-label="放映厅控制">
         <div className="rp-top">
           <div className="rp-brand"><span aria-hidden="true"><i/><i/><i/></span>
-            <div>{roomCode ? '实验房 '+roomCode : 'SyncStage'} <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
+            <div>{roomCode ? <InviteMenu room={roomCode} share={copyInviteLink} notify={onNotify}/> : 'SyncStage'} <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
           </div>
           <div className="rp-spacer"/>
           {isHost && knocks.length>0 && <button type="button" className="rp-knock"
             onClick={()=>toggle('knocks')} aria-expanded={page==='knocks'} aria-controls="room-knock-review">
             <Bell/>有人敲门 · {knocks.length}
           </button>}
+          {!noMedia && <NetworkBadge room={roomState} url={serverUrl} self={user.userId} paths={memberPaths}
+            smart={!!roomCode} direct={!!preferDirect} socket={socket} publishing={isScreenSharing} sample={sampleNetwork} path={mediaPath} connected={!!voiceConnected}
+            screen={watch.active && watch.mode==='video' && !isScreenSharing} relay={relayStatus}
+            assisting={watch.canRelay && watch.volunteer} more={()=>toggle('advanced')}/>}
           <button type="button" onClick={copyInviteLink}
             title={e2eePassphrase
               ? `复制加密邀请链接 · E2EE ${e2eeMediaActive ? '已锁' : '待命'}${fingerprint ? ` · #${fingerprint}` : ''}`
@@ -1290,7 +1297,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           </div>
         </div>
       </header>
-      <RoomPanels nav={nav} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
+      <RoomPanels nav={nav} sharing={isScreenSharing} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
         houseLightsOn={houseLightsOn} onToggleHouseLights={onToggleHouseLights} onLeaveRoom={onLeaveRoom}
         quality={quality} diagnostics={diagnostics} review={review} knockCount={knocks.length}>
         {children}
@@ -1773,7 +1780,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     }
                     className="rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs text-zinc-200"
                   >
-                    {roomState?.curtainOpen ? '拉上影院红幕布' : '拉开影院红幕布'}
+                    {roomState?.curtainOpen ? '拉上影院幕布' : '拉开影院幕布'}
                   </button>
                   <button
                     type="submit"

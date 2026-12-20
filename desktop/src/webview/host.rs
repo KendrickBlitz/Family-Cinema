@@ -289,6 +289,15 @@ unsafe extern "system" fn window_proc(
                 poll_voice_key();
                 return LRESULT(0);
             }
+            crate::sys::invites::WAKE if (100000..=999999).contains(&wparam.0) => {
+                crate::sys::invites::PENDING.store(wparam.0 as u32, std::sync::atomic::Ordering::Release);
+                if let Some(c) = CONTROLLER.with(|c| c.borrow().clone())
+                    && let Ok(view) = c.CoreWebView2()
+                {
+                    let _ = view.PostWebMessageAsJson(&HSTRING::from(r#"{"kind":"roomInvitation"}"#));
+                }
+                return LRESULT(0);
+            }
             WM_APP => {
                 if let Some(pump) = PUMP.with(|p| p.borrow().clone()) {
                     pump.drain();
@@ -466,13 +475,14 @@ fn redirect_media_request(
     Ok(())
 }
 
-fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions>>) -> Result<()> {
+fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions>>, vsr: Rc<RefCell<Option<super::vsr::Session>>>) -> Result<()> {
     unsafe {
         let mut token = 0;
         let nav_origin = origin.clone();
         view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(view) = sender {
+                    drop(vsr.borrow_mut().take());
                     capture.borrow_mut().navigating(&view);
                 }
                 if let Some(args) = args {
@@ -550,7 +560,8 @@ pub fn run(
     let view = unsafe { c.CoreWebView2()? };
     let sessions = Rc::new(RefCell::new(Sessions::default()));
     fullscreen(hwnd, &view)?;
-    navigation(&view, app.origin.clone(), sessions.clone())?;
+    let vsr = Rc::new(RefCell::new(None));
+    navigation(&view, app.origin.clone(), sessions.clone(), vsr.clone())?;
     intercept_media(&view, app.clone())?;
     let script = include_str!("../../resources/preload.js").replace(
         "__SYNCSTAGE_SETTINGS__",
@@ -588,7 +599,9 @@ pub fn run(
                         && (raw.len() <= 64 * 1024 || call.method == "savePlatformCookie")
                         && let Some(view) = sender
                     {
-                        if let Some(result) = capture.borrow_mut().handle(
+                        if matches!(call.method.as_str(), "vsrOpen" | "vsrFrame" | "vsrClose") {
+                            super::vsr::handle(&mut vsr.borrow_mut(), &view, &calls, &call);
+                        } else if let Some(result) = capture.borrow_mut().handle(
                             &view,
                             &calls,
                             &call.method,

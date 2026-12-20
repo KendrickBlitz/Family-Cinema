@@ -247,3 +247,40 @@ test('a legacy sender cannot restart forwarding after consent expires',async t=>
  B.forward('A',packet);
  assert.equal(frames.length,0);
 });
+
+test('video-only relay recovery requires a stable streak and ignores a retired stream',()=>{
+ const tree=new VideoTree('viewer',()=>{},()=>{});
+ tree.sync([{sid:'B',note:()=>true,forward:()=>true}],'A');
+ try{
+  tree.control('B','tree1:["ready","auto",["A"],2]',false);
+  tree.start(70,8e6);
+  tree.relayVideo('B');
+  const end=tree.cooldown.get('B').until;
+  for(const t of [end-11000,end-8000,end-2000,end,end+2000])tree.tryDirect('B',t,true);
+  assert(tree.usesServer('B'));
+  tree.tryDirect('B',end+4000,false);
+  for(const t of [end+6000,end+8000])tree.tryDirect('B',t,true);
+  assert(tree.usesServer('B'));
+  tree.tryDirect('B',end+10000,true);
+  assert(!tree.usesServer('B'));
+  tree.relayVideo('B');
+  assert.equal(tree.cooldown.get('B').strikes,1);
+  tree.stop(70);
+  assert.equal(tree.cooldown.size,0);
+ }finally{tree.sync([])}
+});
+
+test('video-only handover is available with default viewers and never grants forwarding',async()=>{
+ const sent=[];
+ const tree=new VideoTree('viewer',()=>{},()=>{});
+ tree.sync([{sid:'B',note:v=>{sent.push(v);return true},forward:()=>true}],'A');
+ try{
+  tree.control('B','tree1:["ready","viewer",["A"],2]',false);
+  tree.start(87,8e6);
+  assert.equal(tree.relayVideo('B'),true);
+  await tree.prepare(87,1,new Uint8Array(32));
+  assert(sent.some(s=>s.startsWith('tree1:["route",87,[],"root"')&&s.endsWith('true]')));
+  assert.equal(tree.feedsChildren('B'),false);
+  assert.equal(tree.topology(v=>v).parents.length,0);
+ }finally{tree.sync([])}
+});

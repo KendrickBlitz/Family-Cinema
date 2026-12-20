@@ -1,92 +1,152 @@
 import type { ScreenLight } from './screenLight';
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { seatLevels, seatLod } from './theaterSeats';
+import { theaterMaterials } from './theaterMaterials';
+import { screenFrame, vault } from './screenTransport';
+import { architecture, type HallLamp } from './theaterArchitecture';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { getSeatPosition3D } from '../types';
+import { getSeatPosition3D, seatBend } from '../types';
 import {
-  carpetSurface, ceilingSurface, hallNumberSurface, idleSurface, numberSurface, speakerSurface, wallSurface,
+  idleSurface, numberSurface, seatSurface, velvetSurface,
 } from './theaterSurfaces';
 
 const HALF_WIDTH = 7.4;
-const HALF_TURN = Math.PI / 2;
-const SEAT_COUNT = 21;
-
-function tint(geometry: THREE.BufferGeometry,
-  sample: (position: THREE.Vector3, normal: THREE.Vector3, color: THREE.Color) => void) {
-  const { position, normal } = geometry.attributes;
-  const p = new THREE.Vector3(), n = new THREE.Vector3(), color = new THREE.Color();
-  const colors = new THREE.BufferAttribute(new Float32Array(position.count * 3), 3);
-  for (let i = 0; i < position.count; i++) {
-    sample(p.fromBufferAttribute(position, i), n.fromBufferAttribute(normal, i), color);
-    colors.setXYZ(i, color.r, color.g, color.b);
-  }
-  geometry.setAttribute('color', colors);
-  return geometry;
+// One reversible clock. Late joiners start at the settled room state, and
+// changing direction never jumps between independent timers.
+export function createHouseFade(on:boolean){
+  const duration=1.8;
+  let time=on ? duration : 0;
+  const levels={aisle:0,rear:0,vault:0,ambient:0,settled:true,changed:false};
+  return {update(target:boolean,animate:boolean,elapsed:number){
+    const end=target ? duration : 0;
+    const last=time;
+    const step=Math.max(0,elapsed);
+    time=!animate ? end : target ? Math.min(end,time+step) : Math.max(0,time-step);
+    levels.changed=last!==time;
+    levels.settled=time===end;
+    levels.aisle=THREE.MathUtils.smoothstep(time,0,.4);
+    levels.rear=THREE.MathUtils.smoothstep(time,.2,.9);
+    levels.vault=THREE.MathUtils.smoothstep(time,.4,1.4);
+    levels.ambient=THREE.MathUtils.smoothstep(time,.6,duration);
+    return levels;
+  }};
+}
+// Keep the picking camera inside the rake, below the nearest roof rib.
+export const overviewEye = [5.72, 4.68, 6.78] as const;
+export const overviewTarget = [-1.25, 2.49, -4.4] as const;
+export function overviewFov(aspect:number){
+  // Leave a pickable section of the last row in narrower desktop windows.
+  return THREE.MathUtils.clamp(2*THREE.MathUtils.radToDeg(Math.atan(.88/aspect)),55,105);
 }
 
-// A single shared upholstered chair, including piping, plinth and armrests.
-// Vertex shading keeps the small edge highlights without a real-time shadow pass.
-function chairs(root: THREE.Group) {
-  const parts: THREE.BufferGeometry[] = [];
-  const trim = new THREE.Color('#d88a54'), rim = new THREE.Color('#718ee2');
-  const highlight = new THREE.Color();
-  function part(w: number, h: number, d: number, radius: number, x: number, y: number, z: number,
-    base: string, lean = 0, detail = 1) {
-    const shape = new RoundedBoxGeometry(w, h, d, detail, radius);
-    const paint = new THREE.Color(base);
-    tint(shape, (p, n, color) => {
-      const t = p.y / h + 0.5;
-      color.copy(paint).multiplyScalar((0.22 + t * 0.78) * (0.78 + n.y * 0.27 - n.x * 0.12));
-      if (n.y > 0) {
-        color.add(highlight.copy(trim).multiplyScalar(n.y * Math.max(0, -n.x + n.z * 0.3) * 0.34));
-        color.add(highlight.copy(rim).multiplyScalar(n.y * Math.max(0, -n.z + n.x * 0.32) * 0.38));
-      }
-    });
-    parts.push(shape.rotateX(lean).translate(x, y, z));
-  }
-  part(0.84, 0.21, 0.76, 0.05, 0, -0.195, 0.015, '#18141c');
-  part(0.91, 0.19, 0.78, 0.085, 0, -0.092, -0.046, '#812032');
-  part(0.977, 1.015, 0.298, 0.145, 0, 0.208, 0.356, '#741624', 0.085, 3);
-  part(0.912, 0.946, 0.187, 0.091, 0, 0.2, 0.426, '#601220', 0.085, 2);
-  part(0.839, 0.264, 0.137, 0.067, 0, 0.532, 0.241, '#8d1c2c', 0.085, 2);
-  for (const side of [-1, 1]) {
-    part(0.168, 0.447, 0.815, 0.048, side * 0.526, -0.074, -0.018, '#252431');
-    part(0.18, 0.08, 0.819, 0.036, side * 0.526, 0.151, -0.018, '#383342');
-  }
-  const body = new THREE.InstancedMesh(mergeGeometries(parts),
-    new THREE.MeshLambertMaterial({ vertexColors: true }), SEAT_COUNT);
+// Keep picking and rendering on exactly the same instances at every detail level.
+function chairs(root: THREE.Group, multisample: boolean) {
+  const levels = seatLevels();
+  const fabric = new THREE.MeshLambertMaterial({ vertexColors:true, map:seatSurface() });
   const transform = new THREE.Matrix4();
   const plates: THREE.BufferGeometry[] = [];
-  for (let i = 0; i < SEAT_COUNT; i++) {
-    const [x, y, z] = getSeatPosition3D(i + 1);
-    body.setMatrixAt(i, transform.makeTranslation(x, y, z));
-    const plate = new THREE.PlaneGeometry(0.247, 0.123);
-    const uv = plate.attributes.uv;
-    for (let k = 0; k < uv.count; k++) {
-      uv.setXY(k, (i % 7 + uv.getX(k)) / 7, (2 - Math.floor(i / 7) + uv.getY(k)) / 3);
+  const rows = [0,1,2].map(row=>{
+    const mesh = new THREE.InstancedMesh(levels[0], fabric, 7);
+    const center = new THREE.Vector3(...getSeatPosition3D(row*7+4));
+    for(let i=0;i<7;i++){
+      const [x,y,z] = getSeatPosition3D(row*7+i+1);
+      const yaw = Math.atan(2*seatBend*x);
+      mesh.setMatrixAt(i, transform.makeRotationY(yaw).setPosition(x,y,z));
+      // Fixed dye lots per seat, shared by all LODs and clients.
+      const dye=Math.sin((row*7+i+1)*2.39);
+      mesh.setColorAt(i,new THREE.Color(1+dye*.039,1+dye*.026,1+dye*.012));
+      const plate = new THREE.PlaneGeometry(.235,.104);
+      const uv = plate.attributes.uv;
+      for (let k=0;k<uv.count;k++)uv.setXY(k,(i+uv.getX(k))/7,(2-row+uv.getY(k))/3);
+      plates.push(plate.rotateX(.14).translate(0,.614,.539).applyMatrix4(transform));
     }
-    plates.push(plate.rotateX(0.085).translate(x, y + 0.49, z + 0.552));
-  }
-  const numbers = new THREE.MeshBasicMaterial({ map: numberSurface(), alphaTest: 0.5 });
-  root.add(body, new THREE.Mesh(mergeGeometries(plates), numbers));
-  return { seats: body, numbers };
+    root.add(mesh);
+    return {mesh,center,lod:0};
+  });
+  const meshes=rows.map(row=>row.mesh);
+  const numbers = new THREE.MeshBasicMaterial({ map: numberSurface(), alphaTest: multisample ? .25 : .5, alphaToCoverage: multisample });
+  const labels = new THREE.Mesh(mergeGeometries(plates), numbers);
+  labels.visible=false;
+  root.add(labels);
+  plates.forEach(g=>g.dispose());
+  return { fabric, numbers, labels, levels, meshes,
+    updateLod(eye:THREE.Vector3,low:boolean){
+      for(const row of rows){
+        const distance=Math.hypot(Math.max(0,Math.abs(eye.x)-4.05),eye.y-row.center.y,eye.z-row.center.z);
+        const lod=seatLod(distance,row.lod,low);
+        if(row.lod===lod)continue;
+        row.mesh.geometry=levels[lod];
+        row.mesh.boundingSphere=null;
+        row.lod=lod;
+      }
+    },
+    pickSeat(ray:THREE.Raycaster){
+      const [hit]=ray.intersectObjects(meshes,false);
+      // An oblique ray can graze a raised number without hitting the
+      // shell. Each merged plate keeps its two triangles in seat order.
+      if(labels.visible){
+        const [label]=ray.intersectObject(labels,false);
+        if(label && label.faceIndex!=null && (!hit || label.distance<hit.distance))
+          return 1+Math.floor(label.faceIndex/2);
+      }
+      if(hit?.instanceId!==undefined)return meshes.indexOf(hit.object as typeof meshes[number])*7+hit.instanceId+1;
+    },
+  };
 }
 
-function velvet() {
-  const cloth = new THREE.PlaneGeometry(1, 5.95, 144, 8);
-  const positions = cloth.attributes.position;
-  for (let i = 0; i < positions.count; i++) {
-    const x = positions.getX(i), y = positions.getY(i);
-    const phase = x * Math.PI * 24 + 0.08 * Math.sin(y * 1.3 + x * 10);
-    positions.setZ(i, 0.085 * Math.sin(phase) + 0.015 * Math.sin(phase * 2));
+// Two independently pleated panels. The cloth hangs from a fixed track;
+// a precomputed morph lets the hem follow it without rebuilding geometry.
+function velvet(direction: 1|-1) {
+  const height=screenFrame.height+.27;
+  // The two edges roll back on themselves. Each row gives distance
+  // in metres from the edge, return depth and the velvet's local shade.
+  const span=HALF_WIDTH+.032;
+  type Fold=[number,number,number];
+  const selvedge:Fold[]=[[.059,-.012,.26],[.009,-.012,.43],[0,-.007,.74],
+    [0,-.002,1.05],[.005,.003,1.34],[.017,.004,.95],[.044,.003,.91],
+    [.049,0,.43],[.056,0,1.12],[.073,0,1]];
+  const columns:Fold[]=[...selvedge];
+  for(let k=1;k<264;k++)columns.push([.073+(span-.146)*k/264,0,1]);
+  for(const [x,z,gain] of selvedge.slice().reverse())columns.push([span-x,z,gain]);
+  // Extra rings only at the weighted hem. The turned-under bottom follows
+  // the same fold and spring lag as its face, even on a sudden reversal.
+  const rows:Fold[]=Array.from({length:25},(_,j)=>[(height-.16)*(1-j/24)+.16,0,1]);
+  rows.push([.109,0,1],[.104,-.003,.49],[.098,.003,1.14],[.082,.006,1.04],
+    [.023,.009,.93],[.010,.007,1.15],[.002,0,.69],[0,-.009,.38],[.004,-.019,.26],[.067,-.019,.21]);
+  const cloth=new THREE.PlaneGeometry(1,height,columns.length-1,rows.length-1);
+  const {position:p,uv}=cloth.attributes;
+  const motion=new THREE.BufferAttribute(new Float32Array(3*p.count),3);
+  const colors=new THREE.BufferAttribute(new Float32Array(3*p.count),3);
+  const port=new THREE.Color('#381c2a'),tau=2*Math.PI;
+  for(let i=0;i<p.count;i++){
+    const col=i%columns.length;
+    const [x,edge,edging]=columns[direction===1?col:columns.length-1-col];
+    const [y,roll,band]=rows[Math.floor(i/columns.length)];
+    const u=x/span, drop=1-y/height, a=u*tau,b=drop*drop;
+    const weight=THREE.MathUtils.smoothstep(Math.min(u,1-u),.011,.045);
+    const settle=Math.exp(-y*2.9);
+    const wave=13*a+.71*Math.sin(3*a+direction)+.37*Math.sin(5*a)
+      +.32*Math.sin(1.8*drop+4*a)+.62*b*Math.sin(6*a+direction)
+      +.28*settle*Math.sin(4*a+direction);
+    const depth=.10+.018*Math.sin(5*a+direction)+.015*Math.cos(3*a+drop);
+    const fold=Math.sin(wave)+.19*Math.sin(2*wave+.9)+.065*Math.cos(3*wave);
+    const z=weight*depth*((.76+.24*drop)*fold+.115*(1-drop)*Math.sin(2*wave));
+    const gather=weight*settle*(.011*Math.sin(5*a)+.008*fold);
+    p.setXYZ(i,direction*(u-.5),y-height/2+.012*drop+gather,
+      edge+roll+Math.max(-.146,z));
+    uv.setXY(i,direction===1?u:1-u,1-drop);
+    motion.setXYZ(i,direction*u*b,weight*.035*b*Math.sin(3*a),weight*.115*b*Math.cos(wave));
+    const crest=.5+.5*Math.sin(wave);
+    const facing=.5+.5*Math.cos(wave-.29);
+    const wash=1+1.43*Math.exp(-(((drop-.145)/.185)**2));
+    const sheen=(.28+crest*1.25+facing**5*.84)*wash*(.72+.28*weight)*edging*band;
+    colors.setXYZ(i,port.r*sheen,port.g*sheen,port.b*sheen);
   }
+  cloth.setAttribute('color',colors);
   cloth.computeVertexNormals();
-  const red = new THREE.Color('#771320');
-  return tint(cloth, (p, n, c) => {
-    const depth = 0.5 + p.z * 5;
-    const falloff = 1 - 0.8 * (p.y / 3) ** 2;
-    c.copy(red).multiplyScalar((0.19 + depth * 0.64 + n.x * 0.105) * falloff);
-  });
+  cloth.morphTargetsRelative=true;
+  cloth.morphAttributes.position=[motion];
+  return cloth;
 }
 
 function standbyMaterial() {
@@ -117,7 +177,7 @@ function standbyMaterial() {
   });
 }
 
-export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLight) {
+export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLight, multisample = false, lamps?: HallLamp[]) {
   const root = new THREE.Group();
   scene.add(root);
   const plane = (w: number, h: number, mat: THREE.Material, x: number, y: number, z: number,
@@ -138,69 +198,79 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
     return mesh.material;
   };
 
-  const wall = new THREE.MeshLambertMaterial({ map: wallSurface() });
-  const ceiling = new THREE.MeshBasicMaterial({ map: ceilingSurface() });
-  const surround = new THREE.MeshBasicMaterial({ map: speakerSurface() });
-  const hallNumber = new THREE.MeshBasicMaterial({ map: hallNumberSurface(), transparent: true, depthWrite: false });
-  for (const side of [-1, 1]) {
-    plane(15.7, 6.84, wall, side * HALF_WIDTH, 3.12, -1.35, -side * HALF_TURN);
-    plane(1.22, 1.22, hallNumber, side * 7.39, 3.22, 2.575, -side * HALF_TURN);
-    // Only the side surrounds have visible cabinets. Audio positions are independent of scenery.
-    plane(0.58, 1.015, surround, side * 7.38, 3.06, 0.2, -side * HALF_TURN);
-  }
-  plane(14.8, 6.84, wall, 0, 3.12, 6.5, Math.PI);
-  plane(14.8, 15.7, ceiling, 0, 6.54, -1.35, 0, HALF_TURN);
-  box(14.8, 6.84, 0.1, '#10101a', 0, 3.12, -9.16);
-  box(14.8, 0.046, 0.08, '#ffc282', 0, 6.503, -9.04, 0.008);
+  const hall = architecture(root,lightField,lamps);
+  box(14.8,vault.frontHeight,.1,'#080a0f',0,vault.base+vault.frontHeight/2,-9.16);
   const backing = new THREE.MeshBasicMaterial({ color: 0 });
   lightField.bind(backing, 'border');
-  plane(12.8, 6.56, backing, 0, 3.05, -8.82).renderOrder = 1;
-  lightField.bind(box(14.8, 0.412, 1.04, '#10121a', 0, -0.056, -8.68), 'stage');
-  box(14.78, 0.038, 0.1, '#efaa70', 0, -0.281, -8.23, 0.012);
+  const mask=plane(2*vault.frontHalf,vault.frontHeight,backing,0,vault.base+vault.frontHeight/2,screenFrame.z-.02);
+  mask.renderOrder=1;
+  mask.userData.bakeMask=true;
+  lightField.bind(box(14.8, .49, .36, '#090b11', 0, -.117, -8.62), 'stage');
 
-  const floor = new THREE.MeshLambertMaterial({ map: carpetSurface(false) });
-  const carpet = new THREE.MeshLambertMaterial({ map: carpetSurface(true) });
-  plane(14.8, 5.5, floor, 0, -0.3, -5.625, 0, -HALF_TURN);
-  for (let row = 0; row < 3; row++) {
-    const [, y, z] = getSeatPosition3D(row * 7 + 1);
-    plane(14.8, 2.15, carpet, 0, y - 0.3, z, 0, -HALF_TURN);
-    if (row > 0) lightField.bind(box(14.8, 0.58, 2.15, '#15121c', 0, y - 0.591, z), 'step');
-  }
-  lightField.bind(box(14.8, 1.16, 2.93, '#191721', 0, 0.28, 5.04), 'step');
-
-  const { seats, numbers } = chairs(root);
-  const left = new THREE.Mesh(velvet(), new THREE.MeshLambertMaterial({ vertexColors: true }));
-  const right = left.clone();
+  const seating = chairs(root,multisample);
+  lightField.setSeats?.(seating.levels[0],seating.meshes);
+  const { numbers, fabric } = seating;
+  const drape = new THREE.MeshLambertMaterial({map:velvetSurface(),vertexColors:true});
+  const left = new THREE.Mesh(velvet(1),drape);
+  const right = new THREE.Mesh(velvet(-1),drape);
   root.add(left, right);
-  lightField.bind(wall, 'wall');
-  lightField.bind(surround, 'wall');
-  lightField.bind(hallNumber, 'wall');
-  lightField.bind(ceiling, 'ceiling');
-  lightField.bind(floor, 'floor');
-  lightField.bind(carpet, 'tier');
-  lightField.bind(seats.material, 'seat');
+  lightField.bind(fabric, 'seat');
   lightField.bind(numbers, 'plate');
   lightField.bind(left.material, 'curtain');
+  const finishes=theaterMaterials(root,fabric,drape);
+  const surfaces = [...hall.maps,numbers.map!,fabric.map!,drape.map!];
+  const originalLevels = surfaces.map(map=>map.anisotropy);
+  let currentLevel = 0;
   const idle = standbyMaterial();
-  let opening = 0.45;
+  let opening=.45, speed=0, rest=false;
+  function moveCurtain(open:boolean,dt:number){
+    const end=Number(open);
+    if(rest && opening===end)return;
+    // Exact critically damped response to a new target. Carry velocity
+    // through a reversal; a long background frame can settle in one step.
+    const rate=6.3, offset=opening-end, kick=speed+rate*offset;
+    const decay=Math.exp(-rate*dt);
+    opening=end+(offset+kick*dt)*decay;
+    speed=(speed-rate*kick*dt)*decay;
+    rest=Math.abs(opening-end)<.0001 && Math.abs(speed)<.001;
+    if(rest){opening=end; speed=0;}
+    const width=THREE.MathUtils.lerp(HALF_WIDTH+.032,.56,opening);
+    const lag=THREE.MathUtils.clamp(.045*speed,-.13,.13);
+    left.scale.x=right.scale.x=width;
+    left.scale.z=right.scale.z=1-.62*opening;
+    left.position.set(-HALF_WIDTH+width/2,screenFrame.y+.032,-8.56);
+    right.position.set(-left.position.x,left.position.y,-8.577);
+    left.morphTargetInfluences![0]=right.morphTargetInfluences![0]=lag;
+    // Cull only when both leading edges are behind the pocket returns.
+    left.visible=right.visible=width*(1+Math.max(0,lag))>1.21;
+  }
 
   return {
-    seats, idle,
-    update(open: boolean, light: number, projection: number, dt: number, now: number) {
-      opening = THREE.MathUtils.damp(opening, open ? 1 : 0, 4.2, dt);
-      const width = HALF_WIDTH + 0.005 - opening * 4.905;
-      left.scale.x = right.scale.x = width;
-      left.position.set(-HALF_WIDTH + width / 2, 3.14, -8.56);
-      right.position.set(-left.position.x, 3.14, -8.56);
+    pickSeat: seating.pickSeat, updateLod: seating.updateLod, idle,
+    setMaterials: finishes.setMaterials,
+    get materialRevision(){return finishes.revision;},
+    get curtainStable(){return rest},
+    setFiltering(level:number){
+      if(currentLevel===level)return;
+      currentLevel=level;
+      finishes.setFiltering(level);
+      surfaces.forEach((map,i)=>{
+        const next=level || originalLevels[i];
+        if(map.anisotropy!==next){
+          map.anisotropy=next;
+          map.needsUpdate=true;
+        }
+      });
+    },
+    update(open: boolean, light: number, projection: number, dt: number, now: number, picking = false,
+      zones?:{aisle:number,rear:number,vault:number}) {
+      moveCurtain(open,dt);
       const standby = 1 - projection;
       const blackout = projection * (1 - light);
-      wall.color.setScalar(THREE.MathUtils.lerp(0.36 * standby, 2.58, light));
-      ceiling.color.setScalar(THREE.MathUtils.lerp(0.018 * standby, 2, light));
-      hallNumber.color.setScalar(THREE.MathUtils.lerp(0.055 * standby, 1, light));
-      numbers.color.setScalar(THREE.MathUtils.lerp(0.1 - 0.094 * projection, 1, light));
-      surround.color.setScalar(THREE.MathUtils.lerp(0.13 * standby, 1, light));
-      floor.color.setScalar(1 - .95 * blackout);
-      left.material.color.setScalar(1 - 0.18 * blackout);
+      hall.update(light,projection,zones);
+      seating.labels.visible=picking;
+      numbers.color.setScalar(THREE.MathUtils.lerp(.55,1,light));
+      drape.color.setScalar((1 - .2 * opening) * (1 - .44 * blackout));
       for (const { color, lit, dim } of trim) {
         color.copy(lit).multiplyScalar(THREE.MathUtils.lerp(dim * standby, 1, light));
       }
@@ -208,6 +278,7 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
     },
     dispose() {
       scene.remove(root);
+      finishes.dispose();
       const materials = new Set<THREE.MeshBasicMaterial | THREE.MeshLambertMaterial | THREE.ShaderMaterial>();
       const geometries = new Set<THREE.BufferGeometry>();
       root.traverse(node => {
@@ -215,7 +286,8 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
         geometries.add(node.geometry);
         materials.add(node.material);
       });
-      seats.dispose();
+      seating.meshes.forEach(mesh=>mesh.dispose());
+      seating.levels.forEach(g=>geometries.add(g));
       geometries.forEach(geo => geo.dispose());
       materials.forEach(mat => { if ('map' in mat) mat.map?.dispose(); mat.dispose(); });
       idle.uniforms.poster.value.dispose();

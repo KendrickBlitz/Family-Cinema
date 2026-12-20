@@ -5,11 +5,12 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { registerHooks } from 'node:module';
 import { setImmediate as drain } from 'node:timers/promises';
+import { nackTopic,patchTopic } from '../src/utils/screenRepair.ts';
 import { RoomEvent, Track } from 'livekit-client';
 import { decryptJsonPayload, encryptJsonPayload } from '../src/utils/e2eeCrypto.ts';
 
 const resolver = registerHooks({resolve(name,context,next) {
-  return next(['./e2eeCrypto','./pairMedia','./videoTree','./screenPlayout','./screenRecovery'].includes(name) ? name+'.ts' : name,context);
+  return next(['./e2eeCrypto','./pairMedia','./videoTree','./screenPlayout','./screenRepair','./screenRecovery'].includes(name) ? name+'.ts' : name,context);
 },load(url,context,next) {
   if (!url.endsWith('/webcodecsScreen.ts')) return next(url,context);
   const source=ts.transpileModule(readFileSync(new URL(url),'utf8'),{
@@ -21,7 +22,7 @@ const {PairMedia,publishMedia,unpublishMedia} = await import('../src/utils/pairM
 const {publishFrame, receiveScreen, endStream, VIDEO_TOPIC} = await import('../src/utils/webcodecsScreen.ts');
 resolver.deregister();
 
-function setup(t,syncPlayout=false) {
+function setup(t,syncPlayout=false,enabled=true) {
   const calls=[], signals=[], paths=[], room=new EventEmitter();
   const peer={identity:'b',sid:'remoteSession',trackPublications:new Map()};
   room.state='connected';
@@ -44,7 +45,7 @@ function setup(t,syncPlayout=false) {
   };
   const pair=new PairMedia(room,'passphrase','example.invalid',{
     syncPlayout,path:v=>paths.push(v),receive:()=>{},speakers:()=>{},localSpeaking:()=>false,error:assert.fail,allowScreen:()=>false,
-  });
+  },enabled);
   t.after(()=>{pair.dispose();delete globalThis.window});
   const join=(who=peer)=>{
     room.remoteParticipants.set(who.identity,who);
@@ -405,4 +406,206 @@ test('inactive direct and SFU viewers are skipped independently, a forwarding br
   pair.tree={feedsChildren:id=>id===peer.sid,usesServer:()=>false,sync(){}};
   assert.deepEqual(pair.sendFrame(p),[]);
   assert.deepEqual(sent,[p]);
+});
+
+
+test('one spike, missing stats and an equally slow relay do not switch a healthy pair',t=>{
+  const {pair,join}=setup(t);
+  join();
+  const link=pair.links.get('b');
+  link.path='direct';
+  const sample=(rtt,loss=0,server=8)=>pair.observeRoutes({b:{rtt,loss}},server);
+  sample(440);sample(450);pair.observeRoutes({});
+  sample(400);sample(390);sample(390,0,300);sample(15);
+  assert.equal(link.path,'direct');
+  sample(8,18);sample(8,17);
+  assert.equal(link.path,'direct');
+  sample(8,18);
+  assert.equal(link.path,'relay');
+});
+
+test('a timed out probe keeps the relay live and backs off without republishing',async t=>{
+  const {pair,join,publish,calls,timers,peer}=setup(t);
+  join();
+  const link=pair.links.get('b');
+  link.compatible=true;
+  link.path='direct';
+  for(let n=0;n<3;n++)pair.observeRoutes({b:{rtt:440}},4);
+  await publish();
+  assert.equal(link.path,'relay');
+  assert.equal(timers.get(link.retryTimer).ms,9000);
+  link.beginProbe(1);
+  link.retryTimer=undefined;
+  assert.equal(pair.isRelay(peer),true);
+  assert.equal(timers.get(link.deadline).ms,8500);
+  timers.get(link.deadline).fn();
+  await drain();
+  assert.equal(timers.get(link.retryTimer).ms,18000);
+  const stale=await encryptJsonPayload('passphrase',{type:'relay',from:peer.sid,to:'localSession',round:0,recover:false});
+  link.signal(new TextEncoder().encode(stale),peer);
+  await link.receiving;
+  assert.equal(link.compatible,true);
+  assert.deepEqual(calls,[['publish','mic',Track.Source.Microphone]]);
+  const retry=timers.get(link.retryTimer);
+  link.dispose();
+  retry.fn();
+  assert.equal(link.probing,false);
+});
+
+test('a relay probe must verify both endpoints and stable media before direct activation',async t=>{
+  const {pair,join,publish,calls,peer,mic}=setup(t);
+  const channels=[],sent=[];
+  globalThis.RTCRtpReceiver={getCapabilities:()=>({codecs:[]})};
+  globalThis.RTCPeerConnection=class {
+    signalingState='stable';
+    createDataChannel(){
+      const channel={readyState:'open',send:s=>sent.push(s)};
+      channels.push(channel);return channel;
+    }
+    close(){}
+  };
+  t.after(()=>{delete globalThis.RTCRtpReceiver;delete globalThis.RTCPeerConnection});
+  join();
+  const link=pair.links.get('b');
+  link.compatible=true;
+  link.fallback();
+  await publish();
+  link.beginProbe(1);
+  link.createConnection(false);
+  const sender={replaceTrack:async track=>{sender.track=track},getParameters:()=>({encodings:[]})};
+  link.slots=[{sender},{sender:{}},{sender:{}}].map(t=>({...t,currentDirection:'sendrecv'}));
+  const [control]=channels;
+  const message=data=>control.onmessage({data});
+  message('0');
+  for(let i=1;i<=3;i++){
+    link.tick();
+    message('route:pong:'+link.ping);
+    assert.equal(pair.isRelay(peer),true);
+  }
+  await drain();
+  assert.ok(sent.includes('route:ready'));
+  assert.equal(sender.track,mic);
+  assert.equal(pair.isRelay(peer),true);
+  message('route:ready');
+  await drain();
+  assert.equal(pair.path,'direct');
+  assert.deepEqual(calls,[['publish','mic',Track.Source.Microphone],['unpublish','mic',false]]);
+});
+
+test('private rooms ignore wakeups, peer invitations and recovery messages',async t=>{
+  const {pair,join,timers,peer}=setup(t,false,false);
+  join();
+  const link=pair.links.get('b');
+  link.recheck();
+  for(const type of ['hello','probe','wake']){
+    const msg=await encryptJsonPayload('passphrase',{from:peer.sid,to:'localSession',type,recover:true,round:type==='probe'?1:0,sdp:'unused'});
+    link.signal(new TextEncoder().encode(msg),peer);
+  }
+  await link.receiving;
+  assert.equal(timers.size,0);
+  assert.equal(link.path,'relay');
+  assert.equal(link.pc,undefined);
+  assert.deepEqual(pair.recovery(),{});
+});
+
+test('interface change refreshes Internet ICE once and leaves active LAN tracks alone',async t=>{
+  const {pair,join,timers}=setup(t);
+  join();
+  const link=pair.links.get('b');
+  link.compatible=true;
+  link.path='direct';
+  const offers=[];
+  link.pc={signalingState:'stable',createOffer(opts){offers.push(opts);return new Promise(()=>{})},close(){}};
+  pair.observeRoutes({b:{kind:'lan',rtt:4}});
+  link.recheck();
+  assert.equal(offers.length,0);
+  pair.observeRoutes({b:{kind:'nat',rtt:55}});
+  link.recheck();link.recheck();
+  assert.deepEqual(offers,[{iceRestart:true}]);
+  timers.get(link.refreshTimer).fn();
+  assert.equal(link.path,'direct');
+});
+
+
+test('a late modern hello enables one retry, while a legacy peer stays on the original fallback',async t=>{
+  const {pair,join,peer,timers}=setup(t);
+  join();
+  const link=pair.links.get('b');
+  link.fallback();
+  const send=async data=>{
+    const msg=await encryptJsonPayload('passphrase',{from:peer.sid,to:'localSession',...data});
+    link.signal(new TextEncoder().encode(msg),peer);
+    await link.receiving;
+  };
+  await send({type:'relay'});
+  link.recheck();
+  assert.equal(link.retryTimer,undefined);
+  await send({type:'hello',recover:true});
+  const timer=link.retryTimer;
+  assert.equal(timers.get(timer).ms,9000);
+  await send({type:'hello',recover:true});
+  assert.equal(link.retryTimer,timer);
+  link.recheck();
+  const early=link.retryTimer;
+  assert.equal(timers.get(early).ms,4000);
+  await send({type:'wake',recover:true});
+  assert.equal(link.retryTimer,early);
+  assert.equal(link.path,'relay');
+});
+
+test('the answering side never initiates a second probe on reconnect',async t=>{
+  const {pair,room,peer,join,signals}=setup(t);
+  const published=Promise.withResolvers();
+  room.localParticipant.publishData=async packet=>{
+    signals.push({packet});
+    if(signals.length===2)published.resolve();
+  };
+  room.localParticipant.identity='z';
+  join();
+  const link=pair.links.get(peer.identity);
+  link.compatible=true;
+  link.fallback();
+  link.recheck();
+  assert.equal(link.retryTimer,undefined);
+  assert.equal(link.probing,false);
+  assert.equal(link.path,'relay');
+  await published.promise;
+  const messages=await Promise.all(signals.map(s=>decryptJsonPayload('passphrase',new TextDecoder().decode(s.packet))));
+  assert(messages.some(m=>m.type==='wake'));
+  assert(!messages.some(m=>m.type==='probe'));
+});
+
+
+test('a repair is unicast, byte-identical and unavailable after opting out, leaving or stopping',async t=>{
+  const {room,pair,signals,peer,join}=setup(t,true);
+  join();
+  const sent=[];
+  const link=pair.links.get('b');
+  link.path='direct';
+  link.repair=true;
+  link.frames={readyState:'open',bufferedAmount:0,send:packet=>sent.push(packet)};
+  pair.reconcile();
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt']);
+  const frame={bytes:new Uint8Array(22000),frameId:19,width:1920,height:1080,timestampUs:1234,keyframe:false};
+  const push=async id=>publishFrame(room,71,'av1',{...frame,frameId:id},key,()=>true,true);
+  const ask=(id,who=peer)=>room.emit(RoomEvent.DataReceived,new Uint8Array([0,0,0,71,0,0,0,id,1]),who,undefined,nackTopic);
+  const patched=()=>signals.filter(s=>s.opts.topic===patchTopic);
+  await push(19);
+  assert.equal(patched().length,0);
+  ask(19,{...peer,sid:'different'});
+  assert.equal(patched().length,0);
+  ask(19);ask(19);
+  assert.equal(patched().length,1);
+  assert.equal(patched()[0].packet,sent[1]);
+  assert.deepEqual(patched()[0].opts,{topic:patchTopic,reliable:true,destinationIdentities:['b']});
+  await push(20);
+  pair.setInterest(peer,false,true);
+  ask(20);
+  await push(21);
+  pair.setInterest(peer,true,true);
+  ask(21);
+  await push(22);
+  await endStream(room,71);
+  ask(22);
+  assert.equal(patched().length,1);
 });

@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { randomBytes, randomInt } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
@@ -46,8 +47,17 @@ async function admit(room: Room, session: ApprovedSession, media?: Media) {
     livekitToken: media ? await media.token(room.mediaId,session) : '', livekitUrl: media?.url || '' };
 }
 
-export async function createCoordinator({ graceMs = 60000, webRoot = '', limit = 64, access = '', capacity = TOTAL_THEATER_SEATS, media = undefined as Media | undefined } = {}) {
+export async function createCoordinator({ graceMs = 60000, webRoot = '', limit = 64, access = '', deviceDb = '', capacity = TOTAL_THEATER_SEATS, media = undefined as Media | undefined } = {}) {
+  if (deviceDb && !access) throw Error('Device authorization requires a protected coordinator');
+  const devices = deviceDb ? new (await import('./deviceAccess.js')).DeviceAccess(deviceDb) : null;
   const rooms = new Map<string,Room>();
+  let previousLoad = performance.eventLoopUtilization();
+  let busy = 0;
+  const loadTimer = setInterval(() => {
+    const current = performance.eventLoopUtilization();
+    busy = Math.round(100 * performance.eventLoopUtilization(current, previousLoad).utilization);
+    previousLoad = current;
+  }, 5000).unref();
   const app = Fastify({ bodyLimit: 4096 });
   const allowed = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/;
   await app.register(cors, { origin: allowed });
@@ -64,8 +74,14 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
   const lobby = io.of('/lobby');
   const members = (room: Room) => io.to(room.code).emit('room:members',room.state.getSnapshot().members);
   const state = (room: Room) => io.to(room.code).emit('room:state',room.state.getSnapshot());
+  const publicKey = (value:unknown) => typeof value==='string' && /^B[A-Za-z0-9+/]{86}=$/.test(value);
+  function numberJoin(room:Room) {
+    return !!room.host.activeSocketId && io.sockets.sockets.get(room.host.activeSocketId)?.handshake.auth?.numberJoin === 1;
+  }
   function knocks(room: Room) {
-    if (room.host.activeSocketId) io.to(room.host.activeSocketId).emit('host:knock_list', {knocks: room.state.listKnocks()});
+    if (room.host.activeSocketId) io.to(room.host.activeSocketId).emit('host:knock_list', {knocks: room.state.listKnocks().map(item=>({
+      ...item, joinKey:lobby.sockets.get(item.lobbySocketId)?.data.joinKey
+    }))});
   }
   function closeRoom(room: Room) {
     if (rooms.get(room.code) !== room) return;
@@ -93,9 +109,11 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
       }
     }
   }, Math.min(5000, graceMs)).unref();
+  app.addHook('onClose', async () => { devices?.close(); });
   app.addHook('preClose', async () => {
     clearInterval(timer);
     for (const room of rooms.values()) closeRoom(room);
+    clearInterval(loadTimer);
     io.engine.close();
   });
 
@@ -114,13 +132,19 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     }
     return reply.code(403).send();
   });
-  app.get('/api/health', async () => ({status:'ok',service:'SyncStage-3D',experiment:'coordination',media:!!media}));
+  app.get('/api/health', async () => ({status:'ok',service:'SyncStage-3D',experiment:'coordination',media:!!media,deviceAuth:!!devices}));
   app.get('/api/sounds', async () => ({sounds:[]}));
-  app.post<{Body: {access?: string; nickname: string; avatar?: Partial<FanAvatar>; keyCheck: string}}>('/api/rooms', async (request, reply) => {
-    if (access && request.body?.access !== access) return reply.code(403).send({error:'实验开房码不正确'});
+  app.post<{Body: {device?:string; invitation?:string; access?: string; nickname: string; avatar?: Partial<FanAvatar>; keyCheck: string}}>('/api/rooms', async (request, reply) => {
+    const usingDevice = request.body?.device !== undefined;
+    if (usingDevice && !devices) return reply.code(403).send({error:'此节点未开启设备授权。',reason:'unsupported'});
+    if (!usingDevice && access && request.body?.access !== access) return reply.code(403).send({error:'实验开房码不正确'});
     const nick = str(request.body?.nickname, 24);
     if (!nick || !cipher(request.body?.keyCheck, 512)) return reply.code(400).send({error:'请检查昵称和加密暗语'});
     if (rooms.size >= limit) return reply.code(429).send({error:'实验房间已满，请稍后再试'});
+    if (usingDevice && !devices!.allow(request.body.device, request.body.invitation)) {
+      return reply.code(403).send({reason:'authorization',error:request.body.invitation
+        ? '邀请码无效、已使用或已过期，请联系管理员。' : '这台设备的授权已失效，请使用新邀请码。'});
+    }
     let code: string;
     do { code = String(randomInt(100000,1000000)); } while (rooms.has(code));
     const state = new TheaterRoomStore({deployMode:'cloud',e2eeRequired:true,reconnectGraceSec:graceMs/1000});
@@ -139,12 +163,20 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
       return;
     }
     socket.join(room.code);
-    socket.emit('lobby:status',{hostOnline:room.state.hasOnlineHost(), keyCheck:room.keyCheck});
+    socket.emit('lobby:status',{hostOnline:room.state.hasOnlineHost(), keyCheck:room.keyCheck,
+      numberJoin:numberJoin(room), host:room.host.nickname, count:room.sessions.size, capacity});
     socket.once('lobby:knock', p => {
       const nickname = str(p?.nickname,24);
       if (!nickname || room.state.listKnocks().length >= 32) {
         socket.emit('lobby:error',{message:'请填写昵称或稍后重试'});
         return;
+      }
+      if (p.joinKey !== undefined) {
+        if (!numberJoin(room) || !publicKey(p.joinKey)) {
+          socket.emit('lobby:error',{message:'房主暂不支持房间号加入，请使用完整邀请链接。'});
+          return;
+        }
+        socket.data.joinKey = p.joinKey;
       }
       room.state.enqueueKnock({lobbySocketId:socket.id, nickname, avatar:avatar(p.avatar),
         note:str(p.note,50),ipMasked:'实验房间',isLan:false});
@@ -181,6 +213,19 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
       next();
     });
     socket.join(room.code);
+    // Approved members only. No echo, broadcast, or public speed-test endpoint.
+    let nextInfo = 0, nextUpload = 0;
+    socket.on('network:status', ack => {
+      if (typeof ack !== 'function' || Date.now() < nextInfo) return;
+      nextInfo = Date.now() + 3000;
+      ack({busy, occupancy: Math.min(100, Math.round(100 * rooms.size / limit)), probe: 131072});
+    });
+    socket.on('network:upload', (payload, ack) => {
+      if (typeof ack !== 'function') return;
+      if (Date.now() < nextUpload || !Buffer.isBuffer(payload) || payload.length !== 131072) return ack(false);
+      nextUpload = Date.now() + 60000;
+      ack(true);
+    });
     socket.emit('room:state',store.getSnapshot());
     members(room);
     if (host) {
@@ -198,9 +243,22 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
       if (p.approved !== true || full) {
         guest.emit('lobby:rejected',{reason:full?'座位已满':'房主未批准入场'});
       } else {
+        const sealed = guest.data.joinKey ? p.sealed : undefined;
+        if (guest.data.joinKey && (!publicKey(sealed?.host) ||
+            typeof sealed.iv!=='string' || !/^[A-Za-z0-9+/]{16}$/.test(sealed.iv) ||
+            typeof sealed.payload!=='string' || !/^[A-Za-z0-9+/]{24,768}={0,2}$/.test(sealed.payload))) {
+          guest.emit('lobby:error',{message:'加密邀请已失效，请重新敲门。'});
+          guest.disconnect();
+          return;
+        }
         const viewer = store.createApprovedSession({nickname:knock.nickname, avatar:knock.avatar,
           role:'viewer', canScreenShare:!!media && p.canScreenShare === true, isLan:false});
-        try { guest.emit('lobby:approved',await admit(room,viewer,media)); }
+        try {
+          const ticket = await admit(room,viewer,media);
+          guest.emit('lobby:approved',sealed ? {...ticket,sealed:{
+            host:sealed.host,iv:sealed.iv,payload:sealed.payload
+          }} : ticket);
+        }
         catch { remove(viewer); guest.emit('lobby:error',{message:'媒体授权失败'}); }
       }
       guest.disconnect();
@@ -331,7 +389,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const media = env.LAB_LIVEKIT_URL ? labMedia(env.LAB_LIVEKIT_URL,env.LIVEKIT_INTERNAL_HOST || '',
     env.LIVEKIT_API_KEY || '',env.LIVEKIT_API_SECRET || '') : undefined;
   const app = await createCoordinator({media,webRoot:process.env.SYNCSTAGE_LAB_WEB_ROOT,access,
-    limit:access ? 4 : 64, capacity:access ? (env.LAB_ROOM_CAPACITY === '7' ? 7 : 6) : TOTAL_THEATER_SEATS});
+    deviceDb:env.LAB_DEVICE_DB, limit:access ? 4 : 64, capacity:access ? (env.LAB_ROOM_CAPACITY === '7' ? 7 : 6) : TOTAL_THEATER_SEATS});
   const address = await app.listen({host,port: Number(process.env.PORT || 3407)});
   console.log('SyncStage room lab',address);
 }

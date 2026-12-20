@@ -1,6 +1,8 @@
 mod livekit_api;
 mod nas_library;
 mod room_store;
+#[cfg(test)]
+mod route_tests;
 mod socket_events;
 mod soundboard;
 mod turn_signal;

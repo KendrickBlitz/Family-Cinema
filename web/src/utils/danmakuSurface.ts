@@ -51,8 +51,9 @@ function createPage() {
     const i = count++ * 4;
     const u = (1+left-x)/WIDTH, v = (top-y)/HEIGHT;
     const u2 = (1+right-x)/WIDTH, v2 = (end-y)/HEIGHT;
-    const x1 = (left/DM_WIDTH - 0.5)*9.6, x2 = (right/DM_WIDTH - 0.5)*9.6;
-    const y1 = (0.5 - top/DM_HEIGHT)*5.4, y2 = (0.5 - end/DM_HEIGHT)*5.4;
+    // Unit-width canvas. The stage scales the whole group to the active image.
+    const x1 = left/DM_WIDTH - .5, x2 = right/DM_WIDTH - .5;
+    const y1 = (DM_HEIGHT*.5-top)/DM_WIDTH, y2 = (DM_HEIGHT*.5-end)/DM_WIDTH;
     position.setXYZ(i,x1,y1,0).setXYZ(i+1,x2,y1,0).setXYZ(i+2,x1,y2,0).setXYZ(i+3,x2,y2,0);
     uv.setXYZ(i,u,v,layer).setXYZ(i+1,u2,v,layer).setXYZ(i+2,u,v2,layer).setXYZ(i+3,u2,v2,layer);
   }
@@ -81,7 +82,6 @@ type Tile = { page: Page; slot: number; used: number };
 
 export function createDanmakuSurface() {
   const group = new THREE.Group();
-  group.position.set(0,3.05,-8.77);
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = HEIGHT;

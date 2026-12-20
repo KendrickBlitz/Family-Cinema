@@ -282,7 +282,16 @@
     await log('PASS secure origin, bridge, synchronous rule, HLS, CORS, Range');
   }
 
+  async function classicLobby() {
+    await until(() => document.querySelector('.lobby-home'), 'lobby');
+    if (document.querySelector('[data-room-lab]')) {
+      document.querySelector('.smart-modes button').click();
+      await until(() => document.querySelector('.lobby-task-switch'), 'classic lobby');
+    }
+  }
+
   async function join() {
+    await classicLobby();
     (await until(() => button('创建房间'), 'lobby')).click();
     document.querySelector('.lobby-choices label:last-child input').click();
     const form = await until(() => document.querySelector('form[aria-label="创建房间"] #lobby-address')?.form, 'Cloud host form');
@@ -322,6 +331,7 @@
   }
 
   async function testLobbyControls() {
+    await classicLobby();
     const host = await until(() => document.querySelector('form[aria-label="创建房间"]'), 'Default host form');
     check(host.querySelectorAll('button[type="submit"]').length === 1 && !host.querySelector('#lobby-address'),
       'Local create has one main action and no server address field');

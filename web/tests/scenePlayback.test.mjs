@@ -67,7 +67,7 @@ test('moving comments only update vertices, with clipping, size invalidation and
   for (let n=0;n<100;n++) surface.draw([{...line,x:-n*300,width:100000}],layout);
   assert.equal(surface.group.children.length,1);
   assert(mesh.geometry.drawRange.count<=36);
-  for(const x of mesh.geometry.attributes.position.array) assert(Math.abs(x)<=4.801);
+  for(const x of mesh.geometry.attributes.position.array) assert(Math.abs(x)<=.5001);
   surface.dispose();
   assert.equal(surface.group.children.length,0);
 });

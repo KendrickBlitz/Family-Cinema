@@ -561,7 +561,7 @@ export default function App() {
     const endpoint = auth.roomCode ? new URL(auth.serverUrl) : null;
     const sock = io(endpoint?.origin || auth.serverUrl, {
       ...(endpoint && {path:endpoint.pathname.replace(/\/$/,'')+'/socket.io'}),
-      auth: { token: auth.token, roomCode: auth.roomCode },
+      auth: { token: auth.token, roomCode: auth.roomCode, numberJoin: auth.roomCode ? 1 : undefined },
       transports: ['websocket', 'polling'],
     });
     setSocket(sock);
@@ -1168,6 +1168,10 @@ export default function App() {
         watch={voice.watching}
         viewers={voice.audience}
         relayStatus={voice.treeStatus}
+        memberPaths={voice.memberPaths}
+        preferDirect={auth.preferDirect}
+        sampleNetwork={voice.sampleNetwork}
+        mediaPath={voice.mediaPath}
         roomCode={auth.roomCode}
         noMedia={!!auth.roomCode && !auth.livekitUrl}
         serverUrl={auth.serverUrl}
@@ -1266,6 +1270,7 @@ export default function App() {
           mediaParticipants={voice.mediaParticipants}
           mediaPath={auth.roomCode ? voice.mediaPath : undefined}
           memberPaths={voice.memberPaths}
+          routeLabels={voice.routeLabels}
           treeStatus={voice.treeStatus}
           spatialAudioEnabled={spatialAudioEnabled}
           onToggleSpatialAudio={handleToggleSpatialAudio}
@@ -1333,6 +1338,7 @@ export default function App() {
           <div className="grid h-full min-h-0 min-w-0"
             style={split ? (splitHorizontal ? { gridTemplateRows: tracks } : { gridTemplateColumns: tracks }) : undefined}>
             <Theater3DStage
+              publishingScreen={voice.isScreenSharing}
               view={view}
               renderPaused={voice.localPreviewSuspended || (sharingScreen && voice.watching.background)}
               screenIdle={screenIdle}
@@ -1345,6 +1351,7 @@ export default function App() {
               activeSpeakers={voice.activeSpeakers}
               cameraMode={cameraMode}
               houseLightsOn={houseLightsOn}
+              animateLights={roomEntryAnimation}
               showAvatarNames={showAvatarNames}
               latestReaction={latestReaction}
               latestMessage={latestMessage}

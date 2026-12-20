@@ -9,6 +9,7 @@ mod webview {
     mod controller;
     pub mod host;
     mod login;
+    mod vsr;
 }
 use webview::host;
 mod relay;
@@ -19,10 +20,12 @@ mod updater;
 mod sys {
     pub mod config;
     pub mod cookies;
+    pub mod device_access;
+    pub mod invites;
     pub mod dialogs;
     pub mod firewall;
     pub mod local_manager;
-    mod upnp;
+    pub(crate) mod upnp;
 }
 
 use anyhow::{Context, Result};
@@ -112,11 +115,15 @@ fn run() -> Result<()> {
     let instance = unsafe { CreateMutexW(None, false, &HSTRING::from(mutex))? };
     let already_open = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     let _instance = unsafe { windows::core::Owned::new(instance) };
+    let invitation = sys::invites::startup();
     if already_open {
         if profile_override.is_none()
             && let Ok(hwnd) = unsafe { FindWindowW(host::CLASS, None) }
         {
             unsafe {
+                if let Some(code) = invitation {
+                    let _ = PostMessageW(Some(hwnd), sys::invites::WAKE, WPARAM(code as usize), LPARAM(0));
+                }
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
@@ -124,6 +131,9 @@ fn run() -> Result<()> {
             }
         }
         return Ok(());
+    }
+    if let Some(code) = invitation {
+        sys::invites::PENDING.store(code, std::sync::atomic::Ordering::Release);
     }
     if !host::has_runtime() {
         if unsafe {

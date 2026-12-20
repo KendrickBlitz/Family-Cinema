@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync,readFileSync,rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DeviceAccess } from '../dist/deviceAccess.js';
+import { createCoordinator } from '../dist/coordinator.js';
+import { encryptJsonPayload,generateRandomPassphrase } from '../../web/src/utils/e2eeCrypto.ts';
+
+const token=()=>randomBytes(32).toString('hex');
+
+test('expiration, cancellation, retry and revocation apply to only the selected grant',t=>{
+  const db=new DeviceAccess(':memory:');
+  t.after(()=>db.close());
+  const a=token(),b=token(),day=86400000;
+  const old=db.issue('old',0,0);
+  assert.equal(db.allow(a,old.code,day),false);
+  const invalid=db.issue('cancel');
+  assert(db.revoke(invalid.id));
+  assert.equal(db.allow(a,invalid.code),false);
+  const one=db.issue('A',2,0);
+  assert(!db.allow('not-a-token',one.code,0));
+  assert(db.allow(a,one.code,1));
+  assert(db.allow(a,one.code,2));
+  assert(!db.allow(b,one.code,2));
+  assert(db.allow(a,'',day));
+  assert(!db.allow(a,'',2*day));
+  const two=db.issue('B');
+  assert(db.allow(b,two.code));
+  db.revoke(one.id);
+  assert(db.allow(b));
+  assert(!db.allow(a,one.code));
+  assert(!JSON.stringify(db.list()).includes(two.code));
+});
+
+test('race for a single code, restart, revocation, compatibility and secret-free DB',async t=>{
+  const folder=mkdtempSync(join(tmpdir(),'ss-grants-'));
+  const deviceDb=join(folder,'grants.sqlite');
+  const access=token();
+  const open=()=>createCoordinator({access,deviceDb});
+  let api=await open();
+  const admin=new DeviceAccess(deviceDb);
+  t.after(async()=>{await api.close();admin.close();rmSync(folder,{recursive:true,force:true})});
+  const grant=admin.issue('test');
+  const keyCheck=await encryptJsonPayload(generateRandomPassphrase(),{lab:1});
+  const create=fields=>api.inject({url:'/api/rooms',method:'POST',payload:{nickname:'test',keyCheck,...fields}});
+  const devices=[token(),token()];
+  assert.equal((await create({invitation:grant.code})).statusCode,403);
+  assert.equal((await create({device:devices[0],invitation:grant.code,keyCheck:'invalid'})).statusCode,400);
+  const results=await Promise.all(devices.map(device=>create({device,invitation:grant.code})));
+  assert.deepEqual(results.map(r=>r.statusCode).sort(),[200,403]);
+  const index=results.findIndex(r=>r.statusCode===200);
+  const device=devices[index];
+  assert(!results[index].body.includes(device));
+  await api.close();api=await open();
+  assert.equal((await create({device})).statusCode,200);
+  assert.equal((await create({device:devices[1-index]})).statusCode,403);
+  for(const value of [access,grant.code,device])assert(!readFileSync(deviceDb).includes(value));
+  assert(admin.revoke(grant.id));
+  assert.equal((await create({device})).statusCode,403);
+  assert.equal((await create({access})).statusCode,200);
+  assert.equal((await create({access:'invalid'})).statusCode,403);
+});

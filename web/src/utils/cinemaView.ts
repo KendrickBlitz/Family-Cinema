@@ -1,3 +1,4 @@
+import type { ScreenFrame } from './screenTransport';
 export const cinemaDistances = ['远', '标准', '近'] as const;
 export const cinemaHeights = ['低', '居中', '高'] as const;
 export type CinemaView = { distance: typeof cinemaDistances[number]; height: typeof cinemaHeights[number] };
@@ -26,4 +27,18 @@ export function frameCinema(view: CinemaView, width: number, height: number, asp
   const rise = elevation[view.height] * Math.min(0.55, (visibleHeight - height) * 0.4);
   const distance = 5.7;
   return { distance, rise, fov: Math.atan2(visibleHeight / 2, distance) * 360 / Math.PI };
+}
+
+// Level two-point perspective from the occupied seat. Fit the nearest
+// screen edge as well as the centre, especially in the front corner seats.
+export const seatEye={height:.805,depth:.155} as const;
+export function frameSeat(x:number, eyeY:number, eyeZ:number, aspect:number, frame:ScreenFrame){
+  const depth=eyeZ-frame.z, distance=Math.hypot(depth,x);
+  const near=distance-frame.width*.5*Math.abs(x)/distance;
+  const extent=frame.width*.5*depth/distance;
+  const span=Math.max(.95,frame.height/(near*.81),2*extent/(near*.865*Math.max(.01,aspect)));
+  const centre=(frame.y-eyeY)/distance/span;
+  // Leave enough headroom on the near side even in an oblique seat.
+  const shift=Math.max(centre-.073,(frame.y+frame.height*.5-eyeY)/near/span-.442);
+  return { fov:Math.atan(span/2)*360/Math.PI, shift };
 }

@@ -195,6 +195,7 @@ export interface AuthSessionBundle {
 }
 
 export interface KnockRequestItem {
+  joinKey?: string;
   knockId: string;
   lobbySocketId: string;
   nickname: string;
@@ -373,12 +374,20 @@ export interface VoiceClipEvent {
   timestamp: number;
 }
 
+// All three terraces share one shallow arc in plan. The side aisles
+// continue at the end of the arc with level, straight treads.
+export const tierHalf = 5.1;
+export const seatBend = .0265;
+export function tierOffset(x:number) {
+  return -seatBend * Math.min(x*x, tierHalf*tierHalf);
+}
+
 export function getSeatPosition3D(seatId: number): [number, number, number] {
   const clamped = Math.max(1, Math.min(21, seatId));
   const row = Math.floor((clamped - 1) / 7);
   const col = (clamped - 1) % 7;
   const x = (col - 3) * 1.35;
   const y = row * 0.58;
-  const z = -1.8 + row * 2.15;
+  const z = -1.8 + row * 2.15 + tierOffset(x);
   return [x, y, z];
 }

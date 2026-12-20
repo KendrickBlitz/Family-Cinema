@@ -109,7 +109,10 @@ export class VideoTree {
   private readonly role:Role;
   private readonly status:(text:string)=>void;
   private readonly changed:()=>void;
-  private readonly budget:number;
+  private budget:number;
+  setBudget(mbps:number) {
+    if (this.role==='auto' && Number.isFinite(mbps)) this.budget=Math.round(Math.max(1,Math.min(100,mbps))*1e6);
+  }
   private self='';
   private timer?:ReturnType<typeof setInterval>;
   private lastTick=0;
@@ -118,6 +121,24 @@ export class VideoTree {
   private metrics=new Map<string,AutoHealth>();
   private blocked=new Map<string,number>();
   private videoRelay=new Set<string>();
+  private cooldown=new Map<string,{until:number;strikes:number;good:number;restored:number}>();
+  private backoff(sid:string){
+    const prior=this.cooldown.get(sid),now=performance.now();
+    const strikes=prior && (!prior.restored||now-prior.restored<45000)?Math.min(4,prior.strikes+1):0;
+    this.cooldown.set(sid,{until:now+Math.min(120000,12000*2**strikes),strikes,good:0,restored:0});
+  }
+  tryDirect(sid:string,now:number,healthy=true){
+    const state=this.cooldown.get(sid);
+    if(!state||now<state.until||state.restored||this.stream===undefined)return;
+    if(!healthy){state.good=0;return}
+    if(++state.good<3)return;
+    state.restored=now;
+    this.suspended.delete(sid);
+    const changed=this.videoRelay.delete(sid);
+    this.lastPlan=0;
+    this.replan();
+    if(changed)this.changed();
+  }
   private seq=0;
   private lastPulse=0;
   private bitrate=8e6;
@@ -244,14 +265,33 @@ export class VideoTree {
     this.lastPlan=this.lastPulse=0;
     this.replan();
   }
+  // Snapshot only on the diagnostic timer, never while forwarding fragments.
+  topology(identity:(sid:string)=>string|undefined){
+    const r=this.incoming;
+    const ids=(sids:Iterable<string>)=>Array.from(sids,identity).filter((id):id is string=>!!id);
+    const parents:[string,string][]=[];
+    if(this.stream!==undefined)for(const [child,parent] of this.parent){
+      const to=identity(child),via=identity(parent);
+      if(to&&via)parents.push([to,via]);
+    }
+    return {from:r && identity(r.source),via:r?.upstream ? identity(r.upstream):undefined,
+      children:ids(r?.children||[]),parents,relayed:ids(r?.server?[r.source]:this.videoRelay)};
+  }
   usesServer(sid:string) { return this.videoRelay.has(sid); }
   acceptsServer(sid:string,stream:number) {
     return this.incoming?.source===sid && this.incoming.stream===stream && this.incoming.server;
   }
   relayVideo(sid:string) {
-    if(!this.automatic || !this.caps.get(sid)?.modern || this.stream===undefined)return false;
+    if(!this.caps.get(sid)?.modern || this.stream===undefined)return false;
+    // Two ordinary viewers can also switch just the screen to the SFU.
+    // This does not volunteer either viewer or override a fixed test tree.
+    if(!this.automatic){
+      if(this.role!=='viewer' || [...this.caps.values()].some(c=>c.role==='branch'))return false;
+      this.automatic=true;
+    }
     if(!this.videoRelay.has(sid)){
       this.videoRelay.add(sid);
+      this.backoff(sid);
       this.lastPlan=0;
       this.replan();
       this.changed();
@@ -304,7 +344,7 @@ export class VideoTree {
     for (const sid of this.caps.keys()) if (!this.peers.has(sid)) this.caps.delete(sid);
     const r=this.incoming;
     if (r && (!this.peers.has(r.source) || (r.upstream && !this.peers.has(r.upstream)))) this.clearInput();
-    for(const map of [this.probes,this.samples,this.metrics,this.videoRelay,this.notWatching])
+    for(const map of [this.probes,this.samples,this.metrics,this.videoRelay,this.notWatching,this.cooldown,this.suspended])
       for(const sid of map.keys())if(!this.peers.has(sid))map.delete(sid);
     // A watch message can arrive before ICE has promoted the peer to direct.
     if (mutedVideo) this.notWatching = new Set(mutedVideo);
@@ -371,6 +411,7 @@ export class VideoTree {
     if (op==='drop' && this.stream!==undefined && this.stream===a) {
       // Do not downgrade voice or break the peer connection on video congestion.
       this.suspended.add(from);
+      this.backoff(from);
       this.replan();
       return;
     }
@@ -429,6 +470,7 @@ export class VideoTree {
     if (this.stream===stream) {
       this.stream=undefined;
       this.suspended.clear();
+      this.cooldown.clear();
       this.videoRelay.clear();
       this.blocked.clear();
       this.replan();

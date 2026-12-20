@@ -1,8 +1,11 @@
+import { gatherWindow } from './useNetworkProfile';
 import { useScreenWatching } from './useScreenWatching';
 import { ScreenAudience, type AudienceState } from '../utils/screenAudience';
+import { cinemaUploads } from '../utils/cinemaVideoTexture';
+import { NetworkSampler, estimateBudget, routeNames, type RoomNetwork } from '../utils/roomNetwork';
 import { PairMedia, pairMedia, publishMedia, unpublishMedia, type MediaPath, type MemberPaths } from '../utils/pairMedia';
 import { receiveScreen, type DecodedScreen } from '../utils/webcodecsScreen';
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
   ExternalE2EEKeyProvider,
   ConnectionError,
@@ -157,6 +160,39 @@ export function useVoiceAndScreen({
   const publishedScreenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
   const screenMixerRef = useRef<ScreenShareAudioMixer | null>(null);
 
+  const [routeLabels,setRouteLabels]=useState<Record<string,string>>({});
+  const sampleNetwork = useMemo(()=>{
+    let lastRoom:Room|undefined;
+    let sampler = new NetworkSampler();
+    let budget=12;
+    return async ():Promise<RoomNetwork>=>{
+      const room=roomRef.current;
+      const pair=room && pairMedia(room);
+      if(!room) return {};
+      if(lastRoom!==room){lastRoom=room;sampler=new NetworkSampler();budget=12}
+      const reports=pair ? await pair.connectionStats() : new Map<string,RTCStatsReport>();
+      if(!pair){
+        const manager=room.engine?.pcManager;
+        await Promise.all([manager?.publisher,manager?.subscriber].map(async (pc,i)=>{
+          const report=await pc?.getStats()?.catch(()=>undefined);
+          if(report)reports.set(i?'subscribe':'publish',report);
+        }));
+      }
+      if(room!==roomRef.current)return {};
+      const stats={...sampler.sample(reports,cinemaUploads),links:sampler.links,
+        server:sampler.server,video:pair?.topology(),recovery:pair?.recovery()};
+      if(pair){
+        pair.observeRoutes(stats.links,stats.server?.rtt);
+        const labels=Object.fromEntries(Object.entries(stats.links).map(([id,link])=>[id,routeNames[link.kind]]));
+        setRouteLabels(before=>Object.keys(before).length===Object.keys(labels).length &&
+          Object.keys(labels).every(id=>before[id]===labels[id]) ? before : labels);
+      }
+      if(!pair || treeRole!=='auto' || !preferDirect) return stats;
+      budget=treeBudget || estimateBudget(budget,stats);
+      pair.tree?.setBudget(budget);
+      return {...stats,budget,automatic:!treeBudget};
+    };
+  },[treeRole,treeBudget,preferDirect,livekitToken]);
   const [treeStatus,setTreeStatus] = useState('');
   const [memberPaths,setMemberPaths] = useState<MemberPaths>({});
   const [mediaPath,setMediaPath] = useState<MediaPath>('relay');
@@ -523,9 +559,12 @@ export function useVoiceAndScreen({
       },
     });
     roomRef.current = room;
+    setRouteLabels({});
     let directScreen: MediaStream | null = null;
     let directOwner = '';
+    const activeScreenAudio=new Map<string,MediaStreamTrack>();
     const pair = preferDirect !== undefined && e2eePassphrase ? new PairMedia(room,e2eePassphrase,new URL(livekitUrl).hostname,{
+      gatherMs:()=>gatherWindow(new URL(livekitUrl).hostname),
       syncPlayout, delayScreen:(id,ms)=>cinemaEngineRef.current?.delayScreen('screen_'+id,ms),
       treeRole, treeBudget, treeStatus:setTreeStatus,
       path:(value,paths)=>{ setMediaPath(value); setMemberPaths(paths); },
@@ -542,13 +581,20 @@ export function useVoiceAndScreen({
             remoteAudioMap.current.delete(id);
           }
         } else if (source===Track.Source.ScreenShareAudio) {
-          if (track) attachScreenAudioTrack(id,track);
-          else detachScreenAudioTrack(id);
+          if (track) {
+            activeScreenAudio.set(id,track);
+            attachScreenAudioTrack(id,track);
+          } else {
+            activeScreenAudio.delete(id);
+            detachScreenAudioTrack(id);
+          }
         } else {
           const el = screenVideoRef.current;
           if (track) {
             decodedScreenRef.current=null;
             directOwner=id;
+            if(el && remoteScreenTrackRef.current)remoteScreenTrackRef.current.detach(el);
+            remoteScreenTrackRef.current=null;
             directScreen=new MediaStream([track]);
             if (el) {
               el.muted=true;
@@ -611,6 +657,7 @@ export function useVoiceAndScreen({
           video.play().catch(() => {});
         }
       } else if (pub.source === Track.Source.ScreenShareAudio && track.kind === Track.Kind.Audio) {
+        activeScreenAudio.set(participant.identity,track.mediaStreamTrack);
         attachScreenAudioTrack(participant.identity, track.mediaStreamTrack);
       }
     };
@@ -725,7 +772,11 @@ export function useVoiceAndScreen({
             screenVideoRef.current.srcObject = null;
           }
         } else if (pub.source === Track.Source.ScreenShareAudio) {
-          detachScreenAudioTrack(participant.identity);
+          // A late SFU unsubscription must not detach the replacement P2P audio.
+          if(activeScreenAudio.get(participant.identity)===track.mediaStreamTrack){
+            activeScreenAudio.delete(participant.identity);
+            detachScreenAudioTrack(participant.identity);
+          }
         }
       }
     );
@@ -1214,7 +1265,7 @@ export function useVoiceAndScreen({
 
   return {
     connected,
-    mediaPath, memberPaths, treeStatus,
+    mediaPath, memberPaths, routeLabels, treeStatus, sampleNetwork,
     connectionError,
     retryConnection,
     e2eeMediaActive,

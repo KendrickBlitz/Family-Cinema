@@ -33,7 +33,7 @@ pub struct Config {
     pub livekit_api_secret: String,
 }
 
-fn random_hex(size: usize) -> Result<String> {
+pub(super) fn random_hex(size: usize) -> Result<String> {
     let mut bytes = vec![0; size];
     unsafe {
         BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok()?;

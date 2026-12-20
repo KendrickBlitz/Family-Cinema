@@ -19,10 +19,11 @@ services:
     <<: *sandbox
     container_name: cinema-lab
     command: ["node","/app/dist/coordinator.js"]
-    volumes: ["./app:/app:ro"]
+    volumes: ["./app:/app:ro", "./devices:/devices:rw"]
     env_file: [secrets.env]
     environment:
       LAB_HOST: 0.0.0.0
+      LAB_DEVICE_DB: /devices/grants.sqlite
       LIVEKIT_INTERNAL_HOST: http://cinema-lab-livekit:7880
       LAB_LIVEKIT_URL: ${LAB_LIVEKIT_URL:-}
     cpus: 1

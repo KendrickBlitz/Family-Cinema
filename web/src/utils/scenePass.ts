@@ -1,0 +1,151 @@
+import { EnvironmentCache } from './environmentCache';
+import * as THREE from 'three';
+
+// Cut a depth-tested aperture into the opaque room. An actor or a curtain
+// in front of the screen fills it normally, even across an MSAA edge.
+// Only the environment is resampled. Video and text draw at display resolution.
+export function createScenePass(renderer:THREE.WebGLRenderer){
+  const gl=renderer.getContext() as WebGL2RenderingContext;
+  const hole=new THREE.ShaderMaterial({
+    blending:THREE.NoBlending,
+    vertexShader:'void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+    fragmentShader:'void main(){gl_FragColor=vec4(0.);}'
+  });
+  const blend=new THREE.ShaderMaterial({
+    depthWrite:false, depthTest:false, transparent:true, premultipliedAlpha:true,
+    uniforms:{environment:{value:null as THREE.Texture|null}, stepUV:{value:new THREE.Vector2()}},
+    vertexShader:`
+      varying vec2 vUv;
+      void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}
+    `,
+    fragmentShader:`
+      uniform sampler2D environment;
+      uniform vec2 stepUV;
+      varying vec2 vUv;
+      void main(){
+        vec4 c;
+        if(stepUV.x>0.){
+          vec2 d=stepUV;
+          c=.25*(texture2D(environment,vUv-d)+texture2D(environment,vUv+d)
+            +texture2D(environment,vUv+vec2(d.x,-d.y))+texture2D(environment,vUv+vec2(-d.x,d.y)));
+        }else c=texture2D(environment,vUv);
+        gl_FragColor=vec4(c.rgb/max(c.a,.0001),c.a);
+        #include <colorspace_fragment>
+        #include <premultiplied_alpha_fragment>
+      }
+    `
+  });
+  const overlay=new THREE.Mesh(new THREE.PlaneGeometry(2,2),blend);
+  overlay.frustumCulled=false;
+  let target:THREE.WebGLRenderTarget|undefined;
+  let unsupported=false;
+  let samples:number|undefined;
+  let lastUse=0;
+  const cache=new EnvironmentCache();
+  let smaa:ReturnType<typeof import('./sceneSmaa').createSceneSmaa>|undefined;
+  let loading=false,requested=false,failed=false,filtered=false;
+  let loadStarted=0;
+  function requestSmaa(enable:boolean){
+    requested=enable;
+    if(!enable){
+      smaa?.dispose();
+      smaa=undefined;
+      filtered=false;
+    }else if(!smaa && !loading && !failed){
+      loading=true;
+      void import('./sceneSmaa').then(module=>{
+        if(requested)smaa=module.createSceneSmaa();
+      }).catch(()=>{failed=true}).finally(()=>{loading=false});
+    }
+  }
+  function release(){
+    cache.invalidate();
+    requestSmaa(false);
+    if(target){
+      blend.uniforms.environment.value=null;
+      target.dispose();
+      target=undefined;
+    }
+  }
+  function prepare(width:number,height:number,scale:number){
+    const w=Math.max(1,Math.round(width*scale)), h=Math.max(1,Math.round(height*scale));
+    if(samples===undefined){
+      const modes=gl.getInternalformatParameter(gl.RENDERBUFFER,gl.SRGB8_ALPHA8,gl.SAMPLES) as Int32Array;
+      samples=Math.min(4,gl.getParameter(gl.SAMPLES),Math.max(0,...modes));
+    }
+    const ms=scale>=1?samples:0;
+    if(scale>1 && !ms) return false;
+    if(!target || target.width!==w || target.height!==h || target.samples!==ms){
+      release();
+      target=new THREE.WebGLRenderTarget(w,h,{
+        samples:ms, colorSpace:THREE.SRGBColorSpace, generateMipmaps:false,
+        resolveDepthBuffer:false, resolveStencilBuffer:false
+      });
+      blend.uniforms.environment.value=target.texture;
+      blend.uniforms.stepUV.value.set(scale>1 ? .25/width:0,scale>1 ? .25/height:0);
+      renderer.setRenderTarget(target);
+      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE) return false;
+    }
+    return true;
+  }
+  return {
+    render(scene:THREE.Scene,camera:THREE.PerspectiveCamera,screen:THREE.Mesh<THREE.PlaneGeometry,THREE.Material>,
+      captions:THREE.Group,scale:number,now:number,revision?:number,lighting?:unknown,experiment=false){
+      if(unsupported || (experiment && failed))return false;
+      const prior=renderer.getRenderTarget(),clear=renderer.autoClear;
+      const movie=screen.material,show=captions.visible;
+      try{
+        if(!prepare(renderer.domElement.width,renderer.domElement.height,scale)){
+          unsupported=true;
+          return false;
+        }
+        lastUse=now;
+        if(experiment!==requested){
+          requestSmaa(experiment);
+          loadStarted=now;
+        }
+        if(experiment && !smaa?.ready() && now-loadStarted>8000)failed=true;
+        if(experiment && failed){
+          release();
+          return false;
+        }
+        const reuse=cache.reuse(camera,screen.scale,revision,lighting);
+        if(!reuse){
+          if(renderer.getRenderTarget()!==target)renderer.setRenderTarget(target!);
+          screen.material=hole;
+          captions.visible=false;
+          renderer.render(scene,camera);
+          screen.material=movie;
+          captions.visible=show;
+          filtered=false;
+        }
+        if(smaa?.ready() && !filtered){
+          blend.uniforms.environment.value=smaa.draw(renderer,target!);
+          filtered=true;
+        }
+        if(!filtered)blend.uniforms.environment.value=target!.texture;
+        renderer.setRenderTarget(prior);
+        renderer.autoClear=false;
+        renderer.clear();
+        renderer.render(screen,camera);
+        if(show) renderer.render(captions,camera);
+        renderer.render(overlay,camera);
+        return true;
+      }catch(error){
+        console.warn('影院分辨率已退回原生',error);
+        unsupported=true;
+        return false;
+      }finally{
+        screen.material=movie;
+        captions.visible=show;
+        renderer.autoClear=clear;
+        if(renderer.getRenderTarget()!==prior)renderer.setRenderTarget(prior);
+        if(unsupported)release();
+      }
+    },
+    get smaaState(){return filtered?'smaa':'loading'},
+    idle(now:number){cache.invalidate();if(target && now-lastUse>2500)release()},
+    release,
+    dispose(){release();hole.dispose();overlay.geometry.dispose();blend.dispose()}
+  };
+}

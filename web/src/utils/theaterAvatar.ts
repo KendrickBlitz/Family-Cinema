@@ -32,6 +32,7 @@ interface AvatarRig {
   glasses: THREE.Group;
   appearance?: FanAvatar;
   nameTag?: { nickname: string; sprite: THREE.Sprite };
+  setDetail: (distanceSquared: number, economy: boolean) => void;
   setTeamKit: (team?: FavoriteTeam) => void;
   dispose: () => void;
 }
@@ -40,6 +41,11 @@ export function createAvatarModels(lightField?: ScreenLight) {
   const rounded = new THREE.SphereGeometry(1, 10, 7);
   const tube = new THREE.CylinderGeometry(1, 1, 1, 8);
   const torsoGeometry = new THREE.CylinderGeometry(0.23, 0.19, 0.43, 10);
+  // Reuse the same buffers across the room, including after an LOD switch.
+  const face = new THREE.SphereGeometry(1, 20, 14);
+  const limb = new THREE.SphereGeometry(1, 14, 10);
+  const cylinder = new THREE.CylinderGeometry(1, 1, 1, 16);
+  const torsoFine = new THREE.CylinderGeometry(0.23, 0.19, 0.43, 16);
   const ring = new THREE.RingGeometry(0.42, 0.5, 24);
   const skin = new THREE.MeshStandardMaterial({ color: '#f3cba5', roughness: 0.84 });
   const dark = new THREE.MeshBasicMaterial({ color: '#171520' });
@@ -64,6 +70,8 @@ export function createAvatarModels(lightField?: ScreenLight) {
         return;
       }
       logo.colorSpace = THREE.SRGBColorSpace;
+      // Logos contain real translucency. Keep their alpha blending.
+      logo.anisotropy = 4;
       badge.map = logo;
       badge.visible = true;
       badge.needsUpdate = true;
@@ -79,11 +87,18 @@ export function createAvatarModels(lightField?: ScreenLight) {
     for (const material of [jacket, capFabric, cuffFabric]) lightField?.bind(material, 'person');
     const cuffs: THREE.Mesh[] = [];
     const group = new THREE.Group();
+    const details: [THREE.Mesh, THREE.BufferGeometry, THREE.BufferGeometry][] = [];
+    let fine = false;
     const part = (parent: THREE.Group, geometry: THREE.BufferGeometry, material: ColorMaterial,
       x: number, y: number, z: number, sx = 1, sy = 1, sz = 1) => {
       const mesh = new THREE.Mesh(geometry, material);
       mesh.position.set(x, y, z);
       mesh.scale.set(sx, sy, sz);
+      const span = Math.max(sx, sy, sz);
+      if (geometry === torsoGeometry) details.push([mesh, geometry, torsoFine]);
+      if (geometry === tube) details.push([mesh, geometry, cylinder]);
+      if (geometry === rounded && span >= 0.06)
+        details.push([mesh, geometry, sx >= 0.15 && parent !== group ? face : limb]);
       parent.add(mesh);
       return mesh;
     };
@@ -143,6 +158,12 @@ export function createAvatarModels(lightField?: ScreenLight) {
     halo.rotation.x = -Math.PI / 2;
     halo.visible = false;
     const rig: AvatarRig = { group, torso, head, arms: [addArm(-1), addArm(1)], mouth, halo, jacket, wand, hair, cap, headband, glasses,
+      setDetail(distanceSquared, economy) {
+        const next = !economy && distanceSquared < (fine ? 121 : 100);
+        if (fine === next) return;
+        fine = next;
+        for (const [mesh, base, detailed] of details) mesh.geometry = fine ? detailed : base;
+      },
       setTeamKit(team) {
         const material = team ? badgeFor(team) : blankBadge;
         chestLogo.material = material;
@@ -171,7 +192,7 @@ export function createAvatarModels(lightField?: ScreenLight) {
         material.dispose();
       }
       teamBadges.clear();
-      for (const resource of [rounded, tube, torsoGeometry, ring, skin, dark, hairMaterial, pants, haloMaterial, badgeGeometry, blankBadge, capBrim]) {
+      for (const resource of [face, limb, cylinder, torsoFine, rounded, tube, torsoGeometry, ring, skin, dark, hairMaterial, pants, haloMaterial, badgeGeometry, blankBadge, capBrim]) {
         resource.dispose();
       }
     },

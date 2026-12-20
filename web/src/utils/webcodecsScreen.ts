@@ -1,4 +1,5 @@
 import { Room, RoomEvent, type RemoteParticipant } from 'livekit-client';
+import { ScreenGaps, patchTopic } from './screenRepair';
 import { FrameQueue } from './screenPlayout';
 import { pairMedia } from './pairMedia';
 import { receipt, RECEIPT_TOPIC, ScreenRecovery } from './screenRecovery';
@@ -160,6 +161,8 @@ export async function publishFrame(
   }
   let batch:{packet:Uint8Array<ArrayBuffer>;destinations:string[]}[]|undefined;
   const leaves=key && router?.tree ? await router.tree.prepare(stream,frame.frameId,bytes) : undefined;
+  const history = key && router?.repairAudience.size ? router.history : undefined;
+  const retained = history ? [] as Uint8Array<ArrayBuffer>[] : undefined;
   if(router?.rate && active())router.observeRate(size+HEADER*count,leaves);
   for (let i = 0; i < count && active(); i++) {
     const chunk = bytes.subarray(i * FRAGMENT, (i + 1) * FRAGMENT);
@@ -167,6 +170,7 @@ export async function publishFrame(
     const packet = new Uint8Array(HEADER + chunk.length);
     packet.set(header);
     packet.set(chunk, HEADER);
+    retained?.push(packet);
     const destinations = router ? router.sendFrame(packet,leaves) : recipients;
     if (!destinations || destinations.length) {
       // The lossy SDK queue can silently drop the tail of a keyframe burst.
@@ -182,6 +186,9 @@ export async function publishFrame(
       }
     }
   }
+  if (history && retained && retained.length===count && active()) {
+    history.remember(stream,frame.frameId,size+count*HEADER,retained,router!.repairAudience);
+  }
   if(batch && router?.relayQueue) {
     const packets=batch;
     router.relayQueue.enqueue(frame.keyframe,size,async()=>{
@@ -194,6 +201,7 @@ export async function publishFrame(
 }
 export function endStream(room: Room, stream: number) {
   const router=pairMedia(room);
+  router?.history?.clear(stream);
   router?.playout?.stop(stream);
   router?.relayQueue?.clear();
   router?.tree?.stop(stream);
@@ -228,6 +236,19 @@ export function receiveScreen(
   let announced: string | null = null;
   const retired: number[] = [];
   const partial = new Map<number, Assembly>();
+  const pair = pairMedia(room);
+  const gaps = pair?.history && passphrase ? new ScreenGaps(
+    bytes=>pair.askForRepair(owner,bytes),
+    id=>{
+      if (!enabled || id<=lastCompleted || owner!==expectedSender()) return;
+      const frame=partial.get(id);
+      if (!frame) return [];
+      const count=new DataView(frame.header.buffer).getUint16(10);
+      const missing:number[]=[];
+      for (let i=0;i<count;i++) if (!frame.parts.has(i)) missing.push(i);
+      return missing;
+    },
+  ) : undefined;
   const supported = new Set<ScreenCodec>();
   const retryAfter = new Map<ScreenCodec, number>();
   let authError = false;
@@ -271,6 +292,7 @@ export function receiveScreen(
     recovery.reset();
     lastReceipt = -Infinity;
     receivedId = reportedId = -1;
+    gaps?.reset();
     frames.reset();
     pair?.playout?.reset();
     partial.clear();
@@ -296,7 +318,7 @@ export function receiveScreen(
     for (const [id, frame] of partial) {
       if (performance.now() - frame.started > (pair ? 150 : 350)) {
         partial.delete(id);
-        if (pair || id > lastCompleted) request();
+        if (id > lastCompleted) request();
       }
     }
   }
@@ -308,6 +330,7 @@ export function receiveScreen(
     topic?: string
   ) {
     const forwarded=_kind===treeSource;
+    const patch=topic===patchTopic;
     if (!participant || participant.identity !== expectedSender()) return;
     if (topic===VIDEO_TOPIC && pair && !forwarded && _kind!==directSource && !pair.isRelay(participant) &&
         (packet.length<HEADER || !pair.tree?.acceptsServer(participant.sid,
@@ -320,7 +343,7 @@ export function receiveScreen(
       return;
     }
     if (
-      !enabled || topic !== VIDEO_TOPIC ||
+      !enabled || (!patch && topic !== VIDEO_TOPIC) ||
       packet.length <= HEADER ||
       packet.length > HEADER + FRAGMENT ||
       h.getUint16(0) !== MAGIC
@@ -351,6 +374,8 @@ export function receiveScreen(
       return;
     const incoming = h.getUint32(24);
     if (retired.includes(incoming)) return;
+    if (patch && (owner!==participant.identity || stream!==incoming ||
+        room.remoteParticipants.get(owner)!==participant || !gaps?.accepts(id,idx))) return;
     if (owner !== participant.identity || stream !== incoming) {
       if (stream >= 0) retire(stream);
       reset();
@@ -358,6 +383,7 @@ export function receiveScreen(
       stream = incoming;
     }
     if (id <= lastCompleted) return;
+    gaps?.seen(incoming,id,patch,_kind===directSource);
     const header = packet.slice(0, HEADER);
     new DataView(header.buffer).setUint16(8, 0);
     let frame = partial.get(id);
@@ -369,12 +395,13 @@ export function receiveScreen(
       frame = { forwarded, header, parts: new Map(), started: performance.now() };
       partial.set(id, frame);
     } else {
-      if (frame.forwarded!==forwarded) return;
+      if (!patch && frame.forwarded!==forwarded) return;
       const canonical = frame.header;
       if (!header.every((byte, i) => byte === canonical[i])) return;
     }
     frame.parts.set(idx, packet.subarray(HEADER));
     if (frame.parts.size !== count) return;
+    gaps?.done(id);
     partial.delete(id);
     const reserved = count * FRAGMENT;
     if (pair ? queued >= 6 : queued >= 20 || queuedBytes + reserved > 12 * 1024 * 1024) {
@@ -390,7 +417,7 @@ export function receiveScreen(
     tail = tail
       .then(async () => {
         if (epoch !== generation) return;
-        if (forwarded && (!passphrase || !await pair?.tree?.verify(participant.sid,incoming,id,assembled))) {
+        if (frame.forwarded && (!passphrase || !await pair?.tree?.verify(participant.sid,incoming,id,assembled))) {
           request();
           return;
         }
@@ -437,6 +464,7 @@ export function receiveScreen(
           }else frames.push(id,frame.keyframe,bytes.length,due,()=>{
             if(epoch!==generation||owner!==expectedSender())return;
             lastCompleted=id;
+            gaps?.playing(incoming,id);
             try{decoder.push(codec,frame)}catch{decoder.reset();request()}
           },request);
         }
@@ -462,7 +490,6 @@ export function receiveScreen(
     pair?.tree?.stopInput(participant.sid);
     if (participant.identity === owner) reset();
   }
-  const pair = pairMedia(room);
   const directSource=Symbol('direct'),treeSource=Symbol('tree');
   if (pair) pair.onFrame = (packet,peer,forwarded)=>receive(packet,peer,forwarded?treeSource:directSource,VIDEO_TOPIC);
   room

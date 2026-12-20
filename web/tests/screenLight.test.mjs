@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bakeScreenTransfer, cols, rows, width, height, layers } from '../src/utils/screenTransport.ts';
+import { apronProfile, bakeScreenTransfer, cols, rows, width, height, layers, vault, vaultScale } from '../src/utils/screenTransport.ts';
 import { CanvasTexture, MeshBasicMaterial, SRGBColorSpace, ShaderChunk } from 'three';
 import { bindCinemaTexture, CinemaCanvasTexture, CinemaVideoTexture, decodeScreenSRGB } from '../src/utils/cinemaVideoTexture.ts';
 
@@ -49,6 +49,28 @@ test('screen transport is bounded and left/right symmetric, with directional spi
   assert(Math.abs(energy('left',2,6,left) - energy('right',2,6,right)) < 1e-5);
   assert(energy('left',2,6,left) > 4 * energy('right',2,6,left));
   assert(energy('left',2,10,(_,y) => y>4) > energy('left',2,10,(_,y) => y<4));
+});
+
+test('roof spill follows the raked shell and mirrors across both shoulders',()=>{
+  assert(vaultScale(6)>vaultScale(-8));
+  for(const layer of ['ceiling','floor']){
+    for(let i=0;i<width/2;i++)for(let j=1;j<height;j++){
+      const left=energy(layer,i,j,x=>x<cols/2);
+      const right=energy(layer,width-1-i,j,x=>x>=cols/2);
+      assert(Math.abs(left-right)<1e-5);
+    }
+  }
+  assert(energy('ceiling',2,3)>energy('ceiling',2,10));
+});
+
+test('apron meets the front row flush and stays below the curtain',()=>{
+  assert.equal(apronProfile(-2.875).y,vault.base);
+  assert.equal(apronProfile(-2.875).slope,0);
+  assert(apronProfile(-8.56).y<3.14-5.95/2);
+  for(let z=-8.5;z< -3;z+=.25){
+    const derivative=(apronProfile(z+.001).y-apronProfile(z-.001).y)/.002;
+    assert(Math.abs(derivative+apronProfile(z).slope)<1e-6);
+  }
 });
 
 test('front seats receive more light and the carpet behind seats is shadowed', () => {

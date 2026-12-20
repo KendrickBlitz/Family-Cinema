@@ -5,6 +5,7 @@
   const native = window.chrome.webview;
   const pending = new Map();
   native.addEventListener('message', ({ data }) => {
+    if (data?.kind === 'roomInvitation') window.dispatchEvent(new Event('syncstage-invite'));
     const call = pending.get(data?.id);
     if (!call) return;
     pending.delete(data.id);
@@ -118,7 +119,39 @@
     return invoke(s.kind === 'video' ? 'stopVideoCapture' : 'stopWasapiCapture', { sessionId: s.id });
   }
 
+  let vsr = null;
+  function openRtxVideo(size) {
+    vsr?.close();
+    const key = crypto.randomUUID();
+    const session = {
+      key, buffer: null,
+      close() {
+        if (vsr !== session) return;
+        vsr = null;
+        native.postMessage({ id: '', method: 'vsrClose', params: { key } });
+        if (session.buffer) native.releaseBuffer(session.buffer);
+        session.buffer = null;
+      },
+      frame(level) {
+        if (vsr !== session) return Promise.reject(new Error('closed'));
+        return invoke('vsrFrame', { key, level });
+      }
+    };
+    vsr = session;
+    session.ready = invoke('vsrOpen', { key, size }).then(() => {
+      if (!session.buffer || vsr !== session) throw new Error('RTX buffer unavailable');
+      return session.buffer;
+    });
+    return session;
+  }
+  window.addEventListener('pagehide', () => vsr?.close());
   native.addEventListener('sharedbufferreceived', event => {
+    if (event.additionalData?.vsr) {
+      const buffer = event.getBuffer();
+      if (vsr && event.additionalData.vsr === vsr.key) vsr.buffer = buffer;
+      else native.releaseBuffer(buffer);
+      return;
+    }
     const s = sessions.get(event.additionalData?.sessionId);
     const buffer = event.getBuffer();
     if (!s) { native.releaseBuffer(buffer); return; }
@@ -226,6 +259,7 @@
     isDesktop: true,
     appVersion,
     windowsDisplayCapture: true,
+    openRtxVideo,
     configureVoiceKey: key => invoke('configureVoiceKey', { key }),
     onVoiceKey: callback => subscribe('voiceKey', event => callback(event.key, event.down)),
     setRefererRule(rule) {
@@ -278,6 +312,8 @@
     startWasapiCapture,
     stopWasapiCapture: () => stop(audio),
     onWasapiPcm: callback => { listeners.add(callback); return () => listeners.delete(callback); },
+    roomInvitation: action => invoke('roomInvitation', { action }),
+    roomDevice: params => invoke('roomDevice', params),
     getLocalServerStatus: () => invoke('getLocalServerStatus', {}),
     startLocalServer: (params = {}) => invoke('startLocalServer', params),
     stopLocalServer: () => invoke('stopLocalServer', {}),
@@ -287,6 +323,7 @@
     prepareUpdate: version => invoke('prepareUpdate', { version }),
     installPreparedUpdate: (version, reopen) => invoke('installPreparedUpdate', { version, reopen }),
     onUpdateProgress: callback => subscribe('updateProgress', callback),
+    networkProfile: () => invoke('networkProfile', {}),
     detectPublicIp: () => invoke('detectPublicIp', {}),
     resolveStreamLocal: params => invoke('resolveStreamLocal', params),
     discoverLive: (source, query = '') => invoke('discoverLive', {source, query}),

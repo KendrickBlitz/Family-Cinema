@@ -4,6 +4,7 @@ param(
     [string]$ZipPath = 'data\SyncStage3D-Windows-x64-webview2.zip',
     [ValidateRange(1, [long]::MaxValue)]
     [long]$MaxUnpackedBytes = 105818059,
+    [string]$RtxDirectory,
     [switch]$SkipWebBuild,
     [switch]$SkipRustBuild,
     [switch]$ApplyLzx,
@@ -205,6 +206,20 @@ try {
     [void][IO.Directory]::CreateDirectory($soundDir)
     Copy-Item -LiteralPath $exe, $license -Destination $bundle
     Copy-Item -LiteralPath $livekit -Destination $bin
+    if ($RtxDirectory) {
+        $rtx = Join-Path $bin 'rtx'
+        New-Item -ItemType Directory -Path $rtx -Force | Out-Null
+        foreach ($file in 'SyncStageVsr.exe', 'nvngx_vsr.dll', 'NVIDIA_RTX_Video_SDK_License.pdf') {
+            $component = Join-Path $RtxDirectory $file
+            if ($file -eq 'nvngx_vsr.dll') {
+                $signature = Get-AuthenticodeSignature -LiteralPath $component
+                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=NVIDIA Corporation,') {
+                    throw 'Invalid NVIDIA RTX runtime signature'
+                }
+            }
+            Copy-Item -LiteralPath $component -Destination $rtx
+        }
+    }
     if (-not $SlimOnDemandYtDlp) {
         Copy-Item -LiteralPath $ytdlp -Destination $bin
     }

@@ -1,6 +1,7 @@
 import { Room, RoomEvent, Track, type RemoteTrackPublication, type Participant, type RemoteParticipant, type TrackPublishOptions } from 'livekit-client';
 import { decryptJsonPayload, encryptJsonPayload } from './e2eeCrypto';
 
+import { ScreenHistory, nackTopic, patchTopic } from './screenRepair';
 import type { ScreenRate } from './screenRate';
 import { ScreenPlayout, RelayQueue, SendPressure, syncTopic } from './screenPlayout';
 import { VideoTree, type TreeRole } from './videoTree';
@@ -13,8 +14,9 @@ const sources = [Track.Source.Microphone, Track.Source.ScreenShare, Track.Source
 const routers = new WeakMap<Room, PairMedia>();
 export const pairMedia = (room: Room) => routers.get(room);
 
-type Signal = { from:string; to:string; type:'hello'|'offer'|'answer'|'relay'; sdp?:string };
+type Signal = { from:string; to:string; type:'hello'|'offer'|'answer'|'relay'|'probe'|'wake'|'restart'|'resumed'; sdp?:string; recover?:boolean; repair?:boolean; round?:number };
 type Output = {
+  gatherMs?:()=>number;
   syncPlayout?:boolean;
   delayScreen?:(id:string,ms:number)=>void;
   treeRole?:TreeRole;
@@ -67,6 +69,32 @@ export class PairMedia {
     if (video) this.onRouteReady?.();
   }
 
+  recovery(){
+    const entries=[...this.links].flatMap(([id,link])=>link.status ? [[id,link.status] as const] : []);
+    return Object.fromEntries(entries);
+  }
+  observeRoutes(sample:Record<string,{rtt?:number;loss?:number;kind?:string}>,serverRtt?:number){
+    for(const [id,link] of this.links){
+      const healthy=link.observe(sample[id],serverRtt);
+      this.tree?.tryDirect(link.sid,performance.now(),healthy);
+    }
+  }
+  topology(){
+    const ids=new Map(Array.from(this.links,([id,peer])=>[peer.sid,id] as const));
+    return this.tree?.topology(sid=>ids.get(sid));
+  }
+  async connectionStats() {
+    const results = new Map<string,RTCStatsReport>();
+    const collect = async (name:string,read:()=>Promise<RTCStatsReport>|undefined)=>{
+      try { const report=await read(); if(report) results.set(name,report); } catch { /* link retired */ }
+    };
+    const tasks=[...this.links].filter(([,link])=>link.path==='direct')
+      .map(([id,link])=>collect('direct:'+id,()=>link.stats()));
+    const pcs=this.room.engine?.pcManager;
+    if(pcs) tasks.push(collect('publish',()=>pcs.publisher?.getStats()),collect('subscribe',()=>pcs.subscriber?.getStats()));
+    await Promise.all(tasks);
+    return results;
+  }
   setLocalPolicy(video: boolean, audio: boolean, volunteer: boolean) {
     this.tree?.setLocalPolicy(video, volunteer);
     const mask = 1 | (video ? 2 : 0) | (audio ? 4 : 0);
@@ -79,7 +107,13 @@ export class PairMedia {
     return !this.mutedVideo.has(sid) || this.tree?.feedsChildren(sid);
   }
   // Refresh once per membership/interest change, never once per fragment.
+  readonly history?:ScreenHistory;
+  repairAudience:ReadonlySet<string>=new Set();
   private refreshVideoRelays() {
+    if(this.history){
+      this.repairAudience=new Set([...this.links.values()]
+        .filter(link=>link.repair && !this.mutedVideo.has(link.sid)).map(link=>link.sid));
+    }
     this.videoRelayIds = !this.mutedVideo.size ? this.relayIds : this.relayIds.filter(id => {
       const link = this.links.get(id);
       return link && !this.mutedVideo.has(link.sid);
@@ -115,6 +149,19 @@ export class PairMedia {
   private readonly host:string;
   private readonly out:Output;
   private readonly enabled:boolean;
+  // Only react to an interface change or return online. Effective speed
+  // estimates fluctuate even while the underlying network stays the same.
+  private readonly network=(window.navigator as (Navigator & {connection?:EventTarget & {type?:string}}) | undefined)?.connection;
+  private networkType=this.network?.type;
+  private networkChanged=()=>{
+    const next=this.network?.type;
+    if(!next || next===this.networkType)return;
+    this.networkType=next;
+    if(next!=='none')this.online();
+  };
+  private online=()=>{
+    for(const link of this.links.values())link.recheck();
+  };
   constructor(room:Room,key:string,host:string,out:Output,enabled=true) {
     this.room=room;
     this.key=key;
@@ -122,9 +169,10 @@ export class PairMedia {
     this.out=out;
     this.enabled=enabled;
     if (enabled && out.treeRole && out.treeRole!=='off') {
-      this.tree=new VideoTree(out.treeRole,text=>out.treeStatus?.(text),()=>this.onRouteReady?.(),out.treeBudget);
+      this.tree=new VideoTree(out.treeRole,text=>out.treeStatus?.(text),()=>this.onRouteReady?.(),out.treeBudget===0?12:out.treeBudget);
     }
     if(out.syncPlayout){
+      if(enabled)this.history=new ScreenHistory();
       this.relayQueue=new RelayQueue();
       this.playout=new ScreenPlayout({
         send:(id,msg)=>{
@@ -141,6 +189,10 @@ export class PairMedia {
         },
         audio:(id,ms)=>out.delayScreen?.(id,ms)
       });
+    }
+    if(enabled){
+      window.addEventListener?.('online',this.online);
+      this.network?.addEventListener('change',this.networkChanged);
     }
     routers.set(room,this);
     room.on(RoomEvent.DataReceived,this.signal)
@@ -225,6 +277,14 @@ export class PairMedia {
     }
   }
 
+  askForRepair(id:string,packet:Uint8Array<ArrayBuffer>){
+    const link=this.links.get(id);
+    if(!link?.repair || !this.history || this.disposed || !(this.localMask&2) ||
+       this.room.state!=='connected'|| !this.out.allowScreen(id))return;
+    void this.room.localParticipant.publishData(packet,{
+      topic:nackTopic,reliable:true,destinationIdentities:[id],
+    }).catch(()=>{});
+  }
   isRelay(peer:RemoteParticipant) {
     const link=this.links.get(peer.identity);
     return link?.member===peer && link.path==='relay';
@@ -237,6 +297,23 @@ export class PairMedia {
     if(!who || bytes.length>15000)return;
     if(name===syncTopic && bytes.length<=220 && this.links.get(who.identity)?.member===who)
       return this.playout?.message(who.identity,new TextDecoder().decode(bytes));
+    if(name===nackTopic){
+      const link=this.links.get(who.identity);
+      if(!link || link.member!==who || !link.repair || link.sid!==who.sid ||
+         this.mutedVideo.has(link.sid) || this.room.state!=='connected' ||
+         (this.relayQueue?.backlog??0)>256*1024)return;
+      const repair=this.history?.select(link.sid,bytes);
+      if(!repair)return;
+      // The original unreliable route may already be gone. Address the
+      // repair to one viewer over the authenticated, reliable SFU channel.
+      for(const packet of repair.packets){
+        void this.room.localParticipant.publishData(packet,{
+          topic:patchTopic,reliable:true,destinationIdentities:[who.identity],
+        }).catch(()=>{});
+      }
+      if(repair.sustained && link.path==='direct')this.tree?.relayVideo(link.sid);
+      return;
+    }
     if(name!==topic)return;
     const link=this.links.get(who.identity);
     if (link?.member===who) link.signal(bytes,who);
@@ -250,6 +327,7 @@ export class PairMedia {
       this.playout?.forget(id);
       this.mutedVideo.delete(link.sid);
       this.mutedAudio.delete(link.sid);
+      this.history?.forget(link.sid);
       this.links.delete(id);
       link.dispose();
     }
@@ -257,6 +335,13 @@ export class PairMedia {
       if (this.links.has(peer.identity)) continue;
       const link=new PeerLink(this.room,this.key,this.host,peer,this.out,{
         changed:this.reconcile,
+        prepare:async()=>{
+          // Warm the same capture, without mounting a second playback pipeline.
+          for(const [index,input] of this.inputs){
+            if(index===1&&this.mutedVideo.has(peer.sid) || index===2&&this.mutedAudio.has(peer.sid))continue;
+            await link.attach(index,input.track,input.options,true);
+          }
+        },
         speaking:this.updateSpeakers,
         control:text=>text.startsWith('clock:')?this.playout?.message(peer.identity,text.slice(6)):this.tree?.control(peer.sid,text,this.out.allowScreen(peer.identity)),
         video:(packet,member)=>{
@@ -342,6 +427,7 @@ export class PairMedia {
   }
   private clear = () => {
     this.rate=undefined;
+    this.history?.clear();
     this.relayQueue?.clear();
     this.playout?.reset();
     for (const link of this.links.values()) link.dispose();
@@ -366,12 +452,15 @@ export class PairMedia {
       .off(RoomEvent.TrackPublished,this.publication)
       .off(RoomEvent.ActiveSpeakersChanged,this.speakers)
       .off(RoomEvent.Disconnected,this.clear);
+    window.removeEventListener?.('online',this.online);
+    this.network?.removeEventListener('change',this.networkChanged);
     routers.delete(this.room);
   }
 }
 
 type Callbacks={
   changed:()=>void;
+  prepare:()=>Promise<void>;
   speaking:()=>void;
   control:(text:string)=>void;
   video:(packet:Uint8Array<ArrayBuffer>,peer:RemoteParticipant)=>void;
@@ -384,6 +473,7 @@ class PeerLink {
   private out: Output;
   private peer?: RemoteParticipant;
   private pc?: RTCPeerConnection;
+  stats(){return this.pc?.getStats()}
   private control?: RTCDataChannel;
   private frames?: RTCDataChannel;
   private slots: RTCRtpTransceiver[] = [];
@@ -401,6 +491,44 @@ class PeerLink {
   private lastVideo = 0;
   private lastDecoded = 0;
   private receivedHello = false;
+  private enabled=false;
+  repair=false;
+  private compatible=false;
+  private round=0;
+  private retryTimer?:number;
+  private failures=0;
+  private stableSince=0;
+  private degraded=0;
+  private lastCheck=-Infinity;
+  private lastRestart=-Infinity;
+  private localPath=false;
+  private refreshTimer?:number;
+  private probing=false;
+  private verifying=0;
+  private ping=0;
+  private remoteReady=false;
+  private prepared=false;
+  private preparing=false;
+  private probeAt=-Infinity;
+  get status(){
+    if(this.path==='relay' && this.enabled && this.compatible)
+      return this.probing?'检测直连中':'等待重试';
+    if(this.path==='direct' && this.degraded>0)return '链路波动';
+    return '';
+  }
+  // Reuse the panel's two-second transport samples. A single spike should
+  // never rebuild a media connection, nor should a similarly slow SFU win.
+  observe(sample?:{rtt?:number;loss?:number;kind?:string},serverRtt=0){
+    if(this.path!=='direct'||!sample){this.degraded=0;return false}
+    this.localPath=sample.kind==='lan'||sample.kind==='local';
+    const delay=sample.rtt,loss=sample.loss??0;
+    if((delay!==undefined && delay>Math.max(280,serverRtt+130))||loss>12){
+      if(++this.degraded>=3)this.fallback();
+      return false;
+    }
+    this.degraded=0;
+    return delay!==undefined && delay<165 && loss<3 && this.queued()<65536;
+  }
   path:LinkPath='checking';
   talking=false;
   readonly member:RemoteParticipant;
@@ -416,6 +544,7 @@ class PeerLink {
     this.callbacks=callbacks;
   }
   start(enabled:boolean) {
+    this.enabled=enabled;
     if (!enabled) return this.fallback();
     this.deadline=window.setTimeout(this.fallback,5500);
     this.monitor=window.setInterval(this.tick,500);
@@ -425,14 +554,14 @@ class PeerLink {
     return this.path==='direct' ? this.slots[index]?.sender : undefined;
   }
   async detach(index:number,track:MediaStreamTrack) {
-    const sender=this.sender(index);
+    const sender=this.slots[index]?.sender;
     if (sender?.track!==track) return;
     await sender.replaceTrack(null).catch(this.fallback);
     this.notify();
   }
-  async attach(index:number,track:MediaStreamTrack,options:TrackPublishOptions) {
+  async attach(index:number,track:MediaStreamTrack,options:TrackPublishOptions,warm=false) {
     if (this.sender(index)?.track===track) return;
-    if (this.path==='direct') {
+    if (this.path==='direct'||(warm && this.probing && this.pc)) {
       const pc = this.pc;
       try {
         const sender = this.slots[index].sender;
@@ -453,19 +582,49 @@ class PeerLink {
       }
     }
   }
+  // A new interface can expose a LAN route. For an active Internet peer
+  // refresh ICE in place, leaving the existing DTLS and media tracks intact.
+  recheck(){
+    if(this.disposed||!this.compatible||!this.enabled||this.probing||this.path==='checking'||
+       this.room.state!=='connected'||performance.now()-this.lastCheck<30000)return;
+    if(this.path==='direct' && this.localPath)return;
+    this.lastCheck=performance.now();
+    if(this.room.localParticipant.identity>this.member.identity)return void this.send('wake');
+    if(this.path==='relay'){
+      clearTimeout(this.retryTimer);
+      this.retryTimer=undefined;
+      this.scheduleRetry(4000);
+      return;
+    }
+    const pc=this.pc;
+    if(!pc||pc.signalingState!=='stable')return;
+    this.refreshTimer=window.setTimeout(()=>this.cancelRefresh(pc),8000);
+    void pc.createOffer({iceRestart:true}).then(offer=>{
+      if(pc===this.pc && this.refreshTimer!==undefined)return this.describe(pc,offer,'restart');
+    }).catch(()=>this.cancelRefresh(pc));
+  }
+  private cancelRefresh(pc:RTCPeerConnection){
+    if(this.pc!==pc)return;
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer=undefined;
+    if(pc.signalingState==='have-local-offer')void pc.setLocalDescription({type:'rollback'}).catch(()=>{});
+    if(pc.signalingState==='have-remote-offer')void pc.setRemoteDescription({type:'rollback'}).catch(()=>{});
+  }
   private async send(type:Signal['type'], sdp?:string) {
     const peer = this.peer;
     if (!peer) return;
+    const round=this.round;
     const me = this.room.localParticipant;
     try {
       // Bind the encrypted DTLS fingerprints to both current LiveKit sessions.
-      const data = await encryptJsonPayload(this.key,{from:me.sid,to:peer.sid,type,sdp});
-      if (peer!==this.peer && type!=='relay') return;
+      const data = await encryptJsonPayload(this.key,{from:me.sid,to:peer.sid,type,sdp,recover:this.enabled,repair:this.enabled && !!this.out.syncPlayout,round});
+      if (peer!==this.peer || round!==this.round || this.disposed || (this.path==='relay'&&!this.probing&&type!=='relay'&&type!=='wake')) return;
       const bytes = new TextEncoder().encode(data);
       if (bytes.length>15000) throw Error('SDP too large');
       await me.publishData(bytes,{reliable:true,topic,destinationIdentities:[peer.identity]});
     } catch {
-      if (type!=='relay' && peer===this.peer) this.fallback();
+      if(type==='wake'||type==='restart'||type==='resumed')return;
+      if (type!=='relay' && peer===this.peer && round===this.round) this.fallback();
     }
   }
   signal(bytes:Uint8Array,who:RemoteParticipant) {
@@ -474,9 +633,41 @@ class PeerLink {
       const msg = await decryptJsonPayload<Signal>(this.key,new TextDecoder().decode(bytes));
       const me = this.room.localParticipant;
       if (who!==this.peer || !msg || msg.to!==me.sid || msg.from!==who.sid) return;
-      if (msg.type==='relay') return this.fallback();
-      if (this.path!=='checking') return;
       const first = me.identity < who.identity;
+      const round=msg.round??0;
+      if(!Number.isSafeInteger(round)||round<0||!this.enabled)return;
+      if(msg.type==='probe'){
+        if(first || !msg.recover || !this.compatible || this.path!=='relay' ||
+          this.probing || round<=this.round || !msg.sdp || performance.now()-this.probeAt<3500)return;
+        this.beginProbe(round);
+        await this.answer(msg.sdp);
+        return;
+      }
+      if(round!==this.round)return;
+      if(msg.repair===true)this.repair=true;
+      if(msg.recover===true)this.compatible=true;
+      if(msg.type==='relay'){
+        if(msg.recover===false)this.compatible=false;
+        if(this.path==='relay'&&!this.probing)return this.scheduleRetry();
+        return this.fallback();
+      }
+      if(msg.type==='wake' && first)return this.recheck();
+      if(this.path==='relay' && !this.probing)return this.scheduleRetry();
+      if(this.path==='direct'){
+        const pc=this.pc;
+        if(!pc||!msg.sdp||!this.compatible)return;
+        try{
+          if(!first && msg.type==='restart' && pc.signalingState==='stable' && performance.now()-this.lastRestart>=25000){
+            this.lastRestart=performance.now();
+            await pc.setRemoteDescription({type:'offer',sdp:msg.sdp});
+            if(pc===this.pc)await this.describe(pc,await pc.createAnswer(),'resumed');
+          }else if(first && msg.type==='resumed' && this.refreshTimer!==undefined && pc.signalingState==='have-local-offer'){
+            await pc.setRemoteDescription({type:'answer',sdp:msg.sdp});
+            this.cancelRefresh(pc);
+          }
+        }catch{this.cancelRefresh(pc)}
+        return;
+      }
       if (msg.type==='hello') {
         if (this.receivedHello) return;
         this.receivedHello = true;
@@ -487,27 +678,33 @@ class PeerLink {
           await this.describe(pc,await pc.createOffer());
         }
       } else if (!first && msg.type==='offer' && msg.sdp && !this.pc) {
-        const pc = this.createConnection(false);
-        await pc.setRemoteDescription({type:'offer',sdp:msg.sdp});
-        if (pc.connectionState==='closed') return;
-        // Answer using the offer's three m-lines. Pre-adding transceivers on
-        // both ends creates unassociated senders and one-way media in Chromium.
-        this.slots = pc.getTransceivers();
-        if (this.slots.map(t=>t.receiver.track.kind).join()!=='audio,video,audio') return this.fallback();
-        for (const slot of this.slots) slot.direction='sendrecv';
-        await this.describe(pc,await pc.createAnswer());
+        await this.answer(msg.sdp);
       } else if (first && msg.type==='answer' && msg.sdp && this.pc?.signalingState==='have-local-offer') {
         await this.pc.setRemoteDescription({type:'answer',sdp:msg.sdp});
       }
     }).catch(()=>{ if (who===this.peer) this.fallback(); });
   };
 
-  private async describe(pc:RTCPeerConnection,description:RTCSessionDescriptionInit) {
+  private async answer(sdp:string){
+    const pc = this.createConnection(false);
+    await pc.setRemoteDescription({type:'offer',sdp});
+    if (pc!==this.pc || pc.connectionState==='closed') return;
+    // Answer using the offer's three m-lines. Pre-adding transceivers on
+    // both ends creates unassociated senders and one-way media in Chromium.
+    this.slots = pc.getTransceivers();
+    if (this.slots.map(t=>t.receiver.track.kind).join()!=='audio,video,audio') return this.fallback();
+    for (const slot of this.slots) slot.direction='sendrecv';
+    await this.describe(pc,await pc.createAnswer());
+  }
+
+  private async describe(pc:RTCPeerConnection,description:RTCSessionDescriptionInit,refresh?:'restart'|'resumed') {
     await pc.setLocalDescription(description);
     // A single authenticated SDP message includes host and server-reflexive ICE candidates.
     if (pc.iceGatheringState!=='complete') await new Promise<void>(resolve=>{
       const finish = () => { clearTimeout(timer); pc.onicegatheringstatechange=null; resolve(); };
-      const timer = window.setTimeout(finish,1150);
+      // Preserve the overall fallback deadline. Let ICE test host, IPv6 and
+      // reflected candidates together instead of guessing from an IP prefix.
+      const timer = window.setTimeout(finish,this.out.gatherMs?.() ?? 1150);
       pc.onicegatheringstatechange=()=>{ if (pc.iceGatheringState==='complete') finish(); };
     });
     if (pc!==this.pc || !pc.localDescription) return;
@@ -519,7 +716,7 @@ class PeerLink {
       const opus = lines[system].match(/a=rtpmap:(\d+) opus\//i)?.[1];
       if (opus) lines[system] = lines[system].replace(new RegExp('a=fmtp:'+opus+' [^\\r\\n]+'), '$&;stereo=1;sprop-stereo=1');
     }
-    await this.send(description.type==='offer'?'offer':'answer',lines.join('m='));
+    await this.send(refresh ?? (this.probing && description.type==='offer'?'probe':description.type as 'offer'|'answer'),lines.join('m='));
   }
 
   private createConnection(offerer=true) {
@@ -553,14 +750,19 @@ class PeerLink {
     const ready = () => control.readyState==='open' && frames.readyState==='open';
     const activate = () => {
       if (pc!==this.pc || !ready() || !this.lastSeen) return;
-      if (this.path==='checking') {
+      if(this.probing && (!this.prepared || !this.remoteReady || this.verifying<3))return;
+      if (this.path==='checking'||this.probing) {
         // Chromium can deliver SCTP heartbeats while setRemoteDescription(answer)
         // is still committing the RTP directions. Wait for stable signaling or
         // the existing deadline rather than downgrading an already healthy pair.
         if (pc.signalingState!=='stable' || this.slots.some(t=>t.currentDirection==null)) return;
         if (this.slots.length!==3 || this.slots.some(t=>t.currentDirection!=='sendrecv')) return fail();
         clearTimeout(this.deadline);
+        this.probing=false;
+        this.stableSince=performance.now();
         this.path='direct';
+        // Replace any SFU input before an asynchronous unsubscribe arrives.
+        this.mount();
         this.callbacks.changed();
       }
       this.mount();
@@ -573,6 +775,29 @@ class PeerLink {
     };
     control.onmessage = e=>{
       if (pc!==this.pc || typeof e.data!=='string') return;
+      if(e.data.startsWith('route:')){
+        if(!this.round)return;
+        if(e.data==='route:ready'){
+          this.remoteReady=true;
+          activate();
+        }else if(/^route:ping:[0-9.]{1,24}$/.test(e.data)){
+          try { control.send('route:pong:'+e.data.slice(11)); } catch {fail()}
+        }else if(this.probing && this.ping && e.data==='route:pong:'+this.ping){
+          this.verifying=performance.now()-this.ping<175 ? this.verifying+1 : 0;
+          this.ping=0;
+          if(this.verifying>=3 && !this.preparing && pc.signalingState==='stable' &&
+             this.slots.length===3 && this.slots.every(t=>t.currentDirection==='sendrecv')){
+            this.preparing=true;
+            void this.callbacks.prepare().then(()=>{
+              if(this.pc!==pc || !this.probing)return;
+              this.prepared=true;
+              control.send('route:ready');
+              activate();
+            }).catch(fail);
+          }
+        }
+        return;
+      }
       if (!/^[0-7]$/.test(e.data)) {
         if (this.path==='direct') this.callbacks.control(e.data);
         return;
@@ -610,6 +835,12 @@ class PeerLink {
     if (this.path==='checking') {
       if (!this.receivedHello) void this.send('hello');
       else if (this.frames?.readyState==='open') this.notify();
+    }
+    if(this.probing && this.frames?.readyState==='open' && this.control?.readyState==='open'){
+      if(this.ping)this.verifying=0;
+      this.ping=performance.now();
+      try {this.control.send('route:ping:'+this.ping)} catch {return this.fallback()}
+      this.notify();
     }
     if (this.path!=='direct' || !this.peer) return;
     if (performance.now()-this.lastSeen>4000 || this.pc?.connectionState==='closed') return this.fallback();
@@ -673,22 +904,57 @@ class PeerLink {
     }
     this.fallback();
   }
+  // Only one side builds a replacement link. Keep routing to the SFU until
+  // both endpoints confirm a warm replacement; never swap a live capture.
+  private scheduleRetry(early?:number){
+    if(this.disposed || !this.enabled || !this.compatible || this.retryTimer!==undefined ||
+       this.path!=='relay' || this.probing || this.room.localParticipant.identity>=this.member.identity)return;
+    const delay=early??Math.min(120000,9000*2**Math.min(4,this.failures));
+    this.retryTimer=window.setTimeout(()=>{
+      this.retryTimer=undefined;
+      if(this.disposed || this.path!=='relay'|| !this.enabled || !this.compatible)return;
+      if(this.room.state!=='connected')return this.scheduleRetry();
+      this.beginProbe(this.round+1);
+      try{
+        const pc=this.createConnection();
+        void pc.createOffer().then(offer=>{
+          if(pc===this.pc)return this.describe(pc,offer);
+        }).catch(()=>{if(pc===this.pc)this.fallback()});
+      }catch{this.fallback()}
+    },delay);
+  }
+  private beginProbe(round:number){
+    this.probing=true;
+    this.probeAt=performance.now();
+    this.round=round;
+    this.deadline=window.setTimeout(this.fallback,8500);
+    this.monitor=window.setInterval(this.tick,500);
+  }
   fallback = () => {
-    if (this.disposed || this.path==='relay') return;
+    if (this.disposed || (this.path==='relay'&&!this.probing)) return;
+    const alreadyRelayed=this.path==='relay';
+    if(this.probing || (this.round>0 && performance.now()-this.stableSince<30000))this.failures++;
+    else this.failures=0;
     void this.send('relay');
     this.closePeer();
     this.path='relay';
-    this.callbacks.changed();
+    if(!alreadyRelayed)this.callbacks.changed();
+    this.scheduleRetry();
   };
   private closePeer = () => {
     clearTimeout(this.deadline);
     clearInterval(this.monitor);
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer=undefined;
+    this.localPath=false;
     this.remoteMask = 0;
-    this.mount();
+    if(this.mounted)this.mount();
     this.talking=false;
     const pc = this.pc;
     this.pc = undefined;
-    this.peer = undefined;
+    this.probing=this.prepared=this.preparing=this.remoteReady=false;
+    this.degraded=this.verifying=this.ping=this.lastSeen=0;
+    this.pressure=undefined;
     this.control = undefined;
     this.frames = undefined;
     this.slots = [];
@@ -697,6 +963,8 @@ class PeerLink {
   };
   dispose() {
     this.disposed=true;
+    clearTimeout(this.retryTimer);
     this.closePeer();
+    this.peer=undefined;
   }
 }

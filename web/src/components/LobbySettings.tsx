@@ -64,7 +64,7 @@ export function LobbySettings({
           <button type="button" className="lobby-button" onClick={() => { close(); onSelectTeam(); }}>选择主队</button>
         </div>
         <label className="flex min-h-10 items-center justify-between gap-3 text-sm">
-          <span>进房动画</span>
+          <span>进房与灯光动画</span>
           <input type="checkbox" checked={roomEntryAnimation}
             onChange={event => onRoomEntryAnimationChange(event.currentTarget.checked)} />
         </label>
