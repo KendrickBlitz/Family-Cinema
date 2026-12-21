@@ -111,9 +111,8 @@ if ((Test-Path -LiteralPath $OutDir -PathType Leaf) -or
     throw 'OutDir must be a directory and ZipPath must be a file.'
 }
 
-$env:RUSTUP_HOME = 'I:\DevTools\Rust\rustup'
-$env:CARGO_HOME = 'I:\DevTools\Rust\cargo'
-$env:PATH = "I:\DevTools\Rust\cargo\bin;$env:PATH"
+. (Join-Path $PSScriptRoot 'workstation.ps1')
+Initialize-SyncStageRust
 $desktop = Join-Path $repo 'desktop'
 $webDist = Join-Path $repo 'web\dist'
 

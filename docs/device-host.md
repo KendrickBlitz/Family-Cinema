@@ -27,7 +27,7 @@ Windows 5.1.5 直接显示「创建房间」和「加入房间」。使用「高
 
 5.1.1 正式版保留「切换到智能开房实验」和原开房码。预览版首次授权时也能点「仅本次使用旧开房码」。旧码不会登记设备。知道旧码的人仍能用它开房，撤销单台设备不能阻止这种方式。请勿将旧码作为新设备邀请码分发。
 
-协调服务使用带有内置 `node:sqlite` 的 Node 22 环境，已测试 22.23.3。构建后同步 `dist/coordinator.js`、`dist/deviceAccess.js` 和 `deploy/room-lab/compose.yaml`。先确认无人使用并备份，保留现有 `LAB_ACCESS` 和媒体配置。确保宿主机 `devices` 目录归容器 UID 1000 可写，并限制其他用户访问。只需重建 coordinator。检查现有 `/api/health` 返回 `deviceAuth` 和 `media` 均为 true。
+协调服务使用带有内置 `node:sqlite` 的 Node 22 环境，已测试 22.23.3。首次迁移先按[私有部署配置](private-deployment.md)补齐服务器现有 `.env`，禁止覆盖原配置。构建后同步 `dist/coordinator.js`、`dist/deviceAccess.js` 和 `deploy/room-lab/compose.yaml`。先确认无人使用并备份，保留现有 `LAB_ACCESS` 和媒体配置。确保宿主机 `devices` 目录归容器 UID 1000 可写，并限制其他用户访问。只需重建 coordinator。检查现有 `/api/health` 返回 `deviceAuth` 和 `media` 均为 true。
 
 授权保存在 `LAB_DEVICE_DB=/devices/grants.sqlite` 挂载卷，需与应用分开备份。服务器仅保存邀请码和随机设备凭证的摘要、备注及授权时间信息。管理命令只通过 SSH 在容器内运行。Windows 使用 DPAPI 保护 `%LOCALAPPDATA%\SyncStage3D\host-device.dat`。首次兑换前先写入 `.pending` 文件，收到成功回复后再改名。浏览器存储和分享链接均不包含设备凭证。重新安装系统或更换用户时请重新授权。
 

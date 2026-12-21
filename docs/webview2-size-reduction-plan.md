@@ -49,8 +49,8 @@
 |---|---|---|
 | Win32 + WebView2 窗口宿主、Chromium 启动开关透传、私网自签证书信任、本地回环 UI/防盗链代理 | **高（95%+）** | 本机已安装 `EdgeWebView2 158.0.4370.61` 与 `Windows SDK 10.0.26100.0`；全部对应 `WebView2.h` 成熟稳定接口 |
 | `server/src`（2,678 行 TS）迁移为同进程 Rust 嵌入式服务端（`axum` + `socketioxide`） | **高（95%+）** | 路由与 Socket.IO 事件边界完全清晰；LiveKit 服务端交互实测仅 1 个 HS256 JWT + 2 个 Twirp JSON POST，无需引入 Protobuf |
-| `wasapi-capture.rs` 并入主进程 + UPnP IGD + 防火墙 UAC + 文件夹选择器 | **高（98%）** | `wasapi-capture.rs` 本身就是纯零依赖 Rust；UPnP 逻辑仅 340 行（[upnpHelper.cjs](file:///i:/Family-Cinema/electron/upnpHelper.cjs)） |
-| **OBS 级静默选屏/选窗采集 + 1080p60/1440p60 CS2 帧时间无回退** | **中-高（需阶段 2 实测把关）** | Edge WebView2 无 Electron 的 `setDisplayMediaRequestHandler` 静默源绑定；我们采用 **DXGI/WGC 原生采集 → GPU D3D11 转 NV12 → `ICoreWebView2SharedBuffer` 零序列化共享内存 → `VideoFrame` + `MediaStreamTrackGenerator` → 现有 `livekit-client` 硬编/E2EE**。此路径比 Electron 多一次 GPU→CPU→GPU 帧拷贝（1080p60 NV12 约 186 MB/s），**必须在阶段 2 跑完 [cs2-screen-share.md](file:///i:/Family-Cinema/docs/cs2-screen-share.md) 帧时间验收**；若 P99 或编码耗时超阈值，则立即切换至文档 3.4 节预留的 **Fallback 方案 B**（D3D11 零回读 Media Foundation 硬编 + 轻量 `str0m` RTP 推流） |
+| `wasapi-capture.rs` 并入主进程 + UPnP IGD + 防火墙 UAC + 文件夹选择器 | **高（98%）** | `wasapi-capture.rs` 本身就是纯零依赖 Rust；UPnP 逻辑仅 340 行（[upnpHelper.cjs](../electron/upnpHelper.cjs)） |
+| **OBS 级静默选屏/选窗采集 + 1080p60/1440p60 CS2 帧时间无回退** | **中-高（需阶段 2 实测把关）** | Edge WebView2 无 Electron 的 `setDisplayMediaRequestHandler` 静默源绑定；我们采用 **DXGI/WGC 原生采集 → GPU D3D11 转 NV12 → `ICoreWebView2SharedBuffer` 零序列化共享内存 → `VideoFrame` + `MediaStreamTrackGenerator` → 现有 `livekit-client` 硬编/E2EE**。此路径比 Electron 多一次 GPU→CPU→GPU 帧拷贝（1080p60 NV12 约 186 MB/s），**必须在阶段 2 跑完 [cs2-screen-share.md](../docs/cs2-screen-share.md) 帧时间验收**；若 P99 或编码耗时超阈值，则立即切换至文档 3.4 节预留的 **Fallback 方案 B**（D3D11 零回读 Media Foundation 硬编 + 轻量 `str0m` RTP 推流） |
 
 ---
 
@@ -101,12 +101,12 @@ flowchart TB
    - 按 W3C Secure Contexts 与 Chromium 规范，`http://127.0.0.1:*` **既是安全上下文**（`crypto.subtle` PBKDF2/AES-GCM E2EE、`AudioWorklet`、`RTCRtpScriptTransform`、`MediaStreamTrackGenerator`、`navigator.mediaDevices` 全部可用），**又是 `http://` 源**（访问局域网/公网 IP 的 HTTP/WS 房间和第三方媒体流均零 Mixed Content 阻塞）；
    - 固定首选端口 `17321` 可保证 `localStorage`（编码器选择、空间语音偏好、房间槽位 URL、虚拟形象）在重启后持续生效。
 3. **多域名 Referer 与 CORS 响应头改写（替代 Electron `session.webRequest`）**：
-   - 前端调用 `window.syncstageDesktop.setRefererRule({ url, referer })` 时，Rust 侧维护与原 [main.cjs](file:///i:/Family-Cinema/electron/main.cjs#L569-L584) 相同的 16 条 LRU 域名规则表 `refererRulesByHost`；
+   - 前端调用 `window.syncstageDesktop.setRefererRule({ url, referer })` 时，Rust 侧维护与原 [main.cjs](../electron/main.cjs#L569-L584) 相同的 16 条 LRU 域名规则表 `refererRulesByHost`；
    - WebView2 侧注册 `WebResourceRequested`（过滤 `https://*` 与非本机 `http://*` 的媒体/子资源请求）：
      - 命中规则（或需要跨域匿名加载的外部视频流 CDN）时，由 Rust 内置 `reqwest`（复用连接池）代为透传上游请求（携带 `Referer`、`Origin`、`Range`），并在返回给 WebView2 的 `ICoreWebView2WebResourceResponse`（流式 `IStream`）中按原逻辑：若无 `Access-Control-Allow-Credentials: true`，则清除原 `Access-Control-Allow-Origin` 变体并统一写入 `*`；
      - 备选简化实现：若某些大视频分片在 `ICoreWebView2WebResourceResponse` 的 `IStream` 取消/Seek 语义上存在 Edge 边角问题，可直接通过同进程 `http://127.0.0.1:17321/__media_relay` 307 重定向或 `fetch`/URL 改写完成流式 206 Range 透传。两者全程均在用户本机完成，**云服务商 100% 不可见，完全维持零知识 E2EE 保证**。
 4. **Chromium 启动参数与自签证书信任**：
-   - 在创建 `CoreWebView2Environment` 时，通过 `ICoreWebView2EnvironmentOptions::SetAdditionalBrowserArguments` 完整写入原 [main.cjs](file:///i:/Family-Cinema/electron/main.cjs#L9-L28) 的全部参数：
+   - 在创建 `CoreWebView2Environment` 时，通过 `ICoreWebView2EnvironmentOptions::SetAdditionalBrowserArguments` 完整写入原 [main.cjs](../electron/main.cjs#L9-L28) 的全部参数：
      ```text
      --disable-renderer-backgrounding
      --disable-background-timer-throttling
@@ -118,21 +118,21 @@ flowchart TB
      --enable-features=WebRtcAllowH265Send,WebRtcAllowH265Receive,PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport,MediaFoundationH264CbpEncoding
      --autoplay-policy=no-user-gesture-required
      ```
-   - 监听 `ICoreWebView2_14::add_ServerCertificateErrorDetected`，仅对 `is_private_lan_host`（`localhost`、`127.0.0.1`、`::1`、`*.local`、RFC1918 私网 IPv4）返回 `COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW`，其余一律拒绝（与原 [main.cjs](file:///i:/Family-Cinema/electron/main.cjs#L444-L465) 完全一致）。
+   - 监听 `ICoreWebView2_14::add_ServerCertificateErrorDetected`，仅对 `is_private_lan_host`（`localhost`、`127.0.0.1`、`::1`、`*.local`、RFC1918 私网 IPv4）返回 `COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW`，其余一律拒绝（与原 [main.cjs](../electron/main.cjs#L444-L465) 完全一致）。
 
 ### 3.3 `window.syncstageDesktop` 14 项桥接 API 1:1 映射表
 
-通过 `ICoreWebView2::AddScriptToExecuteOnDocumentCreated` 注入轻薄 JS 垫片，对外暴露与 [web/src/vite-env.d.ts](file:///i:/Family-Cinema/web/src/vite-env.d.ts#L52-L120) **完全一致的签名**：
+通过 `ICoreWebView2::AddScriptToExecuteOnDocumentCreated` 注入轻薄 JS 垫片，对外暴露与 [web/src/vite-env.d.ts](../web/src/vite-env.d.ts#L52-L120) **完全一致的签名**：
 
 | 原 Electron API | WebView2 原生实现通道 | 关键细节 |
 |---|---|---|
-| `isDesktop` / `windowsDisplayCapture` | 常量 `true` / `true` | 与 [ObsScreenShareModal.tsx](file:///i:/Family-Cinema/web/src/components/ObsScreenShareModal.tsx) 游戏显示器切换 UI 联动 |
+| `isDesktop` / `windowsDisplayCapture` | 常量 `true` / `true` | 与 [ObsScreenShareModal.tsx](../web/src/components/ObsScreenShareModal.tsx) 游戏显示器切换 UI 联动 |
 | `setRefererRule({ url, referer })` | 同步/优先 `postMessage` + 同步 XHR 到 `127.0.0.1:17321/__internal/referer`（带启动随机 Token） | 保持原 `ipcRenderer.sendSync` 的**同步生效**语义，确保紧随其后的 `<video>.src = url` 不会竞态漏掉 Referer |
 | `listCaptureSources()` | JSON-RPC (`postMessage`) → Rust `capture::enumerate` | 返回显示器 + 窗口列表、320×180 JPEG/PNG 缩略图 DataURL、应用图标 DataURL；`id` 格式保持 `screen:<HMONITOR>:0` / `window:<HWND>:0` |
 | `prepareCapture({ sourceId, audioMode })` | JSON-RPC → Rust 缓存采集配置 | 返回 `{ ok: true, wasapiAvailable: true }`（因 WASAPI 已内置主 exe，永远可用） |
 | `startWasapiCapture({ mode, sourceId })` | JSON-RPC → Rust `capture::wasapi` | 同进程启动 `VAD\Process_Loopback`，48kHz 立体声 Float32 20ms（7,680 B）写入专用 `SharedBuffer` 环形槽 |
 | `stopWasapiCapture()` | JSON-RPC → 置位 `STOP_FLAG` 并安全释放 COM | 窗口导航或关闭时同步自动停止 |
-| `onWasapiPcm(cb)` | WebView2 `chrome.webview.addEventListener('sharedbufferreceived', ...)` | 读取 7,680 B `Uint8Array` 切片回调给 [useVoiceAndScreen.ts](file:///i:/Family-Cinema/web/src/hooks/useVoiceAndScreen.ts#L933-L938) 的 `AudioWorkletNode` |
+| `onWasapiPcm(cb)` | WebView2 `chrome.webview.addEventListener('sharedbufferreceived', ...)` | 读取 7,680 B `Uint8Array` 切片回调给 [useVoiceAndScreen.ts](../web/src/hooks/useVoiceAndScreen.ts#L933-L938) 的 `AudioWorkletNode` |
 | `resolveStreamLocal({ url, cookie })` | JSON-RPC → Rust `server::stream_resolver` | 直接复用嵌入式服务端的直链 / B站直播 / B站视频 / `yt-dlp` 解析器，消除原 `main.cjs` 与 `streamResolver.ts` 两份重复代码 |
 | `getLocalServerStatus()` | JSON-RPC → Rust `LocalServerManager` | 返回完整 `LocalServerStatus` JSON，字段名 100% 对齐 |
 | `startLocalServer(opts)` | JSON-RPC → 同进程启动 Axum/Socketioxide + Job Object 启动 `livekit-server.exe` + UPnP | 自动读写 `%APPDATA%/SyncStage3D/local-server-config.json` |
@@ -163,7 +163,7 @@ flowchart TB
 
 ### 3.5 嵌入式服务端 1:1 功能对齐清单（原 `server/src` → Rust `desktop/src/server/`）
 
-完整复刻 [server/src/index.ts](file:///i:/Family-Cinema/server/src/index.ts)、[roomStore.ts](file:///i:/Family-Cinema/server/src/roomStore.ts)、[nasLibrary.ts](file:///i:/Family-Cinema/server/src/nasLibrary.ts)、[soundboard.ts](file:///i:/Family-Cinema/server/src/soundboard.ts)、[streamResolver.ts](file:///i:/Family-Cinema/server/src/streamResolver.ts)、[livekit.ts](file:///i:/Family-Cinema/server/src/livekit.ts) 的全部协议细节：
+完整复刻 [server/src/index.ts](../server/src/index.ts)、[roomStore.ts](../server/src/roomStore.ts)、[nasLibrary.ts](../server/src/nasLibrary.ts)、[soundboard.ts](../server/src/soundboard.ts)、[streamResolver.ts](../server/src/streamResolver.ts)、[livekit.ts](../server/src/livekit.ts) 的全部协议细节：
 
 - **HTTP 接口（Axum）**：
   - `GET /api/health`、`POST /api/auth/host`
@@ -250,7 +250,7 @@ I:\Family-Cinema\
 ### 阶段 2：原生音视频采集管线（DXGI + WGC + WASAPI）与高刷帧时间硬门禁（3–4 天）
 - **开发任务**：
   1. 实现 `capture/enumerate.rs`（显示器 + 窗口枚举、过滤 DWM Cloaked 窗口、320×180 缩略图、窗口图标）；
-  2. 将 [wasapi-capture.rs](file:///i:/Family-Cinema/electron/tools/wasapi-capture.rs) 迁入 `capture/wasapi.rs`，同进程通过 `SharedBuffer` 输出 20ms 立体声 Float32 PCM 给前端 `AudioWorkletNode`；
+  2. 将 [wasapi-capture.rs](../electron/tools/wasapi-capture.rs) 迁入 `capture/wasapi.rs`，同进程通过 `SharedBuffer` 输出 20ms 立体声 Float32 PCM 给前端 `AudioWorkletNode`；
   3. 实现 `capture/dxgi_screen.rs`（整屏 DXGI Desktop Duplication）与 `capture/wgc_window.rs`（单窗 WGC）+ D3D11 `ID3D11VideoProcessor` GPU BGRA→NV12 缩放；
   4. 通过 `ICoreWebView2Environment12::CreateSharedBuffer` + `preload.js` 的 `getDisplayMedia` 垫片（`VideoFrame` + `MediaStreamTrackGenerator`）无缝接入现有 `useVoiceAndScreen.ts`；
   5. 确认浏览器直访模式仍走原生 `getDisplayMedia` 不受影响。
@@ -258,7 +258,7 @@ I:\Family-Cinema\
   - 实测 `probeVideoCodecCapabilities` 正确识别 H.265/AV1 硬件编码与 `backupCodec` H.264 备份轨；
   - 实测窗口独占采音（`window`）与剔除本软件系统采音（`system_no_self`）均零回声、音画同步；
   - 实测 E2EE 开启下 H.265/H.264 投屏端到端正常解密播放；
-  - 按 [cs2-screen-share.md](file:///i:/Family-Cinema/docs/cs2-screen-share.md) 跑 1080p60（及 1440p60）高刷游戏对照验收：若帧时间 P99 与每帧编码耗时与 Electron 基线持平或更优，则门禁通过进入阶段 3；**若发现明显性能回退，则在此处切入 3.4 节 Fallback 方案 B（D3D11 Media Foundation 零回读硬编 + `str0m`）**。
+  - 按 [cs2-screen-share.md](../docs/cs2-screen-share.md) 跑 1080p60（及 1440p60）高刷游戏对照验收：若帧时间 P99 与每帧编码耗时与 Electron 基线持平或更优，则门禁通过进入阶段 3；**若发现明显性能回退，则在此处切入 3.4 节 Fallback 方案 B（D3D11 Media Foundation 零回读硬编 + `str0m`）**。
 
 ### 阶段 3：嵌入式 Rust 服务端 + 一键家庭/公网开服（3–4 天）
 - **开发任务**：
@@ -293,7 +293,7 @@ I:\Family-Cinema\
 
 ### 阶段 6：全量回归验收、安全合规与文档收尾（1 天）
 - 对照下节验收矩阵完成终验；
-- 更新 [README.md](file:///i:/Family-Cinema/README.md) 与 [docs/cs2-screen-share.md](file:///i:/Family-Cinema/docs/cs2-screen-share.md)；
+- 更新 [README.md](../README.md) 与 [docs/cs2-screen-share.md](../docs/cs2-screen-share.md)；
 - 清理本地 `data/desktop-release/dist-*` 历史临时目录（仅在确认不再需要历史对照组后）。
 
 ---
@@ -304,8 +304,8 @@ I:\Family-Cinema\
 |---|---|---|
 | **体积四口径审计** | 1) 解包目录 Logical Size；2) NTFS Size on Disk；3) 完整跑完所有功能后 `%TEMP%` 峰值与 `userData` 增量；4) 便携 ZIP 体积 | 阶段 4 Logical Size **≤ 100.92 MB**；阶段 5 **≤ 65 MB**；无隐性运行期下载作弊 |
 | **内存与冷启动** | 启动到主界面可交互耗时；空房/3D 影厅/投屏 3 档进程树 Private Commit 总和 | **VMMap / Task Manager / WPR**；相比 Electron 36 显著降低进程数与内存占用 |
-| **高刷游戏投屏** | CS2 窗口采集 vs 显示器整屏 DXGI 采集；1080p60 / 1440p60；H.265 硬编 + H.264 `backupCodec`；切回游戏暂停预览再切回恢复 | **PresentMon + WebRTC `outbound-rtp` / `inbound-rtp` 原始 JSON**（遵循 [cs2-screen-share.md](file:///i:/Family-Cinema/docs/cs2-screen-share.md)） |
-| **音频与防回声** | 1) 窗口独占 WASAPI 采音；2) 剔除本软件系统采音；3) 好友普通语音 vs 空间语音切换与暂停恢复防重复播放；4) RNNoise AI 降噪；5) 电影环绕声开关 | 复跑现有 [test-voice-playback.cjs](file:///i:/Family-Cinema/electron/tools/test-voice-playback.cjs) 与 [test-received-voice.cjs](file:///i:/Family-Cinema/electron/tools/test-received-voice.cjs) 逻辑 + 双机实听验证 |
+| **高刷游戏投屏** | CS2 窗口采集 vs 显示器整屏 DXGI 采集；1080p60 / 1440p60；H.265 硬编 + H.264 `backupCodec`；切回游戏暂停预览再切回恢复 | **PresentMon + WebRTC `outbound-rtp` / `inbound-rtp` 原始 JSON**（遵循 [cs2-screen-share.md](../docs/cs2-screen-share.md)） |
+| **音频与防回声** | 1) 窗口独占 WASAPI 采音；2) 剔除本软件系统采音；3) 好友普通语音 vs 空间语音切换与暂停恢复防重复播放；4) RNNoise AI 降噪；5) 电影环绕声开关 | 复跑现有 [test-voice-playback.cjs](../electron/tools/test-voice-playback.cjs) 与 [test-received-voice.cjs](../electron/tools/test-received-voice.cjs) 逻辑 + 双机实听验证 |
 | **全链路零知识 E2EE** | 开启云端 E2EE 模式：音视频帧加密、加密媒体信封、加密聊天弹幕、5 秒密文语音气泡、`.enc` 加密音效上传、桌面本地解析不走云端 | 抓包确认服务端与 LiveKit 仅见密文；客户端正确解密 |
 | **媒体播放与 NAS** | 直链 HLS/FLV/MP4、B站直播、B站 BV/av/b23.tv 双轨、第三方平台（`yt-dlp`）、主副双源画中画、NAS 206 Range 播放、MKV Remux、SRT/ASS→WebVTT 字幕、外网限码率仪表盘 | 全协议端到端播放与拖动 Seek 无报错、无跨域/403 防盗链失败 |
 | **一键家庭/公网开服** | 局域网开服、公网 IP/DDNS 开服、UPnP 自动映射与退出清理、防火墙 UAC 放行、私网 Caddy 自签 HTTPS 自动信任、手机/浏览器好友加入与审批/踢人 | 双机/异网实测连通；强杀进程后 `tasklist` 无残留 `livekit-server.exe` |

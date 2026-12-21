@@ -12,13 +12,13 @@
 | 工具 / 运行时 | 状态 | 实测路径 / 版本 | 阶段需求 |
 |---|---|---|---|
 | **Edge WebView2 Runtime** | ✅ 就绪 | `158.0.4370.61` (`C:\Program Files (x86)\Microsoft\EdgeWebView\Application`) | 阶段 1–6 必需 |
-| **MSVC C++ 工具链** | ✅ 就绪 | `I:\VS\VC\Auxiliary\Build\vcvars64.bat` | 阶段 1–6 必需（Rust MSVC 链接器） |
+| **MSVC C++ 工具链** | ✅ 就绪 | `%VSINSTALLDIR%\VC\Auxiliary\Build\vcvars64.bat` | 阶段 1–6 必需（Rust MSVC 链接器） |
 | **Windows 10/11 SDK** | ✅ 就绪 | `10.0.26100.0` (`C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe`) | 阶段 1–6 必需（Win32/DXGI/WGC/WASAPI） |
 | **Node.js / npm** | ✅ 就绪 | `Node v26.13.0` (`C:\Program Files\nodejs\node.exe`, `npm.cmd`) | 前端 `web/` 构建必需（PowerShell 需调用 `npm.cmd` 避开 ExecutionPolicy） |
 | **FFmpeg / FFprobe** | ✅ 就绪 | `ffmpeg-9.0.1-full_build` | 阶段 3 NAS Remux/字幕回归测试、阶段 5 音效转码 |
 | **Python / Git / winget** | ✅ 就绪 | Python 3.12 / Git 2.56 / `winget.exe` | 脚本分析、版本控制、包管理 |
-| **Rust (`rustup` / `rustc` / `cargo`)** | ✅ 就绪 | `rustc 1.100.1` / `cargo 1.100.1` (`I:\DevTools\Rust`，已自动链接 `I:\VS` MSVC 与 WinSDK 10.0.26100.0，实测编译 `wasapi-capture.rs` 通过) | 阶段 1–6 必需（`x86_64-pc-windows-msvc`） |
-| **Go (`go`)** | ❌ 缺失 | 未在 `PATH` 或 `I:\` 找到 | 仅阶段 5 裁剪 `livekit-server.exe` 时需要（阶段 1–4 不需要） |
+| **Rust (`rustup` / `rustc` / `cargo`)** | ✅ 就绪 | `rustc 1.100.1` / `cargo 1.100.1` (`$env:LOCALAPPDATA\Rust`，已自动链接 `%VSINSTALLDIR%` MSVC 与 WinSDK 10.0.26100.0，实测编译 `wasapi-capture.rs` 通过) | 阶段 1–6 必需（`x86_64-pc-windows-msvc`） |
+| **Go (`go`)** | ❌ 缺失 | 未在 `PATH` 找到 | 仅阶段 5 裁剪 `livekit-server.exe` 时需要（阶段 1–4 不需要） |
 
 ---
 
@@ -58,15 +58,15 @@
 
 ## 4. 进入阶段 1 前的唯一环境补齐项
 
-本机已有 `I:\VS`（MSVC）与 `Windows SDK 10.0.26100.0`，只需安装 **Rust (`x86_64-pc-windows-msvc`)**：
+本机已有 `%VSINSTALLDIR%`（MSVC）与 `Windows SDK 10.0.26100.0`，只需安装 **Rust (`x86_64-pc-windows-msvc`)**：
 
 ```powershell
-# 方案 A：默认安装到用户目录（C:\Users\Fundoomask\.cargo & .rustup）
+# 方案 A：默认安装到用户目录（%USERPROFILE%\.cargo & .rustup）
 winget install -e --id Rustlang.Rustup
 
-# 方案 B：如希望与 I:\VS、I:\DevTools 保持一致装在 I 盘，先设环境变量再安装
-# [Environment]::SetEnvironmentVariable("RUSTUP_HOME", "I:\DevTools\Rust\rustup", "User")
-# [Environment]::SetEnvironmentVariable("CARGO_HOME",  "I:\DevTools\Rust\cargo",  "User")
+# 方案 B：如需自定义工具链目录，先设环境变量再安装
+# [Environment]::SetEnvironmentVariable("RUSTUP_HOME", "$env:LOCALAPPDATA\Rust\rustup", "User")
+# [Environment]::SetEnvironmentVariable("CARGO_HOME",  "$env:LOCALAPPDATA\Rust\cargo",  "User")
 ```
 
 安装完成后执行一次验证即可进入阶段 1：

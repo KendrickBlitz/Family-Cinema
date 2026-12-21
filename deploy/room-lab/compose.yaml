@@ -44,9 +44,9 @@ services:
       - ./media/livekit-server:/lk/livekit-server:ro
       - ./media/config.yaml:/lk/config.yaml:ro
     ports:
-      - "192.168.0.119:17882:17882/udp"
-      - "192.168.0.119:17881:17881/tcp"
-      - "192.168.0.119:13478:13478/udp"
+      - "${SYNCSTAGE_LAN_IP:?Set SYNCSTAGE_LAN_IP in .env}:17882:17882/udp"
+      - "${SYNCSTAGE_LAN_IP:?Set SYNCSTAGE_LAN_IP in .env}:17881:17881/tcp"
+      - "${SYNCSTAGE_LAN_IP:?Set SYNCSTAGE_LAN_IP in .env}:13478:13478/udp"
     cpus: 2
     mem_limit: 768m
 

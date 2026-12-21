@@ -5,13 +5,14 @@ param(
     [string]$MinSupportedVersion = '5.0.0',
     [switch]$SkipBuild,
     [switch]$DryRun,
-    [string]$SshTarget = 'fundoomask@192.168.0.119',
-    [string]$RemoteDir = '/home/fundoomask/cinema-updates/files/updates',
+    [string]$SshTarget = $env:SYNCSTAGE_UPDATE_SSH,
+    [string]$RemoteDir = $env:SYNCSTAGE_UPDATE_DIR,
     [string]$BaseUrl = 'https://cinema.superbingbing.cn:12443/updates',
     [string]$PrivateKeyPath = "$env:APPDATA\SyncStage3D-Release\update-signing-private.pem"
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'workstation.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $repo 'desktop'
 $cargoToml = Join-Path $desktop 'Cargo.toml'
@@ -35,6 +36,12 @@ if (-not $baseUri.IsAbsoluteUri -or $baseUri.Scheme -ne 'https' -or $baseUri.Use
     throw 'BaseUrl must be an HTTPS URL without credentials, a query, or a fragment.'
 }
 if (-not $DryRun) {
+    $settings = Get-SyncStageWorkstation
+    if (-not $SshTarget -and -not $PSBoundParameters.ContainsKey('SshTarget')) { $SshTarget = $settings.SshTarget }
+    if (-not $RemoteDir -and -not $PSBoundParameters.ContainsKey('RemoteDir')) { $RemoteDir = $settings.RemoteDir }
+    if (-not $RemoteDir -or -not $SshTarget) {
+        throw 'Configure SshTarget and RemoteDir before publishing. See docs/private-deployment.md.'
+    }
     $RemoteDir = $RemoteDir.TrimEnd('/')
     if ($RemoteDir -notmatch '^/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+$' -or $RemoteDir -match '/\.{1,2}(/|$)') {
         throw 'RemoteDir must be an absolute directory using letters, numbers, dots, underscores, or hyphens.'
@@ -45,9 +52,7 @@ $keyFile = Get-Item -LiteralPath $PrivateKeyPath
 if ($keyFile.PSIsContainer) { throw 'PrivateKeyPath must name an Ed25519 PEM file.' }
 
 if (-not $SkipBuild) {
-    $env:RUSTUP_HOME = 'I:\DevTools\Rust\rustup'
-    $env:CARGO_HOME = 'I:\DevTools\Rust\cargo'
-    $env:PATH = "I:\DevTools\Rust\cargo\bin;$env:PATH"
+    Initialize-SyncStageRust
     Push-Location -LiteralPath $repo
     try {
         & npm.cmd --prefix web run build

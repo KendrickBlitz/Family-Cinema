@@ -102,6 +102,7 @@ node scripts/room-lab.mjs
 - 房号用于定位。暗语通过链接片段传递，客户端在敲门前用加密校验值检查输入。服务端仍要求房主批准，并为每个成员生成独立的随机令牌。校验暗语是客户端的防误输措施，不能阻止自制客户端敲门。昵称、房号、时间、座位和控制事件对协调服务可见。
 - Windows 构建时将上方 VITE_ROOM_COORDINATOR 换为 `https://cinema.superbingbing.cn:12443/lab`，输出到独立目录 `data/cloud-lab/SyncStage3D`。本机实验不需要生产凭据。不要在 VITE 环境变量内写任何开房码或 LiveKit 密钥。
 - 服务器工作目录为 `~/cinema-lab`。部署文件见 `deploy/room-lab/`，compose 中绑定地址、用户、镜像、网络及 UPnP 脚本针对当前主机。协调容器只挂载 app，内有 server 的 package.json、package-lock.json、生产依赖、assets/builtin-sounds 和 dist 中的 coordinator.js、roomStore.js、labMedia.js。媒体容器只挂载 media 下的 config.yaml 和已验证的 LiveKit Linux amd64 1.13.11 可执行文件。
+- 首次迁移请先按[私有部署配置](private-deployment.md)合并服务器局域网地址和网关地址，同时部署 `lab_network.py`。不要覆盖现有配置。
 - secrets.env 由服务器生成，包含 LAB_ACCESS、LIVEKIT_API_KEY、LIVEKIT_API_SECRET。media.env 有 LIVEKIT_KEYS 和 NODE_IP。两文件权限 0600。服务器 .env 中的 LAB_LIVEKIT_URL 为 `wss://cinema.superbingbing.cn:12443/lab/livekit`。配置后运行 `docker compose --profile media up -d`。去掉该变量可退回纯协调。不要上传凭据或带鉴权参数的原始日志。
 - Caddyfile.inc 置于已有域名的 handle 块内。只开放指定接口和 /rtc 信令，每次握手都要校验房间、用户和当前权限。不要公开 3407、7880 或管理 API。媒体通过 UDP 17882、TCP 17881 和 TURN/UDP 13478。未配置 TURN/TLS，限制外连端口的校园网仍有可能无法连接。
 - 检查 `https://cinema.superbingbing.cn:12443/lab/api/health` 和 `docker compose --profile media ps`。health 的 media 字段仅表示启用配置。用 `python3 media-ports.py check` 核对映射。路由器重启或公网地址变化后，待 DDNS 更新，再在服务器工作目录运行 `python3 media-ports.py refresh`。该命令只恢复空闲的专用映射，地址变化时重建媒体容器，可能中断在用的音视频。
