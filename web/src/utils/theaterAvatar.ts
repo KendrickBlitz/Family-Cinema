@@ -2,6 +2,8 @@ import type { ScreenLight } from './screenLight';
 import * as THREE from 'three';
 import type { FanAvatar, TheaterReactionType } from '../types';
 import { findFavoriteTeam, type FavoriteTeam } from './favoriteTeams';
+import { chestPrint, jerseyMap, kitFor, numberPrint } from './jerseyCuts';
+import { avatarShapes, portrait } from './avatarShapes';
 
 type ColorMaterial = THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
 
@@ -10,6 +12,7 @@ interface Arm {
   shoulder: THREE.Group;
   elbow: THREE.Group;
   wrist: THREE.Group;
+  baton: THREE.Group;
 }
 
 export interface AvatarReaction {
@@ -22,48 +25,53 @@ interface AvatarRig {
   torso: THREE.Group;
   head: THREE.Group;
   arms: [Arm, Arm];
+  eyes: THREE.Mesh;
+  brows: THREE.Mesh;
+  smile: THREE.Mesh;
   mouth: THREE.Mesh;
   halo: THREE.Mesh;
-  jacket: THREE.MeshStandardMaterial;
-  wand: THREE.MeshBasicMaterial;
-  hair: THREE.Mesh;
-  cap: THREE.Group;
-  headband: THREE.Mesh;
-  glasses: THREE.Group;
+  seed: number;
+  speech: number;
+  blink: number;
+  eyeOffset: number;
+  configure: (avatar: FanAvatar) => void;
   appearance?: FanAvatar;
+  seat?: number;
+  printName?:string;
   nameTag?: { nickname: string; sprite: THREE.Sprite };
   setDetail: (distanceSquared: number, economy: boolean) => void;
-  setTeamKit: (team?: FavoriteTeam) => void;
   dispose: () => void;
 }
 
-export function createAvatarModels(lightField?: ScreenLight) {
-  const rounded = new THREE.SphereGeometry(1, 10, 7);
-  const tube = new THREE.CylinderGeometry(1, 1, 1, 8);
-  const torsoGeometry = new THREE.CylinderGeometry(0.23, 0.19, 0.43, 10);
-  // Reuse the same buffers across the room, including after an LOD switch.
-  const face = new THREE.SphereGeometry(1, 20, 14);
-  const limb = new THREE.SphereGeometry(1, 14, 10);
-  const cylinder = new THREE.CylinderGeometry(1, 1, 1, 16);
-  const torsoFine = new THREE.CylinderGeometry(0.23, 0.19, 0.43, 16);
-  const ring = new THREE.RingGeometry(0.42, 0.5, 24);
-  const skin = new THREE.MeshStandardMaterial({ color: '#f3cba5', roughness: 0.84 });
-  const dark = new THREE.MeshBasicMaterial({ color: '#171520' });
-  const hairMaterial = new THREE.MeshStandardMaterial({ color: '#322327', roughness: 0.88 });
-  const pants = new THREE.MeshStandardMaterial({ color: '#293044', roughness: 0.9 });
+export function createAvatarModels(lightField?: ScreenLight, onReady?:()=>void) {
+  const coarse = avatarShapes(false);
+  let fine: ReturnType<typeof avatarShapes> | undefined;
+  const ring = new THREE.RingGeometry(.42, .5, 28);
+  const fabric = new THREE.MeshStandardMaterial({vertexColors:true,roughness:.8});
+  lightField?.bind(fabric,'person');
   const haloMaterial = new THREE.MeshBasicMaterial({ color: '#10b981', side: THREE.DoubleSide, transparent: true, opacity: 0.85 });
-  const badgeGeometry = new THREE.PlaneGeometry(1, 1);
-  const blankBadge = new THREE.MeshBasicMaterial({ visible: false });
-  const capBrim = new THREE.MeshStandardMaterial({ color: '#15151c', roughness: .85 });
-  for (const material of [skin, hairMaterial, pants, capBrim]) lightField?.bind(material, 'person');
-  const teamBadges = new Map<string, THREE.MeshBasicMaterial>();
+  const maps = new Map<string,THREE.CanvasTexture>();
+  function panels(team:FavoriteTeam){
+    if (!maps.has(team.id)) maps.set(team.id,jerseyMap(team));
+    return maps.get(team.id)!;
+  }
+  const grip = new THREE.MeshStandardMaterial({vertexColors:true,roughness:.38,metalness:.36});
+  lightField?.bind(grip,'person');
+  const blankBadge = new THREE.MeshStandardMaterial({ visible: false });
+  const teamBadges = new Map<string, THREE.MeshStandardMaterial>();
+  const chestBadges=new Map<string,THREE.MeshStandardMaterial>();
   let disposed = false;
 
   function badgeFor(team: FavoriteTeam) {
     const cached = teamBadges.get(team.id);
     if (cached) return cached;
-    const badge = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, toneMapped: false, visible: false });
+    const badge = new THREE.MeshStandardMaterial({transparent:true,depthWrite:false,visible:false,
+      roughness:.63,metalness:.035});
+    lightField?.bind(badge,'person');
     teamBadges.set(team.id, badge);
+    const print=new THREE.MeshStandardMaterial({transparent:true,depthWrite:false,visible:false,roughness:.72});
+    lightField?.bind(print,'person');
+    chestBadges.set(team.id,print);
     new THREE.TextureLoader().load(team.logoUrl, (logo) => {
       if (disposed) {
         logo.dispose();
@@ -72,113 +80,176 @@ export function createAvatarModels(lightField?: ScreenLight) {
       logo.colorSpace = THREE.SRGBColorSpace;
       // Logos contain real translucency. Keep their alpha blending.
       logo.anisotropy = 4;
+      if(team.id==='furia')badge.color.set(kitFor(team)[6]);
+      print.map=chestPrint(team,logo.image);
+      print.visible=true;print.needsUpdate=true;
       badge.map = logo;
       badge.visible = true;
       badge.needsUpdate = true;
+      onReady?.();
     });
     return badge;
   }
 
-  function create(): AvatarRig {
-    const jacket = new THREE.MeshStandardMaterial({ roughness: 0.76 });
-    const wand = new THREE.MeshBasicMaterial();
-    const capFabric = new THREE.MeshStandardMaterial({ color: '#171520' });
-    const cuffFabric = new THREE.MeshStandardMaterial({ roughness: 0.72 });
-    for (const material of [jacket, capFabric, cuffFabric]) lightField?.bind(material, 'person');
-    const cuffs: THREE.Mesh[] = [];
-    const group = new THREE.Group();
-    const details: [THREE.Mesh, THREE.BufferGeometry, THREE.BufferGeometry][] = [];
-    let fine = false;
-    const part = (parent: THREE.Group, geometry: THREE.BufferGeometry, material: ColorMaterial,
-      x: number, y: number, z: number, sx = 1, sy = 1, sz = 1) => {
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.position.set(x, y, z);
-      mesh.scale.set(sx, sy, sz);
-      const span = Math.max(sx, sy, sz);
-      if (geometry === torsoGeometry) details.push([mesh, geometry, torsoFine]);
-      if (geometry === tube) details.push([mesh, geometry, cylinder]);
-      if (geometry === rounded && span >= 0.06)
-        details.push([mesh, geometry, sx >= 0.15 && parent !== group ? face : limb]);
+  function create(identity=''): AvatarRig {
+    // All eight explicit styles are valid, including zero. Use the same
+    // fallback as the lobby only for peers without a numeric style.
+    let hash=0;
+    for(const char of identity)hash=(Math.imul(hash,31)+char.codePointAt(0)!)>>>0;
+    const seed=(Math.imul(hash,0x9e3779b1)>>>0)/4294967296;
+    let look=portrait({},hash), detailed=false;
+    const group=new THREE.Group();
+    const jacket=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.81});
+    const piping=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.72});
+    const twill=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.69});
+    lightField?.bind(twill,'person');
+    // A pearly tube with a bright core and a muted coloured rim. The core
+    // follows the viewer as the wrist rolls, with no bloom or extra pass.
+    const wand=new THREE.MeshBasicMaterial({vertexColors:true});
+    wand.onBeforeCompile=shader=>{
+      shader.vertexShader='varying float tubeFacing;\n'+shader.vertexShader.replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n tubeFacing = abs(normalize(normalMatrix * normal).z);');
+      shader.fragmentShader='varying float tubeFacing;\n'+shader.fragmentShader.replace('#include <color_fragment>',
+        `#include <color_fragment>
+        float k = clamp(tubeFacing,0.,1.);
+        diffuseColor.rgb = mix(diffuseColor.rgb * (.38+.55*k),vec3(.95),.42*pow(k,6.));`);
+    };
+    wand.customProgramCacheKey=()=> 'arena-stick';
+    const headband = new THREE.MeshStandardMaterial({vertexColors:true,roughness:.8});
+    lightField?.bind(headband,'person');
+    lightField?.bind(jacket,'person');
+    lightField?.bind(piping,'person');
+    const pieces: [THREE.Mesh,string][]=[];
+    function refresh(){
+      const palette=detailed?(fine??=avatarShapes(true)):coarse;
+      for(const [mesh,id] of pieces)mesh.geometry=palette.get(id,look);
+    }
+    function joint(parent:THREE.Group,x:number,y:number,z:number){
+      const g=new THREE.Group();
+      g.position.set(x,y,z);
+      g.rotation.order='YXZ';
+      parent.add(g);
+      return g;
+    }
+    function part(parent:THREE.Group,id:string,material:ColorMaterial=fabric){
+      const mesh=new THREE.Mesh(coarse.get(id,look),material);
+      mesh.name=id;
       parent.add(mesh);
+      pieces.push([mesh,id]);
       return mesh;
-    };
-    const joint = (parent: THREE.Group, x: number, y: number, z: number) => {
-      const pivot = new THREE.Group();
-      pivot.position.set(x, y, z);
-      pivot.rotation.order = 'YXZ';
-      parent.add(pivot);
-      return pivot;
-    };
-
-    const torso = joint(group, 0, 0.11, 0.035);
-    part(torso, torsoGeometry, jacket, 0, 0.19, 0, 1, 1, 0.78);
-    const chestLogo = part(torso, badgeGeometry, blankBadge, -0.104, 0.285, -0.164, 0.112, 0.112, 1);
-    chestLogo.rotation.y = Math.PI + 0.42;
-    for (const x of [-0.13, 0.13]) {
-      part(group, rounded, pants, x, 0.07, -0.15, 0.108, 0.105, 0.24);
-      part(group, rounded, pants, x, -0.09, -0.35, 0.095, 0.21, 0.095);
-      part(group, rounded, dark, x, -0.26, -0.41, 0.102, 0.069, 0.15);
     }
-
-    const head = joint(torso, 0, 0.395, -0.025);
-    part(head, tube, skin, 0, 0.025, 0, 0.083, 0.10, 0.085);
-    part(head, rounded, skin, 0, 0.17, 0, 0.184, 0.203, 0.17);
-    part(head, rounded, skin, 0, 0.15, -0.163, 0.034, 0.033, 0.047);
-    const mouth = part(head, rounded, dark, 0, 0.096, -0.157, 0.038, 0.009, 0.009);
-    const glasses = joint(head, 0, 0.194, -0.16);
-    for (const x of [-1, 1]) {
-      part(head, rounded, skin, x * 0.184, 0.165, 0.012, 0.036, 0.054, 0.033);
-      part(head, rounded, dark, x * 0.069, 0.194, -0.16, 0.014, 0.021, 0.011);
-      part(glasses, rounded, dark, x * 0.069, 0, 0, 0.057, 0.034, 0.018);
+    function badge(parent:THREE.Group,kind:string){
+      // The patch geometry already conforms to the actual cloth surface.
+      return part(parent,kind,blankBadge);
     }
-    part(glasses, rounded, dark, 0, 0.004, 0.005, 0.023, 0.011, 0.012);
-    const hair = part(head, rounded, hairMaterial, 0, 0.253, 0.009, 0.179, 0.128, 0.156);
-    const cap = joint(head, 0, 0.29, 0);
-    part(cap, rounded, capFabric, 0, 0.019, 0.012, 0.193, 0.091, 0.176);
-    part(cap, rounded, capBrim, 0, -0.014, -0.137, 0.158, 0.020, 0.143);
-    const capLogo = part(cap, badgeGeometry, blankBadge, 0, 0.043, -0.171, 0.096, 0.096, 1);
-    capLogo.rotation.y = Math.PI;
-    const headband = part(head, tube, wand, 0, 0.261, 0.005, 0.176, 0.026, 0.164);
-
-    function addArm(side: -1 | 1): Arm {
-      const shoulder = joint(torso, side * 0.207, 0.346, 0);
-      part(shoulder, rounded, jacket, 0, -0.105, 0, 0.076, 0.17, 0.076);
-      const elbow = joint(shoulder, 0, -0.23, 0);
-      part(elbow, rounded, jacket, 0, -0.071, 0, 0.060, 0.127, 0.058);
-      const cuff = part(elbow, tube, cuffFabric, 0, -0.144, 0, 0.054, 0.035, 0.052);
-      cuff.visible = false;
-      cuffs.push(cuff);
-      const wrist = joint(elbow, 0, -0.18, 0);
-      part(wrist, rounded, skin, 0, -0.021, -0.004, 0.062, 0.070, 0.052);
-      part(wrist, tube, wand, 0, 0.069, -0.044, 0.020, 0.34, 0.020).rotation.z = -side * 0.24;
-      return { side, shoulder, elbow, wrist };
+    part(group,'legs');
+    const torso=joint(group,0,.11,-.153);
+    part(torso,'jersey',jacket);
+    part(torso,'trim',piping);
+    part(torso,'neck');
+    const chestLogo=badge(torso,'chestLogo');
+    const pivot=joint(torso,0,.566,-.008);
+    const head=joint(pivot,0,-.16,0);
+    part(head,'face');
+    const hair=part(head,'hair');
+    const fringe=part(head,'fringe');
+    const bun=part(head,'bun');
+    bun.visible=false;
+    const eyes=part(head,'eyes');
+    eyes.position.y=.159;
+    const brows=part(head,'brows');
+    const smile=part(head,'smile');
+    const mouth=part(head,'mouth');
+    smile.position.set(0,.078,-.166);
+    smile.rotation.x=-.43;
+    mouth.position.set(0,.077,-.166);
+    mouth.rotation.x=-.4;
+    mouth.visible=false;
+    const glasses=part(head,'glasses');
+    const cap=joint(head,0,0,0);
+    part(cap,'cap',twill);
+    part(cap,'bill',twill);
+    part(cap,'strap',piping);
+    const backLogo=badge(torso,'backLogo');
+    let number:THREE.MeshStandardMaterial|undefined;
+    let printed='';
+    function back(team?:FavoriteTeam){
+      if(!team){
+        number?.map?.dispose();number?.dispose();number=undefined;
+        printed='';return blankBadge;
+      }
+      const key=team.id+'|'+rig.seat+'|'+rig.printName;
+      if(printed!==key){
+        if(!number){
+          number=new THREE.MeshStandardMaterial({transparent:true,depthWrite:false,roughness:.74});
+          lightField?.bind(number,'person');
+        }
+        number.map?.dispose();
+        number.map=numberPrint(team,rig.seat||6,rig.printName||'');
+        printed=key;
+      }
+      return number!;
     }
-
-    const halo = part(group, ring, haloMaterial, 0, -0.17, 0.02);
-    halo.rotation.x = -Math.PI / 2;
-    halo.visible = false;
-    const rig: AvatarRig = { group, torso, head, arms: [addArm(-1), addArm(1)], mouth, halo, jacket, wand, hair, cap, headband, glasses,
-      setDetail(distanceSquared, economy) {
-        const next = !economy && distanceSquared < (fine ? 121 : 100);
-        if (fine === next) return;
-        fine = next;
-        for (const [mesh, base, detailed] of details) mesh.geometry = fine ? detailed : base;
+    const capLogo=badge(cap,'capLogo');
+    const band=part(head,'headband',headband);
+    const beanie=part(head,'beanie',twill);
+    function addArm(side:-1|1):Arm{
+      const shoulder=joint(torso,side*.211,.332,0);
+      part(shoulder,'sleeve',jacket);
+      part(shoulder,'band',piping);
+      const elbow=joint(shoulder,0,-.219,0);
+      part(elbow,'arm');
+      const wrist=joint(elbow,0,-.18,0);
+      part(wrist,'hand').scale.x=side;
+      const baton=joint(wrist,0,0,-.045);
+      part(baton,'stick',wand);
+      part(baton,'grip',grip);
+      return {side,shoulder,elbow,wrist,baton};
+    }
+    const halo=new THREE.Mesh(ring,haloMaterial);
+    halo.rotation.x=-Math.PI/2;
+    halo.position.y=-.17;
+    halo.visible=false;
+    group.add(halo);
+    const rig:AvatarRig={
+      group,torso,head:pivot,arms:[addArm(-1),addArm(1)],eyes,brows,mouth,smile,halo,
+      seed,speech:0,blink:0,eyeOffset:0,
+      setDetail(distanceSquared,economy){
+        const next=!economy&&distanceSquared<(detailed?121:100);
+        if(next!==detailed){detailed=next;refresh()}
       },
-      setTeamKit(team) {
-        const material = team ? badgeFor(team) : blankBadge;
-        chestLogo.material = material;
-        capLogo.material = material;
-        capFabric.color.set(team?.jacketColor ?? '#171520');
-        cuffFabric.color.set(team?.accentColor ?? '#171520');
-        for (const cuff of cuffs) cuff.visible = Boolean(team);
+      configure(avatar){
+        const team=findFavoriteTeam(avatar.teamId);
+        const map=team?panels(team):null;
+        if (!!jacket.map!==!!map) jacket.needsUpdate=true;
+        jacket.map=map;
+        jacket.color.set(team?'#ffffff':avatar.jacketColor);
+        twill.color.set(team?kitFor(team)[3]:avatar.jacketColor);
+        headband.color.set(avatar.glowstickColor);
+        piping.color.set(team?kitFor(team)[2]:'#f4eee2');
+        wand.color.set(avatar.glowstickColor);
+        capLogo.material=team?badgeFor(team):blankBadge;
+        chestLogo.material=team?chestBadges.get(team.id)!:blankBadge;
+        backLogo.material=back(team);
+        const next=portrait(avatar,hash);
+        cap.visible=!!team||next.headwear==='cap';
+        band.visible=!cap.visible&&next.headwear==='band';
+        beanie.visible=!cap.visible&&next.headwear==='beanie';
+        glasses.visible=next.eyewear!=='none';
+        bun.visible=next.style===5&&!beanie.visible&&!cap.visible;
+        fringe.visible=!cap.visible&&!band.visible&&!beanie.visible;
+        hair.scale.y=cap.visible||beanie.visible?.88:1;
+        rig.eyeOffset=next.height*.006;
+        glasses.position.y=rig.eyeOffset*.7;
+        eyes.position.y=.159+rig.eyeOffset;
+        look=next;
+        refresh();
       },
-      dispose() {
+      dispose(){
         removeAvatarName(rig);
-        jacket.dispose();
-        wand.dispose();
-        capFabric.dispose();
-        cuffFabric.dispose();
-      },
+        back();
+        for(const m of [jacket,piping,twill,headband,wand])m.dispose();
+      }
     };
     return rig;
   }
@@ -187,30 +258,25 @@ export function createAvatarModels(lightField?: ScreenLight) {
     create,
     dispose() {
       disposed = true;
-      for (const material of teamBadges.values()) {
+      for (const material of [...teamBadges.values(),...chestBadges.values()]) {
         material.map?.dispose();
         material.dispose();
       }
-      teamBadges.clear();
-      for (const resource of [face, limb, cylinder, torsoFine, rounded, tube, torsoGeometry, ring, skin, dark, hairMaterial, pants, haloMaterial, badgeGeometry, blankBadge, capBrim]) {
-        resource.dispose();
-      }
-    },
+      teamBadges.clear();chestBadges.clear();
+      for (const map of maps.values()) map.dispose();
+      maps.clear();
+      coarse.dispose();
+      fine?.dispose();
+      for(const r of [fabric,haloMaterial,ring,grip,blankBadge])r.dispose();
+    }
   };
 }
 
-export function updateAvatarAppearance(rig: AvatarRig, appearance: FanAvatar) {
-  if (rig.appearance === appearance) return;
-  rig.appearance = appearance;
-  rig.jacket.color.set(appearance.jacketColor);
-  rig.wand.color.set(appearance.glowstickColor);
-  rig.setTeamKit(findFavoriteTeam(appearance.teamId));
-  rig.cap.visible = appearance.accessory === 'cap';
-  rig.glasses.visible = appearance.accessory === 'glasses';
-  rig.headband.visible = appearance.accessory === 'headband';
-  rig.hair.visible = !rig.cap.visible;
-  const style = Number.isInteger(appearance.hairStyle) ? appearance.hairStyle % 4 : 0;
-  rig.hair.scale.y = 0.126 + style * 0.012;
+export function updateAvatarAppearance(rig: AvatarRig, appearance: FanAvatar,seat=6,printName='') {
+  if(rig.appearance===appearance&&rig.seat===seat&&rig.printName===printName)return;
+  rig.seat=seat;rig.printName=printName;
+  rig.appearance=appearance;
+  rig.configure(appearance);
 }
 
 function removeAvatarName(rig: AvatarRig) {
@@ -254,7 +320,9 @@ export function updateAvatarName(rig: AvatarRig, nickname: string, show: boolean
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthWrite: false, toneMapped: false }));
+  // World-space labels are part of the environment cache. Keep the same
+  // luminance when the moving camera switches to direct rendering.
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthWrite: false }));
   sprite.position.set(0, 1.105, -0.03);
   sprite.scale.set(0.18 * canvas.width / canvas.height, 0.18, 1);
   removeAvatarName(rig);
@@ -266,40 +334,64 @@ const { lerp, smoothstep } = THREE.MathUtils;
 
 export function animateAvatar(rig: AvatarRig, dt: number, now: number, yaw: number, pitch: number,
   screenPitch: number, speaking: boolean, reaction?: AvatarReaction) {
-  const age = reaction ? Math.max(0, (now - reaction.startedAt) / 1000) : 0;
+  const seed=rig.seed, t=now*.001, offset=seed*Math.PI*2;
+  const age=reaction ? Math.max(0,(now-reaction.startedAt)*.001) : 0;
   const type = reaction?.type;
   const cheering = type === 'cheer' || type === 'fireworks';
   const throwing = type === 'nooo' || Boolean(type?.startsWith('throw_'));
-  const weight = smoothstep(age, 0, 0.24) * (1 - smoothstep(age, throwing ? 0.42 : 1.65, throwing ? 0.95 : 2.55));
-  const phase = age * (cheering ? 10.5 : 14);
-  const breath = Math.sin(now * 0.0022);
-  const blend = 1 - Math.exp(-dt * 13);
-  const recoil = (type === 'oooh' ? 0.17 : cheering ? -0.06 : 0) * weight;
+  const elapsed=throwing?age:age-.085*seed;
+  const weight=smoothstep(elapsed,0,throwing?.19:.32)*(1-smoothstep(elapsed,throwing?.42:1.61,throwing?.95:2.55));
+  const phase=elapsed*(cheering?8.6:14)*(1+seed*.135)+seed*1.7;
+  const breath=Math.sin(t*(1.7+seed*.55)+offset);
+  const blend=1-Math.exp(-dt*13), follow=1-Math.exp(-dt*7.6);
+  const surprise=type==='oooh'?weight:0;
+  const joy=cheering?weight:0;
+  const recoil=.13*surprise-.07*joy;
+  const pulse=joy*Math.sin(phase);
+  const torso=rig.torso,head=rig.head;
+  const focus=seed*.032+.005;
+  torso.rotation.x=lerp(torso.rotation.x,pitch*.19+breath*.01+recoil-focus,follow);
+  torso.rotation.y=lerp(torso.rotation.y,yaw*.21+pulse*.04,follow);
+  head.rotation.x=lerp(head.rotation.x,Math.min(.74,screenPitch+pitch*.81-recoil*.5+focus),blend);
+  head.rotation.y=lerp(head.rotation.y,yaw*.79,blend);
+  head.rotation.z=lerp(head.rotation.z,-yaw*.07+.03*pulse+.008*Math.sin(t*1.13+offset),follow);
+  torso.position.y=.11+breath*.005+.016*joy+.012*pulse;
+  // Move the neck forward as the head tilts back towards the headrest.
+  torso.position.z=-.153-.52*Math.max(0,Math.sin(torso.rotation.x));
+  head.position.z=-.008-.049*Math.max(0,Math.sin(head.rotation.x))-.024*Math.abs(head.rotation.y);
+  rig.halo.visible=speaking;
+  const beat=Math.abs(Math.sin(now*.016+offset)*.72+Math.sin(now*.027)*.28);
+  rig.speech=lerp(rig.speech,speaking?.25+beat*.75:0,1-Math.exp(-dt*24));
+  const open=Math.max(surprise,joy*.77,rig.speech);
+  rig.mouth.visible=open>.025;
+  const width=1+joy*.29-surprise*.35;
+  rig.smile.scale.set(width*(1-.84*smoothstep(open,.03,.33)),1-open*.74,1);
+  rig.smile.position.y=.078+.004*open;
+  rig.smile.position.z=-.166+.012*open;
+  rig.mouth.scale.set(width,open+.06,1);
+  rig.brows.position.y=rig.eyeOffset*.75+surprise*.012+joy*.005+rig.speech*.004;
+  const cycle=(t+seed*4)%(3.2+seed*2.1);
+  rig.blink=smoothstep(cycle,0,.067)*(1-smoothstep(cycle,.067,.18));
+  rig.eyes.scale.y=(1-.94*rig.blink)*(1+surprise*.15-joy*.23);
+  const gaze=THREE.MathUtils.clamp(yaw-head.rotation.y-torso.rotation.y,-.4,.4);
+  rig.eyes.position.x=lerp(rig.eyes.position.x,-.026*gaze,1-Math.exp(-dt*35));
+  rig.eyes.position.y=lerp(rig.eyes.position.y,.159+rig.eyeOffset+.016*THREE.MathUtils.clamp(pitch+screenPitch-head.rotation.x-torso.rotation.x,-.4,.4),blend);
 
-  rig.torso.rotation.x = lerp(rig.torso.rotation.x, pitch * 0.19 + breath * 0.012 + recoil, blend);
-  rig.torso.rotation.y = lerp(rig.torso.rotation.y, yaw * 0.21 + (cheering ? Math.sin(phase) * 0.05 * weight : 0), blend);
-  rig.head.rotation.x = lerp(rig.head.rotation.x, screenPitch + pitch * 0.81 - recoil * 0.4, blend);
-  rig.head.rotation.y = lerp(rig.head.rotation.y, yaw * 0.79, blend);
-  rig.head.rotation.z = lerp(rig.head.rotation.z, -yaw * 0.075, blend);
-  rig.torso.position.y = 0.11 + (breath * 0.008) + (cheering ? (1 + Math.sin(phase)) * 0.025 * weight : 0);
-  rig.halo.visible = speaking;
-  rig.mouth.scale.y = lerp(rig.mouth.scale.y,
-    speaking ? 0.012 + Math.abs(Math.sin(now * 0.019)) * 0.021 : 0.009 + (type === 'oooh' ? weight * 0.023 : 0), blend);
-
-  for (const { side, shoulder, elbow, wrist } of rig.arms) {
-    let lift = 0.57 + breath * 0.025;
-    let spread = 0.16;
-    let inward = 0;
-    let bend = 0.95;
+  for (const { side, shoulder, elbow, wrist,baton } of rig.arms) {
+    let lift = 0.55 + breath * 0.021;
+    let spread = .15 + .025*side*breath;
+    let inward = .29;
+    let bend = .96+side*.05*Math.sin(t*1.9+offset);
     if (cheering) {
-      const wave = Math.sin(phase + side * 0.5);
-      lift = lerp(lift, 2.57 + 0.13 * wave, weight);
-      spread = lerp(spread, 0.32 + 0.15 * wave, weight);
+      inward=lerp(inward,0,weight);
+      const wave = Math.sin(phase + side * (.41+seed*.23));
+      lift = lerp(lift, 2.65 + 0.15 * wave, weight);
+      spread = lerp(spread, 0.29 + 0.115 * wave, weight);
       bend = lerp(bend, 0.24 + 0.11 * wave, weight);
     } else if (type === 'clap') {
       const clap = (1 + Math.cos(phase)) * 0.5;
       lift = lerp(lift, 1.18, weight);
-      inward = 0.26 * weight;
+      inward = lerp(inward,.54,weight);
       bend = lerp(bend, 0.68, weight);
       spread = lerp(spread, 0.10 - 0.42 * clap, weight);
     } else if (type === 'oooh') {
@@ -316,7 +408,13 @@ export function animateAvatar(rig: AvatarRig, dt: number, now: number, yaw: numb
     shoulder.rotation.y = lerp(shoulder.rotation.y, side * inward, blend);
     shoulder.rotation.z = lerp(shoulder.rotation.z, side * spread, blend);
     elbow.rotation.x = lerp(elbow.rotation.x, bend, blend);
-    wrist.rotation.x = lerp(wrist.rotation.x, -0.79 * (lift + bend), blend);
-    wrist.rotation.z = lerp(wrist.rotation.z, -side * (0.16 + (cheering ? weight * 0.24 : 0)), blend);
+    // Point down towards the knees at rest. Keep hands free during a clap.
+    const raised=cheering?weight:0;
+    const stow=type==='clap'||(throwing&&side===1);
+    const length=stow?1-smoothstep(weight,0,.4):1;
+    baton.scale.setScalar(length);
+    baton.visible=length>.001;
+    wrist.rotation.x = lerp(wrist.rotation.x, -lift-bend-1.34*(1-raised),1-Math.exp(-dt*10));
+    wrist.rotation.z = lerp(wrist.rotation.z, -side * (.065 + (cheering ? weight * .15 : 0)), blend);
   }
 }

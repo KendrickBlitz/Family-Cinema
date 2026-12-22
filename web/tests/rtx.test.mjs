@@ -7,7 +7,7 @@ import { options, pictureAllowed, presets, readPicture } from '../src/utils/pict
 
 const resolver = registerHooks({
   resolve(id,ctx,next) {
-    return next(['./pictureBudget','../hooks/useRtxStatus'].includes(id)?id+'.ts':id,ctx);
+    return next(['./pictureBudget','../hooks/useRtxStatus','./cinemaVideoTexture','./textureTransport'].includes(id)?id+'.ts':id,ctx);
   }
 });
 const { RtxPass } = await import('../src/utils/rtxPass.ts');
@@ -68,9 +68,9 @@ test('one GPU request in flight, paused frame reuse, stale session rejection and
       async copyTo(){}
       close(){}
     },
-    window:{syncstageDesktop:{openRtxVideo:([w,h,x,y])=>{
+    window:{syncstageDesktop:{openRtxVideo:([w,h,x,y],engine)=>{
       const s={
-        ready:Promise.resolve(new ArrayBuffer(4*(w*h+x*y))),
+        engine,ready:Promise.resolve(new ArrayBuffer(4*(w*h+x*y))),
         count:0,closed:false,
         frame(){this.count++;return new Promise(ok=>{this.ok=ok})},
         close(){this.closed=true}
@@ -111,6 +111,20 @@ test('one GPU request in flight, paused frame reuse, stale session rejection and
   pass.release();
   calls[1].ok();await tick();
   assert.ok(calls[1].closed);
+  assert.equal(calls[1].engine,'rtx');
+  const gaming=new RtxPass('gaming');
+  const prefs=readPicture({mode:'gaming'});
+  assert.equal(prefs.mode,'gaming');
+  assert.deepEqual(options(prefs),presets.balanced);
+  gaming.draw(input,160,144,320,288,true,performance.now());
+  assert.equal(calls.length,2);
+  gaming.release();
+  window.syncstageDesktop.videoEngines=async()=>({});
+  const available=new RtxPass('gaming');
+  available.draw(input,160,144,320,288,true,performance.now());
+  await tick();
+  assert.equal(calls[2].engine,'gaming');
+  available.release();
   delete window.syncstageDesktop.openRtxVideo;
   assert.equal(draw(),null);
   pass.release();
@@ -122,4 +136,51 @@ test('severe missed deadlines immediately reduce quality and bypass after nine m
     for(let i=0;i<3;i++)guard.observe(55,33,1,true);
     assert.equal(guard.level,3-group);
   }
+});
+
+test('texture stream owns one frame, falls back on bad color, and skips HDR',async t=>{
+  const tick=()=>new Promise(r=>setImmediate(r));
+  const sessions=[],frames=[];
+  let transfer='bt709';
+  class Source {}
+  const fake={
+    HTMLVideoElement:Source,
+    VideoFrame:class {
+      visibleRect={width:160,height:144};
+      colorSpace={transfer};
+      close(){}
+      async copyTo(){}
+    },
+    window:{syncstageDesktop:{openRtxVideo:([w,h,x,y],engine,texture)=>{
+      const s={texture,closed:false,ready:Promise.resolve(texture?null:new ArrayBuffer((w*h+x*y)*4)),
+        async frame(){},close(){this.closed=true},
+        async exchange(){
+          const frame={displayWidth:x,displayHeight:y,format:'NV12',close(){this.closed=true},
+            colorSpace:{matrix:frames.length===2?'bt709':'smpte170m',fullRange:false,transfer:'smpte170m'}};
+          frames.push(frame);return frame;
+        }};
+      sessions.push(s);return s;
+    }}}
+  };
+  for(const [key,value] of Object.entries(fake)){
+    const previous=Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>{if(previous)Object.defineProperty(globalThis,key,previous);else delete globalThis[key]});
+  }
+  const pass=new RtxPass(),input=new Texture(new Source());
+  const draw=()=>pass.draw(input,160,144,320,288,true,performance.now());
+  draw();await tick();draw();await tick();
+  assert.equal(draw().map.image,frames[0]);
+  input.needsUpdate=true;draw();await tick();
+  assert.ok(frames[0].closed);
+  assert.equal(draw().map.image,frames[1]);
+  input.needsUpdate=true;draw();await tick();
+  assert.ok(frames[1].closed&&frames[2].closed&&sessions[0].closed);
+  assert.equal(pass.transport,'rgba');
+  draw();await tick();assert.equal(draw().map.image.width,320);
+  pass.release();
+  transfer='pq';
+  draw();await tick();draw();await tick();
+  assert.equal(draw(),'native');assert.equal(frames.length,3);
+  pass.release();
 });

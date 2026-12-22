@@ -23,7 +23,7 @@ export interface SoundItem {
   createdAt?: number;
 }
 
-const STARTER_SOUNDS: Array<{
+export const STARTER_SOUNDS: Array<{
   id: string;
   name: string;
   category: SoundCategory;

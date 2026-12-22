@@ -8,6 +8,7 @@ import { Server } from 'socket.io';
 import { TheaterRoomStore, TOTAL_THEATER_SEATS } from './roomStore.js';
 import type { ApprovedSession, FanAvatar } from './types.js';
 
+import { labSounds } from './labSounds.js';
 import { labMedia } from './labMedia.js';
 type Media = ReturnType<typeof labMedia>;
 // Each generation has a unique media namespace even if the six-digit code is reused.
@@ -25,18 +26,6 @@ const cipher = (v: unknown, max: number): v is string =>
   typeof v === 'string' && v.length <= max && /^e2ee:v1:[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]{22,}={0,2}$/.test(v);
 const reactions = new Set(['cheer','oooh','clap','nooo','fireworks','throw_tomato','throw_egg',
   'throw_rose','throw_popcorn','throw_slipper','throw_confetti','throw_house']);
-
-function avatar(value?: Partial<FanAvatar>) {
-  const result: Partial<FanAvatar> = {};
-  for (const key of ['jacketColor','glowstickColor'] as const) {
-    if (/^#[a-f0-9]{6}$/i.test(str(value?.[key], 8))) result[key] = value![key];
-  }
-  if (value?.teamId === null || typeof value?.teamId === 'string') result.teamId = str(value.teamId, 40) || null;
-  if (value?.badgeText) result.badgeText = str(value.badgeText, 8);
-  if (typeof value?.hairStyle === 'number') result.hairStyle = Math.trunc(value.hairStyle) & 3;
-  if (value?.accessory && ['none','cap','glasses','headband'].includes(value.accessory)) result.accessory = value.accessory;
-  return result;
-}
 
 async function admit(room: Room, session: ApprovedSession, media?: Media) {
   const token = randomBytes(32).toString('base64url');
@@ -58,9 +47,9 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     busy = Math.round(100 * performance.eventLoopUtilization(current, previousLoad).utilization);
     previousLoad = current;
   }, 5000).unref();
-  const app = Fastify({ bodyLimit: 4096 });
+  const app = Fastify({ bodyLimit: 4096, requestTimeout: 90000 });
   const allowed = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/;
-  await app.register(cors, { origin: allowed });
+  await app.register(cors, { origin: allowed, methods:['GET','POST','DELETE','HEAD'] });
   if (webRoot) await app.register(serveStatic, { root: webRoot });
   await app.register(serveStatic, {
     root: fileURLToPath(new URL('../assets/builtin-sounds/',import.meta.url)),
@@ -72,6 +61,20 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     allowRequest: (request, done) => done(null, io.engine.clientsCount < 128 && (!request.headers.origin || allowed.test(request.headers.origin))),
   });
   const lobby = io.of('/lobby');
+  const audio = labSounds(app,io,rooms);
+  // Bound to approved sessions, never to caller-supplied identities or room codes.
+  // Retain the binding during Socket.IO's grace period so an existing direct
+  // call can survive a signaling reconnect without rebuilding its tracks.
+  const mesh = new WeakMap<ApprovedSession,{nonce:string; sid:string}>();
+  function roster(room:Room) {
+    const peers = [...room.sessions.values()].flatMap(s => {
+      const entry = mesh.get(s);
+      return entry ? [{identity:s.userId,sid:entry.sid}] : [];
+    });
+    for (const s of room.sessions.values()) {
+      if (s.activeSocketId && mesh.has(s)) io.to(s.activeSocketId).emit('mesh:roster', peers);
+    }
+  }
   const members = (room: Room) => io.to(room.code).emit('room:members',room.state.getSnapshot().members);
   const state = (room: Room) => io.to(room.code).emit('room:state',room.state.getSnapshot());
   const publicKey = (value:unknown) => typeof value==='string' && /^B[A-Za-z0-9+/]{86}=$/.test(value);
@@ -86,6 +89,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
   function closeRoom(room: Room) {
     if (rooms.get(room.code) !== room) return;
     rooms.delete(room.code);
+    audio.clear(room);
     void media?.close(room.mediaId).catch(()=>console.warn('lab media room cleanup failed'));
     lobby.to(room.code).emit('lobby:rejected', {reason:'房间已关闭'});
     io.to(room.code).emit('room:closed');
@@ -105,6 +109,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
           room.sessions.delete(token);
           void media?.remove(room.mediaId,session.userId).catch(()=>{});
           room.state.revokeSession(session.sessionId);
+          if (mesh.delete(session)) roster(room);
         }
       }
     }
@@ -117,6 +122,8 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     io.engine.close();
   });
 
+  // Deliberately absent from the public proxy allowlist.
+  app.get('/internal/idle', async () => ({idle: rooms.size === 0 && !io.engine.clientsCount}));
   app.get('/internal/check', async (request,reply) => {
     const token = request.headers['x-lab-token'];
     if (media && typeof token === 'string') {
@@ -133,7 +140,6 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     return reply.code(403).send();
   });
   app.get('/api/health', async () => ({status:'ok',service:'SyncStage-3D',experiment:'coordination',media:!!media,deviceAuth:!!devices}));
-  app.get('/api/sounds', async () => ({sounds:[]}));
   app.post<{Body: {device?:string; invitation?:string; access?: string; nickname: string; avatar?: Partial<FanAvatar>; keyCheck: string}}>('/api/rooms', async (request, reply) => {
     const usingDevice = request.body?.device !== undefined;
     if (usingDevice && !devices) return reply.code(403).send({error:'此节点未开启设备授权。',reason:'unsupported'});
@@ -148,7 +154,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     let code: string;
     do { code = String(randomInt(100000,1000000)); } while (rooms.has(code));
     const state = new TheaterRoomStore({deployMode:'cloud',e2eeRequired:true,reconnectGraceSec:graceMs/1000});
-    const host = state.createApprovedSession({nickname:nick,role:'host',canScreenShare:false,isLan:false,avatar:avatar(request.body.avatar)});
+    const host = state.createApprovedSession({nickname:nick,role:'host',canScreenShare:false,isLan:false,avatar:request.body.avatar});
     const room: Room = {mediaId:'lab-'+randomBytes(16).toString('hex'), code, host, state, sessions:new Map(), keyCheck:request.body.keyCheck, offlineSince:Date.now()};
     rooms.set(code,room);
     reply.header('Cache-Control','no-store');
@@ -178,7 +184,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
         }
         socket.data.joinKey = p.joinKey;
       }
-      room.state.enqueueKnock({lobbySocketId:socket.id, nickname, avatar:avatar(p.avatar),
+      room.state.enqueueKnock({lobbySocketId:socket.id, nickname, avatar:p.avatar,
         note:str(p.note,50),ipMasked:'实验房间',isLan:false});
       socket.emit('lobby:waiting',{hostOnline:room.state.hasOnlineHost()});
       knocks(room);
@@ -214,6 +220,42 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     });
     socket.join(room.code);
     // Approved members only. No echo, broadcast, or public speed-test endpoint.
+    let nextRegistration = 0, nextRenewal = 0, signalWindow = 0, signals = 0;
+    const active = () => socket.connected && session.activeSocketId === socket.id &&
+      rooms.get(room.code) === room && room.sessions.get(socket.handshake.auth.token) === session;
+    audio.connect(room,session,socket,active);
+    socket.on('mesh:register', nonce => {
+      if (!active() || typeof nonce !== 'string' || !/^[a-zA-Z0-9-]{32,48}$/.test(nonce)) return;
+      const prior = mesh.get(session);
+      if (Date.now() < nextRegistration) return;
+      nextRegistration = Date.now() + 500;
+      if (prior?.nonce !== nonce) {
+        mesh.set(session,{nonce,sid:'m_'+randomBytes(16).toString('hex')});
+      }
+      roster(room);
+    });
+    socket.on('mesh:leave', nonce => {
+      if (active() && mesh.get(session)?.nonce === nonce && mesh.delete(session)) roster(room);
+    });
+    socket.on('mesh:signal', p => {
+      const from=mesh.get(session)?.sid;
+      if (!active() || !from || p?.from !== from || typeof p.to !== 'string' || p.to===from ||
+          !cipher(p.data, 32768)) return;
+      if (Date.now() - signalWindow >= 1000) {signalWindow=Date.now();signals=0}
+      if (++signals > 24) return;
+      const target = [...room.sessions.values()].find(s=>mesh.get(s)?.sid===p.to);
+      if (target?.activeSocketId) io.to(target.activeSocketId).emit('mesh:signal',
+        {identity:userId,from,to:p.to,data:p.data});
+    });
+    socket.on('media:renew', async ack => {
+      if (typeof ack !== 'function' || !active() || !media || Date.now() < nextRenewal) return;
+      nextRenewal = Date.now() + 3000;
+      const share = session.canScreenShare;
+      try {
+        const token = await media.token(room.mediaId,session);
+        if (active() && share === session.canScreenShare) ack({token,url:media.url});
+      } catch { ack(null); }
+    });
     let nextInfo = 0, nextUpload = 0;
     socket.on('network:status', ack => {
       if (typeof ack !== 'function' || Date.now() < nextInfo) return;
@@ -265,6 +307,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     });
     function remove(viewer: ApprovedSession) {
       for (const [token, s] of room.sessions) if (s === viewer) room.sessions.delete(token);
+      if (mesh.delete(viewer)) roster(room);
       void media?.remove(room.mediaId,viewer.userId).catch(()=>{});
       const sharing = store.getSnapshot().screenSharerIdentity === viewer.userId;
       store.revokeSession(viewer.sessionId);
@@ -288,6 +331,11 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
           if (viewer.activeSocketId) io.to(viewer.activeSocketId).emit('auth:livekit_token_refreshed',
             {canScreenShare:viewer.canScreenShare,livekitToken});
         } catch { console.warn('lab media authorization failed'); }
+      });
+      socket.on('screenshare:resume',()=>{
+        if(!active() || !session.canScreenShare || store.getSnapshot().screenSharerIdentity)return;
+        store.setScreenShareState({active:true,sharerIdentity:userId,sharerName:nickname});
+        state(room);
       });
       socket.on('screenshare:announce',p=>{
         if (!session.canScreenShare || typeof p?.active !== 'boolean') return;
@@ -352,7 +400,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
       if (look) socket.to(room.code).emit('theater:look',{userId,...look});
     });
     socket.on('theater:update_avatar', p => {
-      if (store.updateAvatar(userId,avatar(p))) members(room);
+      if (store.updateAvatar(userId,p)) members(room);
     });
     socket.on('room:mute_props', p => {
       if (host && typeof p?.muted === 'boolean') { store.setPropsMuted(p.muted); state(room); }

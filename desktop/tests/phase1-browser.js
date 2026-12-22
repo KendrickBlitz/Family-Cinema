@@ -218,14 +218,22 @@
       url: f.fixture + '/clip.mp4',
     });
     check(direct.options[0].protocol === 'mp4', 'Direct resolver');
-    const cookie = await api.savePlatformCookie('bilibili', [{ name: 'fixture', value: 'test-only' }]);
+    let rejectedGuest = false;
+    try { await api.savePlatformCookie('bilibili', [{ name: 'fixture', value: 'test-only' }]); }
+    catch { rejectedGuest = true; }
+    check(rejectedGuest && !(await api.getPlatformLoginStatus()).bilibili.loggedIn,
+      'Anonymous Bilibili cookies never become a login');
+    const cookie = await api.savePlatformCookie('huya', [{ name: 'fixture', value: 'test-only' }]);
     const login = await api.getPlatformLoginStatus();
-    check(cookie.ok && cookie.cookieCount === 1 && login.bilibili.loggedIn &&
-      Number.isFinite(login.bilibili.updatedAt) && !JSON.stringify(login).includes('test-only') &&
-      ['huya', 'douyu', 'douyin', 'youtube', 'twitch'].every(platform => !login[platform].loggedIn),
+    check(cookie.ok && cookie.saved && cookie.cookieCount === 1 &&
+      login.huya.verification === 'saved' && !login.huya.loggedIn &&
+      Number.isFinite(login.huya.updatedAt) && !JSON.stringify(login).includes('test-only') &&
+      ['bilibili', 'douyu', 'douyin', 'youtube', 'twitch'].every(platform => !login[platform].loggedIn),
     'DPAPI cookie IPC metadata');
-    await api.clearPlatformCookie('bilibili');
-    check(!(await api.getPlatformLoginStatus()).bilibili.loggedIn, 'Clear platform cookie');
+    await api.clearPlatformCookie('huya');
+    const cleared = (await api.getPlatformLoginStatus()).huya;
+    check(cleared.verification === 'none' && !cleared.updatedAt && !cleared.loggedIn,
+      'Clear platform profile and saved session');
     const flv = f.fixture + '/source.flv?line=one&qn=10';
     const shiftParams = { url: flv, delaySec: 30, referer: f.upstreamReferer };
     const built = api.buildTimeshiftUrl(flv, 30, f.upstreamReferer);

@@ -42,3 +42,12 @@ export function frameSeat(x:number, eyeY:number, eyeZ:number, aspect:number, fra
   const shift=Math.max(centre-.073,(frame.y+frame.height*.5-eyeY)/near/span-.442);
   return { fov:Math.atan(span/2)*360/Math.PI, shift };
 }
+
+// The whole near rectangle must fit in the eye's clear sphere, even with
+// lens shift and an ultrawide window. Preserve the original depth range
+// whenever possible. Changing near does not change the framing or FOV.
+export function seatNearPlane(projection: ArrayLike<number>){
+  const x=(1+Math.abs(projection[8]))/projection[0];
+  const y=(1+Math.abs(projection[9]))/projection[5];
+  return Math.min(.1,.17/Math.sqrt(1+x*x+y*y));
+}

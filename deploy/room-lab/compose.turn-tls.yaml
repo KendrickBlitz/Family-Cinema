@@ -1,0 +1,17 @@
+# Opt-in. Install as compose.override.yaml only after the external TCP 443
+# ingress, DNS and certificate checks. Keep the base UDP/TCP paths intact.
+services:
+  livekit:
+    user: "0:0"
+    cap_add: [SETUID, SETGID]
+    command: ["/bin/sh", "/lk/turn-tls-start.sh"]
+    tmpfs:
+      - /run/turn:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=1000,gid=1000
+    labels:
+      syncstage.turn-tls: "443"
+    volumes:
+      - ./turn-tls-start.sh:/lk/turn-tls-start.sh:ro
+      - ${TURN_CERT_DIR:?Set TURN_CERT_DIR}/fullchain.pem:/tls/fullchain.pem:ro
+      - ${TURN_CERT_DIR:?Set TURN_CERT_DIR}/privkey.pem:/tls/privkey.pem:ro
+    ports:
+      - "${SYNCSTAGE_LAN_IP:?Set SYNCSTAGE_LAN_IP in .env}:443:443/tcp"

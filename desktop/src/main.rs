@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod codec;
 mod danmaku;
 mod hls_dvr;
 mod ocr;
@@ -10,6 +11,9 @@ mod webview {
     pub mod host;
     mod login;
     mod vsr;
+    mod texture;
+    pub(crate) mod hdr_guard;
+    pub(crate) mod display;
 }
 use webview::host;
 mod relay;
@@ -41,14 +45,20 @@ use windows::{
 
 // A checkout can run against its existing Vite build. Installed copies only use
 // their adjacent resources directory, even if the build machine still exists.
-fn checkout(exe: &Path) -> Option<&'static Path> {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-    exe.starts_with(project.join("target"))
-        .then(|| project.parent())
-        .flatten()
+fn checkout(exe: &Path) -> Option<&Path> {
+    // Resolve development builds from their actual location. Do not embed
+    // the build machine's absolute checkout path in distributed executables.
+    if exe.parent()?.join("resources").is_dir() {
+        return None;
+    }
+    let target = exe.ancestors().find(|p| p.ends_with("desktop/target"))?;
+    let desktop = target.parent()?;
+    let root = desktop.parent()?;
+    (desktop.join("Cargo.toml").is_file() && root.join("web/package.json").is_file())
+        .then_some(root)
 }
 
-fn checkout_binaries(exe: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
+fn checkout_binaries<'a>(exe: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     checkout(exe).into_iter().flat_map(move |root| {
         [
             root.join("desktop/resources/bin").join(name),
@@ -191,6 +201,21 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--viewer-hdr-guard") {
+        std::process::exit(webview::hdr_guard::run_guard());
+    }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--rtx-driver-worker") {
+        unsafe extern "C" {
+            fn syncstage_driver_worker() -> i32;
+        }
+        std::process::exit(unsafe { syncstage_driver_worker() });
+    }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--hdr-decode-worker") {
+        unsafe extern "C" {
+            fn syncstage_hdr_decode() -> i32;
+        }
+        std::process::exit(unsafe { syncstage_hdr_decode() });
+    }
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() };
     let result = com.map_err(anyhow::Error::from).and_then(|_| {
         let result = run();

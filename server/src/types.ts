@@ -35,7 +35,21 @@ export interface SecondaryPipConfig {
   cropRight: number;
 }
 
-export interface FanAvatar {
+// A missing trait keeps the nickname-derived style of older rooms.
+export interface AvatarTraits {
+  faceShape?: number;
+  skinTone?: number;
+  hairColor?: number;
+  eyes?: number;
+  brows?: number;
+  mouth?: number;
+  eyeSpacing?: number;
+  eyeHeight?: number;
+  eyewear?: 'none' | 'round' | 'square' | 'sun';
+  headwear?: 'none' | 'band' | 'cap' | 'beanie';
+}
+
+export interface FanAvatar extends AvatarTraits {
   teamId?: string | null;
   jacketColor: string;
   hairStyle: number;
@@ -43,6 +57,11 @@ export interface FanAvatar {
   glowstickColor: string;
   badgeText: string;
 }
+
+// On the wire, omit a trait to keep it or send null to restore its default.
+export type FanAvatarPatch = Partial<Omit<FanAvatar, keyof AvatarTraits>> & {
+  [K in keyof AvatarTraits]: AvatarTraits[K] | null;
+};
 
 export interface KnockRequestItem {
   knockId: string;

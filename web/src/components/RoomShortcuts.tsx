@@ -6,7 +6,7 @@ import { profileLabels, useNetworkProfile } from '../hooks/useNetworkProfile';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, Copy, Link2, MonitorUp, Signal, ArrowDown, ArrowUp } from 'lucide-react';
 import type { MediaPath } from '../utils/pairMedia';
-import type { RoomNetwork } from '../utils/roomNetwork';
+import type { ExitChoice, RoomNetwork } from '../utils/roomNetwork';
 import { knockFingerprint } from '../utils/roomInvite';
 
 function Popover({title,label,children}:{title:string;label:ReactNode;children:ReactNode}){
@@ -58,7 +58,7 @@ export function KnockHint({value}:{value:string}){
   return <p className="rp-key-hint">房间号入场 · 核对码 <b>{fingerprint}</b><br/>批准后会加密发送房间暗语，请先确认来宾身份。</p>
 }
 
-export type Sample=()=>Promise<RoomNetwork>;
+export type Sample=(probe?:number,exit?:ExitChoice)=>Promise<RoomNetwork>;
 type NetworkBadgeProps={
   sample:Sample;path:MediaPath;relay:string;connected:boolean;screen:boolean;more:()=>void;assisting:boolean;
   room:RoomStateSnapshot|null;smart:boolean;url:string;direct:boolean;socket:Socket|null;
@@ -67,21 +67,26 @@ type NetworkBadgeProps={
 export function NetworkBadge({sample,path,relay,connected,screen,more,assisting,room,smart,url,direct,socket,
   self,paths,publishing}:NetworkBadgeProps){
   const [stats,set]=useState<RoomNetwork>({});
+  const [exit,setExit]=useState('auto');
+  const [uplink,setUplink]=useState('');
+  useEffect(()=>{setExit('auto');setUplink('')},[url,self,socket]);
   const profile=useNetworkProfile(url,direct,smart,socket,publishing||!!room?.screenSharerIdentity);
+  useEffect(()=>{set({})},[connected,url,self]);
   useEffect(()=>{
-    set({});
     if(!connected)return;
     let live=true,reading=false;
     const poll=async()=>{
-      if(reading || document.hidden && !assisting)return;
+      if(reading || document.hidden && !assisting && !publishing)return;
       reading=true;
-      try {const data=await sample();if(live)set(data)}catch{if(live)set({})}
+      try {const data=await sample(profile.throughput,smart&&direct?{
+        shared:exit==='auto'?undefined:exit==='shared',uplink:Number(uplink)||undefined
+      }:undefined);if(live)set(data)}catch{if(live)set({})}
       finally{reading=false}
     };
     void poll();
     const timer=setInterval(poll,2000);
     return ()=>{live=false;clearInterval(timer)};
-  },[sample,connected,assisting,path]);
+  },[sample,connected,assisting,path,publishing,profile.throughput,smart,direct,exit,uplink]);
   const mode=roomMode(smart,room?.deployMode,room?.publicMode);
   const members=room?.members||[];
   const peers=members.filter(m=>m.userId!==self);
@@ -144,14 +149,31 @@ export function NetworkBadge({sample,path,relay,connected,screen,more,assisting,
         {via&&stream?nickname(stream)+' → '+via+' → 我':relay||(stream && paths[stream]==='relay'?'经服务器中继':'跟随媒体连接')}
         {!!v?.children.length&&' → '+v.children.map(nickname).join('、')}
       </div>}
-      {stats.budget && <p>{!assisting?'已停止协助转发':(stats.automatic?'自动估算':'手动限制')+' · 转发上限 '+stats.budget+' Mbps'}</p>}
+      {publishing && stats.viewers && Object.keys(stats.viewers).length>0 &&
+        <details><summary>观众画面 · 接收 / 解码 / 银幕 FPS</summary>
+          {Object.entries(stats.viewers).map(([id,s])=><p key={id}>{nickname(id)} · {s.received} / {s.decoded} / {s.screen} · 解码 {s.decodeMs} ms · 排队 {s.queue}</p>)}
+        </details>}
+      {publishing && stats.sourceBudget!=null && <p>{stats.sharedExit?'共用出口 · 视频总预算':'可用视频上行估计'} · {stats.sourceBudget} Mbps</p>}
+      {stats.budget!=null && <p>{!assisting?'已停止协助转发':stats.budget===0?'暂不分担 · 可用上行不足或尚未测得':(stats.automatic?'自动估算':'手动限制')+' · 转发上限 '+stats.budget+' Mbps'}</p>}
       {smart&&<details className="rp-probe">
         <summary>网络检测<span>{profile.pending?'检测中':profile.latency!==undefined?'节点 '+value(profile.latency,'ms',0):'本机环境'}</span></summary>
+        {server?.protocol&&<div>本机到媒体节点<span>{parts}</span></div>}
         {[...profileLabels(localProfile,direct),
           ['协调进程忙碌度',value(profile.busy,'%',0)],['房间配额使用',value(profile.occupancy,'%',0)],
           ['至节点短测上行',value(profile.throughput,'Mbps')],
-          ['直连发送估计',value(stats.bandwidth && stats.bandwidth>=1e6?stats.bandwidth/1e6:undefined,'Mbps')]]
+          ['直连发送估计',value(stats.bandwidth!=null?stats.bandwidth/1e6:undefined,'Mbps')]]
           .map(([label,result])=><div key={label}>{label}<span>{result}</span></div>)}
+        {direct&&publishing&&<>
+          <div>服务器出口<select aria-label="服务器出口" value={exit} onChange={e=>setExit(e.target.value)}>
+            <option value="auto">自动{stats.sharedExit?' · 共用':''}</option>
+            <option value="shared">共用宽带</option><option value="separate">独立宽带</option>
+          </select></div>
+          {(exit==='shared'||(exit==='auto'&&stats.sharedExit))&&<>
+            <div>总上行 Mbps<input aria-label="宽带总上行 Mbps" type="number" min="1" step="any" placeholder="自动" value={uplink}
+              onChange={e=>setUplink(e.target.value)}/></div>
+            <p>共用出口时不采用内网测速。可填实测公网总上行，系统会为语音等流量预留余量。</p>
+          </>}
+        </>}
         <p>节点短测含往返延迟，仅供参考。内网可能包含虚拟网卡。地址隐藏时不推测网络类型。</p>
       </details>}
       <button type="button" onClick={more}>查看详细诊断</button>

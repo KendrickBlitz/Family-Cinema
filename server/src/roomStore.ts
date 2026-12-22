@@ -3,6 +3,7 @@ import type {
   ActiveNasMovieState,
   ApprovedSession,
   FanAvatar,
+  FanAvatarPatch,
   KnockRequestItem,
   NasWanProfile,
   RoomStateSnapshot,
@@ -24,6 +25,45 @@ export const DEFAULT_SCREEN_TRANSFORM: ScreenTransformConfig = {
 };
 
 export const TOTAL_THEATER_SEATS = 21;
+
+// The classic and coordinated rooms share one allowlist. Keep it in sync
+// with the embedded Rust server's merge_avatar in room_store.rs.
+const traitRanges = {
+  faceShape: [0, 3], skinTone: [0, 5], hairColor: [0, 5],
+  eyes: [0, 3], brows: [0, 3], mouth: [0, 3],
+  eyeSpacing: [-2, 2], eyeHeight: [-2, 2],
+} as const;
+const traitKeys = Object.keys(traitRanges) as (keyof typeof traitRanges)[];
+
+function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
+  const result = { ...base };
+  for (const key of ['jacketColor', 'glowstickColor'] as const) {
+    const color = patch[key];
+    if (typeof color === 'string' && /^#[a-f0-9]{6}$/i.test(color.trim())) result[key] = color.trim();
+  }
+  if (patch.teamId === null) result.teamId = null;
+  else if (typeof patch.teamId === 'string') result.teamId = patch.teamId.trim().slice(0, 40) || null;
+  if (typeof patch.badgeText === 'string') result.badgeText = patch.badgeText.trim().slice(0, 8);
+  if (patch.accessory && ['none', 'cap', 'glasses', 'headband'].includes(patch.accessory))
+    result.accessory = patch.accessory;
+  const hair = patch.hairStyle;
+  if (hair !== undefined && Number.isInteger(hair) && hair >= 0 && hair <= 7) result.hairStyle = hair;
+  for (const key of traitKeys) {
+    const value = patch[key];
+    const [min, max] = traitRanges[key];
+    if (value === null) delete result[key];
+    else if (value !== undefined && Number.isInteger(value) && value >= min && value <= max)
+      result[key] = value;
+  }
+  if (patch.eyewear === null) delete result.eyewear;
+  else if (patch.eyewear && ['none', 'round', 'square', 'sun'].includes(patch.eyewear))
+    result.eyewear = patch.eyewear;
+  if (patch.headwear === null) delete result.headwear;
+  else if (patch.headwear && ['none', 'band', 'cap', 'beanie'].includes(patch.headwear))
+    result.headwear = patch.headwear;
+  return result;
+}
 
 export function createDefaultAvatar(nickname: string): FanAvatar {
   const palette = ['#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
@@ -130,7 +170,7 @@ export class TheaterRoomStore {
       lobbySocketId: params.lobbySocketId,
       nickname: params.nickname,
       note: params.note,
-      avatar: { ...baseAvatar, ...params.avatar },
+      avatar: applyAvatar(baseAvatar, params.avatar),
       ipMasked: params.ipMasked,
       isLan: params.isLan,
       requestedAt: Date.now(),
@@ -177,7 +217,7 @@ export class TheaterRoomStore {
       role: params.role,
       canScreenShare: params.role === 'host' ? true : params.canScreenShare,
       isLan: params.isLan,
-      avatar: { ...baseAvatar, ...params.avatar },
+      avatar: applyAvatar(baseAvatar, params.avatar),
       activeSocketId: null,
       disconnectedAt: null,
     };
@@ -317,10 +357,10 @@ export class TheaterRoomStore {
     return look;
   }
 
-  updateAvatar(userId: string, patch: Partial<FanAvatar>): boolean {
+  updateAvatar(userId: string, patch: FanAvatarPatch): boolean {
     for (const s of this.sessions.values()) {
       if (s.userId === userId) {
-        s.avatar = { ...s.avatar, ...patch };
+        s.avatar = applyAvatar(s.avatar, patch);
         return true;
       }
     }

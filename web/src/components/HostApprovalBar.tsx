@@ -51,8 +51,8 @@ import type {
 import type { LiveTimeshiftState } from '../hooks/useSyncPlayer';
 import { computeE2eeFingerprint } from '../utils/e2eeCrypto';
 import { DEFAULT_PIP } from '../types';
-import { BilibiliLoginButton, PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
-import { currentStreamOption, formatRoomInput, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
+import { ViewerLoginButton, PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
+import { currentStreamOption, formatRoomInput, platformFromRoomUrl, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
 import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
 import { PlaybackTools } from './PlaybackTools';
 import { LiveDiscovery } from './LiveDiscovery';
@@ -344,7 +344,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ url: clean, cookie }),
+      body: JSON.stringify({ url: clean }),
     });
     const data = await resp.json();
     if (!resp.ok) {
@@ -502,7 +502,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setPrimaryInputUrl(resolvedStreams.primary?.originalUrl || unwrappedPrimary.url);
     setPrimaryResolved(resolvedStreams.primary || null);
     setPrimaryPlatform('');
-    setLoginPlatform('');
+    const primaryKey=resolvedStreams.primary?.platformKey;
+    setLoginPlatform(primaryKey && primaryKey!=='direct' ? primaryKey : '');
+    setPrimaryCookie('');
     setStreamTitle(roomState?.streamTitle || '');
     setStreamMode(roomState?.mode || 'live');
     setReferer(unwrappedPrimary.referer || roomState?.referer || '');
@@ -579,6 +581,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     onNotify(`副路解说偏移已调整至 ${next >= 0 ? '+' : ''}${next}s`);
   };
 
+  const viewerPlatform=resolvedStreams.primary?.platformKey??roomState?.identities?.primary?.platformKey;
   const isHost = user.role === 'host';
   const canShare = !noMedia && (isHost || user.canScreenShare);
   const members = roomState?.members || [];
@@ -939,8 +942,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             <span>分享链接</span>
             <Share2 className="w-3 h-3 ml-0.5" />
           </button>
-          <button type="button" aria-label="房间成员" title="房间成员与个人音量" aria-expanded={page==='members'}
-            onClick={()=>toggle('members')}><Users/>{members.length} 人</button>
+          <button type="button" aria-label="房间" title="房间、成员与个人音量" aria-expanded={page==='room'}
+            onClick={()=>toggle('room')}><Users/>房间 · {members.length} 人</button>
           <button type="button" aria-label="退出放映厅" title="退出放映厅" onClick={()=>toggle('leave')}><LogOut/></button>
         </div>
         <div className="rp-bottom">
@@ -1277,7 +1280,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                 title={isScreenSharing ? '投屏导播 · '+(screenCaptureInfo?.height||1080)+'p'+(screenCaptureInfo?.fps||60)+' '+(screenCaptureInfo?.codec||'') : '投屏'}
                 aria-pressed={isScreenSharing} onClick={()=>{nav.close();onOpenScreenShareModal()}}>
                 <MonitorUp/><span>{isScreenSharing?'投屏中':'投屏'}</span></button>}
-              {!isHost && <BilibiliLoginButton onNotify={onNotify}/>}
+              {!isHost && <ViewerLoginButton onNotify={onNotify} manage={()=>nav.settings('accounts')}
+                platform={viewerPlatform && viewerPlatform!=='direct' ? viewerPlatform : 'bilibili'}/>}
             </div>
             <div className="rp-end">
               {!noMedia && <div className="rp-mic">
@@ -1291,13 +1295,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               <button type="button" aria-label="聊天" title="聊天与弹幕" aria-expanded={page==='chat'} onClick={()=>toggle('chat')}><MessageCircle/><span>聊天</span></button>
               <button type="button" aria-label="道具" title="道具与音效" aria-expanded={page==='sfx'} onClick={()=>toggle('sfx')}><Smile/><span>道具</span></button>
               <button type="button" aria-label="快捷调整" title="视角、画质、音量、灯光" aria-expanded={page==='quick'} onClick={()=>toggle('quick')}><SlidersHorizontal/><span>快捷调整</span></button>
-              <button type="button" aria-label="设置" title="设置" aria-expanded={page==='settings'} onClick={()=>toggle('settings')}><Settings2/><span>设置</span></button>
+              <button type="button" aria-label="设置" title="个人设置" aria-haspopup="dialog" onClick={()=>nav.settings()}><Settings2/><span>设置</span></button>
               <button type="button" aria-label={isFullscreen?'退出全屏':'全屏'} title="全屏 · Shift + F" onClick={onToggleFullscreen}>{isFullscreen?<Minimize/>:<Maximize/>}</button>
             </div>
           </div>
         </div>
       </header>
-      <RoomPanels nav={nav} sharing={isScreenSharing} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
+      <RoomPanels nav={nav} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
         houseLightsOn={houseLightsOn} onToggleHouseLights={onToggleHouseLights} onLeaveRoom={onLeaveRoom}
         quality={quality} diagnostics={diagnostics} review={review} knockCount={knocks.length}>
         {children}
@@ -1305,7 +1309,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
       {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}
       {showMediaModal && (
-        <dialog ref={mediaDialog} aria-label="选流与影库" onClose={() => setShowMediaModal(false)}
+        <dialog ref={mediaDialog} aria-label="选流与影库" onClose={() => {setPrimaryCookie(''); setShowMediaModal(false)}}
           className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-2xl flex-col gap-3 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 text-zinc-100 shadow-2xl backdrop:bg-black/80 open:flex sm:p-5">
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="flex min-w-0 gap-1 rounded-xl bg-zinc-950 p-1">
@@ -1362,7 +1366,16 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
 
                 <LiveDiscovery onImport={importChannel} busy={importing || resolvingPrimary || resolvingSec || applyingMedia} />
                 <fieldset className="min-w-0 space-y-3" disabled={importing}>
-                <PlatformLoginBar preferredPlatform={loginPlatform} />
+                <PlatformLoginBar preferredPlatform={loginPlatform} manage={()=>nav.settings('accounts')} onChange={platform => {
+                  // Refresh only resolved draft sources. Never submit a changed URL or
+                  // replace a manually entered one-shot cookie without user action.
+                  if (primaryResolved?.platformKey === platform && !resolvingPrimary && !primaryCookie.trim()
+                    && primaryResolved.originalUrl === formatRoomInput(primaryInputUrl, primaryPlatform, true))
+                    void handleResolvePrimary();
+                  if (secResolved?.platformKey === platform && !resolvingSec
+                    && secResolved.originalUrl === formatRoomInput(secInputUrl, secondaryPlatform, true))
+                    void handleResolveSecondary();
+                }} />
 
                 {/* 主画面：多平台直播间智能解析 */}
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
@@ -1381,6 +1394,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       value={primaryInputUrl}
                       onChange={(e) => {
                         setPrimaryInputUrl(e.target.value);
+                        setLoginPlatform(platformFromRoomUrl(e.target.value)??primaryPlatform);
                         if (/\.(m3u8|flv|ts|mp4|webm)(\?|$)/i.test(e.target.value)) {
                           setStreamUrl(e.target.value);
                           setPrimaryAudioUrl('');
@@ -1490,18 +1504,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
                       />
                     </div>
-                    <div>
+                    {window.syncstageDesktop?.resolveStreamLocal && <div>
                       <label className="block text-zinc-400 mb-0.5">
-                        可选平台 Cookie (仅本地)
+                        临时 Cookie（仅本机）
                       </label>
                       <input
                         type="password"
                         value={primaryCookie}
                         onChange={(e) => setPrimaryCookie(e.target.value)}
-                        placeholder="高画质鉴权 Cookie"
+                        placeholder="留空使用平台账号" autoComplete="off"
                         className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
                       />
-                    </div>
+                    </div>}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
@@ -1544,6 +1558,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       value={secInputUrl}
                       onChange={(e) => {
                         setSecInputUrl(e.target.value);
+                        setLoginPlatform(platformFromRoomUrl(e.target.value)??secondaryPlatform);
                         if (!e.target.value.trim() || /\.(m3u8|flv|ts|mp4|mp3)(\?|$)/i.test(e.target.value)) {
                           setSecUrl(e.target.value);
                         }

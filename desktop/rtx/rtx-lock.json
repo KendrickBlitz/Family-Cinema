@@ -1,0 +1,10 @@
+{
+  "size": 14775817,
+  "sha256": "f3059fb398da89b3720319d80c8c1b4c67f19ec62e56ac4debc295529ae5121a",
+  "files": {
+    "SyncStageVsr.exe": "be368ddd971872351daf17e019f40c1dd073dc3deba00b092bd4cb6140781969",
+    "nvngx_vsr.dll": "c3d88eea5ff7a548edefa66414cf6e77464d0947277c904f324dd23abf58a1ed",
+    "NVIDIA_RTX_Video_SDK_License.pdf": "5addfcf7c78891a12f1dcd6b5f86c2512351ab71b3872f446ba10e1b6da54464",
+    "component.json": "39c1bdf8eabc5f83d7c083d5aec7659cbc38540ed26c0c72627e4e47c14f253d"
+  }
+}

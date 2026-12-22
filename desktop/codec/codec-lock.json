@@ -1,0 +1,12 @@
+{
+  "size": 1017800,
+  "sha256": "1fe731134cedcce86105be6d05d3ef50c6788c30c6ba97bfaffa14dc1215038f",
+  "files": {
+    "SyncStageDecode.exe": "7e66a77175696e519968612691abe5292be8046c8ee45a5e4e5578b6f8498ebf",
+    "avcodec-63.dll": "919f27eeb7f66181f9f82a0fc41bea7bf855c66310d874454ee1a29ade3008e0",
+    "avutil-61.dll": "8888cd65ee944508439e3a5ba693ff8e18009f62cbce4aea8dd1e3cfb5bc6bd3",
+    "COPYING.LGPLv2.1.txt": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30",
+    "FFmpeg.txt": "ecefea67605eccca864bd18f55df14a86d152abddfdfd1da17aa96e9918600c6",
+    "build-codec-libs.sh": "5ab3c91f80b3e628c5b45936f28375d0649b71d978ce3fe15a6c33976e4f03bb"
+  }
+}

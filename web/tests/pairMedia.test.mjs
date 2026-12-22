@@ -10,7 +10,7 @@ import { RoomEvent, Track } from 'livekit-client';
 import { decryptJsonPayload, encryptJsonPayload } from '../src/utils/e2eeCrypto.ts';
 
 const resolver = registerHooks({resolve(name,context,next) {
-  return next(['./e2eeCrypto','./pairMedia','./videoTree','./screenPlayout','./screenRepair','./screenRecovery'].includes(name) ? name+'.ts' : name,context);
+  return next(['./hdrSession','./videoProfiles','./hdrDecode','../hooks/useHdr','../utils/hdrOutput','./textureTransport','./reconstruction','./cinemaVideoTexture','./smartCodec','./e2eeCrypto','./pairMedia','./videoTree','./screenPlayout','./screenRepair','./screenRecovery'].includes(name) ? name+'.ts' : name,context);
 },load(url,context,next) {
   if (!url.endsWith('/webcodecsScreen.ts')) return next(url,context);
   const source=ts.transpileModule(readFileSync(new URL(url),'utf8'),{
@@ -19,10 +19,107 @@ const resolver = registerHooks({resolve(name,context,next) {
   return {format:'module',source,shortCircuit:true};
 }});
 const {PairMedia,publishMedia,unpublishMedia} = await import('../src/utils/pairMedia.ts');
-const {publishFrame, receiveScreen, endStream, VIDEO_TOPIC} = await import('../src/utils/webcodecsScreen.ts');
+const {config,decoderSupported,efficientReceiveMask,publishFrame, receiveScreen, endStream, VIDEO_TOPIC, ScreenDecoder} = await import('../src/utils/webcodecsScreen.ts');
+const {HdrDecode}=await import('../src/utils/hdrDecode.ts');
 resolver.deregister();
 
-function setup(t,syncPlayout=false,enabled=true) {
+test('software AV1 is local to its profile and does not promise hardware 60 fps',async t=>{
+  const saved=globalThis.VideoDecoder;
+  t.after(()=>{globalThis.VideoDecoder=saved});
+  globalThis.VideoDecoder={isConfigSupported:async c=>({
+    supported:c.codec.startsWith('av01')&&c.hardwareAcceleration==='prefer-software'
+  })};
+  assert.ok(await decoderSupported('av1',1280,720,true));
+  assert.equal(config('av1',1280,720,true).hardwareAcceleration,'prefer-software');
+  assert.equal(config('av1',1280,720,false).hardwareAcceleration,'prefer-hardware');
+  assert.equal(await efficientReceiveMask(),0);
+  assert.equal(await decoderSupported('h265',1280,720,true),false);
+});
+
+test('native HDR waits for a key and returns unread packets once on overload',async t=>{
+  const mem=new ArrayBuffer(16+2*1024*1024+3*128*128);
+  let closed=0,release;
+  const failed=[];
+  globalThis.window={setTimeout,syncstageDesktop:{openHdrDecoder:()=>({
+    ready:Promise.resolve(mem),frame:()=>new Promise(resolve=>release=resolve),close:()=>closed++
+  })}};
+  t.after(()=>{delete globalThis.window});
+  const decoder=new HdrDecode();
+  decoder.open(128,128,'h265',()=>assert.fail('stale result'),q=>failed.push(q.map(f=>f.frameId)));
+  const packet=id=>({frameId:id,keyframe:id===1,bytes:new Uint8Array([id])});
+  assert.equal(decoder.accept(packet(1)),false);
+  await drain();
+  assert.equal(decoder.accept(packet(2)),false);
+  for(let i=1;i<=5;i++)assert.ok(decoder.accept(packet(i)));
+  assert.equal(new Uint8Array(mem)[16],1);
+  assert.equal(closed,1);
+  assert.deepEqual(failed,[[1,2,3,4,5]]);
+  release();await drain();
+  assert.equal(failed.length,1);
+});
+
+test('a missing or truncated mapping keeps the WebCodecs decoder in charge',async t=>{
+  let closed=0,failed=0;
+  globalThis.window={setTimeout,syncstageDesktop:{openHdrDecoder:()=>({
+    ready:Promise.resolve(new ArrayBuffer(4)),close:()=>closed++
+  })}};
+  t.after(()=>{delete globalThis.window});
+  const decoder=new HdrDecode();
+  decoder.open(128,128,'av1',()=>assert.fail(),q=>{assert.equal(q.length,0);failed++});
+  await drain();
+  assert.equal(decoder.accept({keyframe:true}),false);
+  assert.equal(closed,1);
+  assert.equal(failed,1);
+});
+
+test('direct compatibility requests only come from the current watching link',t=>{
+  const {pair,join,peer}=setup(t);
+  join();
+  const link=pair.links.get('b'),received=[],sent=[];
+  link.path='direct';
+  link.control={readyState:'open',bufferedAmount:0,send:p=>sent.push(p)};
+  pair.onAvcFallback=(...v)=>received.push(v);
+  assert.equal(pair.requestAvc('b',4321,'h265'),true);
+  link.callbacks.control('avcFallback:4321:h264');
+  link.callbacks.control('avcFallback:4321:av1:x');
+  link.callbacks.control(sent[0]);
+  pair.setInterest(peer,false,true);
+  link.callbacks.control(sent[0]);
+  assert.deepEqual(received,[['b',4321,'h265']]);
+});
+
+test('an asynchronous WebCodecs failure tries D3D11VA, then exhausts the profile once',async t=>{
+  let crash,opened=0,recover=0;
+  const exhausted=[];
+  globalThis.window={setTimeout,syncstageDesktop:{openD3dDecoder(){
+    opened++;return {ready:Promise.reject(Error('missing worker')),close(){}};
+  }}};
+  globalThis.document={createElement:()=>({getContext:()=>({})})};
+  globalThis.VideoFrame=class {};
+  globalThis.EncodedVideoChunk=class {};
+  globalThis.VideoDecoder=class {
+    static async isConfigSupported(){return {supported:true}}
+    constructor(opts){crash=opts.error}
+    configure(){}decode(){}close(){}
+  };
+  const d=new ScreenDecoder(assert.fail,()=>recover++,false,(...v)=>exhausted.push(v));
+  t.after(()=>{d.reset();for(const k of ['document','window','VideoFrame','EncodedVideoChunk','VideoDecoder'])delete globalThis[k]});
+  const frame={bytes:new Uint8Array(10),frameId:1,keyframe:true,width:1920,height:1080,timestampUs:10000};
+  assert.equal(await d.prepare('h265',1920,1080),true);
+  d.push('h265',frame);
+  crash();crash();
+  assert.equal(recover,1);
+  d.push('h265',frame);
+  await drain();
+  d.push('h265',frame);
+  assert.equal(opened,1);
+  assert.deepEqual(exhausted,[['h265',1920,1080]]);
+  assert.equal(await d.prepare('h265',1920,1080),false);
+  d.clearRoutes();
+  assert.equal(await d.prepare('h265',1920,1080),true);
+});
+
+function setup(t,syncPlayout=false,enabled=true,treeRole) {
   const calls=[], signals=[], paths=[], room=new EventEmitter();
   const peer={identity:'b',sid:'remoteSession',trackPublications:new Map()};
   room.state='connected';
@@ -44,7 +141,7 @@ function setup(t,syncPlayout=false,enabled=true) {
     setInterval(){return undefined},
   };
   const pair=new PairMedia(room,'passphrase','example.invalid',{
-    syncPlayout,path:v=>paths.push(v),receive:()=>{},speakers:()=>{},localSpeaking:()=>false,error:assert.fail,allowScreen:()=>false,
+    treeRole,syncPlayout,path:v=>paths.push(v),receive:()=>{},speakers:()=>{},localSpeaking:()=>false,error:assert.fail,allowScreen:()=>false,
   },enabled);
   t.after(()=>{pair.dispose();delete globalThis.window});
   const join=(who=peer)=>{
@@ -403,7 +500,7 @@ test('inactive direct and SFU viewers are skipped independently, a forwarding br
   pair.setInterest({...peer},true,true);
   assert.deepEqual(pair.sendFrame(p),[]);
   assert.equal(sent.length,0);
-  pair.tree={feedsChildren:id=>id===peer.sid,usesServer:()=>false,sync(){}};
+  pair.tree={feedsChildren:id=>id===peer.sid,usesServer:()=>false,warming:()=>false,sync(){}};
   assert.deepEqual(pair.sendFrame(p),[]);
   assert.deepEqual(sent,[p]);
 });
@@ -608,4 +705,276 @@ test('a repair is unicast, byte-identical and unavailable after opting out, leav
   await endStream(room,71);
   ask(22);
   assert.equal(patched().length,1);
+});
+
+test('a coordinator peer retains the same direct H.265 and AV1 data channel through relay loss',async t=>{
+  const {room,pair,signals}=setup(t);
+  const self={identity:'a',sid:'mesh-a'},peer={identity:'b',sid:'mesh-b'};
+  const channel={peers:new Map([['b',peer]]),self,online:true,send(){},dispose(){}};
+  const counts=[];
+  pair.onDirect=peers=>counts.push(peers.get('b'));
+  room.state='disconnected';
+  pair.useSignal(channel);
+  const link=pair.links.get('b');
+  const sent=[];
+  link.path='direct';
+  link.frames={readyState:'open',bufferedAmount:0,send:packet=>sent.push(packet)};
+  pair.reconcile();
+  const frame={bytes:new Uint8Array(13000),keyframe:true,frameId:1,width:1920,height:1080,timestampUs:10};
+  await publishFrame(room,1,'h265',frame,undefined,()=>true,true);
+  assert.equal(sent.length,2);
+  room.state='connected';
+  const relayPeer={identity:'b',sid:'lk-b',trackPublications:new Map()};
+  room.remoteParticipants.set('b',relayPeer);
+  room.emit(RoomEvent.Connected);
+  assert.equal(pair.videoSession(relayPeer),'mesh-b');
+  assert.equal(pair.videoSession({...relayPeer}),undefined);
+  room.state='disconnected';
+  room.remoteParticipants.clear();
+  room.emit(RoomEvent.Disconnected);
+  assert.equal(pair.links.get('b'),link);
+  assert.equal(counts.at(-1),true);
+  pair.setInterest(peer,false,true);
+  assert.equal(counts.at(-1),false);
+  await publishFrame(room,2,'av1',frame,undefined,()=>true,true);
+  assert.equal(sent.length,2);
+  pair.setInterest(peer,true,true);
+  await publishFrame(room,2,'av1',frame,undefined,()=>true,true);
+  assert.equal(sent.length,4);
+  assert.equal(signals.length,0);
+  channel.peers.clear();pair.refresh();
+  assert.equal(pair.links.size,0);
+});
+
+test('single-encode AVC requires every current session to advertise a sufficient tier',async t=>{
+  const {pair,room,join,peer,leave,signals}=setup(t,true,true,'viewer');
+  pair.setAvcTier(51);
+  assert(!pair.canSendAvc(1080,['b']));
+  join();
+  const send=async (avc,from=peer.sid)=>{
+    const msg=await encryptJsonPayload('passphrase',{type:'relay',from,to:'localSession',avc});
+    room.emit(RoomEvent.DataReceived,new TextEncoder().encode(msg),peer,undefined,'syncstage.mesh.v2');
+    await pair.links.get('b').receiving;
+  };
+  await send(undefined);
+  assert(!pair.canSendAvc(1080,['b']));
+  await send(51,'retired-session');
+  assert(!pair.canSendAvc(1080));
+  await send(42);
+  assert(pair.canSendAvc(1080,['b']));
+  assert(!pair.canSendAvc(1440));
+  assert(!pair.canSendAvc(1080,['b','missing']));
+  await send(51);
+  assert(pair.canSendAvc(1440));
+  const hello=await decryptJsonPayload('passphrase',new TextDecoder().decode(signals[0].packet));
+  assert.equal(hello.avc,51);
+  leave();
+  join({...peer,sid:'new-session'});
+  assert(!pair.canSendAvc(1080));
+});
+
+test('AVC uses distinct encrypted frame type without changing HEVC or AV1 and skips muted viewers',async t=>{
+  const {pair,room,peer,join}=setup(t);
+  join();
+  assert(!pair.canSendAvc(1080));
+  const sent=[],link=pair.links.get('b');
+  link.path='direct';
+  link.frames={readyState:'open',bufferedAmount:0,send:p=>sent.push(p)};
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt']);
+  const frame={bytes:new Uint8Array(14000),width:1920,height:1080,timestampUs:21,keyframe:true,frameId:7};
+  for(const [codec,wire] of [['h265',1],['av1',2],['h264',3]]){
+    await publishFrame(room,4,codec,frame,key,()=>true,true);
+    assert.equal(sent.length,2);
+    assert(sent.every(p=>p[2]===wire && p[3]===3));
+    sent.length=0;
+  }
+  pair.setInterest(peer,false,true);
+  await publishFrame(room,4,'h264',frame,key,()=>true,true);
+  assert.equal(sent.length,0);
+});
+
+test('a complete direct AVC rescue replaces a stalled partial branch without mixing or double decode',async t=>{
+  const {pair,room,peer}=setup(t);
+  const packets=[],seen=[];
+  const {deriveRoomCryptoKey}=await import('../src/utils/e2eeCrypto.ts');
+  const key=await deriveRoomCryptoKey('passphrase');
+  const source={localParticipant:{publishData:async p=>packets.push(p)}};
+  const frame={bytes:new Uint8Array(16500),width:1920,height:1080,timestampUs:1234,frameId:9,keyframe:true};
+  await publishFrame(source,11,'h264',frame,key,()=>true);
+  assert.equal(packets.length,2);
+  globalThis.document={createElement:()=>({getContext:()=>({})})};
+  globalThis.EncodedVideoChunk=class {constructor(opts){Object.assign(this,opts)}};
+  let finish;
+  const first=new Promise(resolve=>{finish=resolve});
+  globalThis.VideoDecoder=class {
+    static async isConfigSupported(){return {supported:true}}
+    configure(config){this.codec=config.codec}
+    decode(chunk){seen.push([this.codec,chunk.timestamp,chunk.data.length]);finish()}
+    close(){}
+  };
+  const stop=receiveScreen(room,'passphrase',()=>peer.identity,()=>{},assert.fail);
+  t.after(()=>{
+    stop();
+    for(const name of ['document','EncodedVideoChunk','VideoDecoder'])delete globalThis[name];
+  });
+  const partial=packets[0].slice();
+  partial[partial.length-1]^=1;
+  pair.onFrame(partial,peer,true);
+  pair.onFrame(packets[1],peer,false);
+  pair.onFrame(packets[0],peer,false);
+  pair.onFrame(packets[1],peer,true);
+  let timer;
+  try{await Promise.race([first,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('no rescued frame')),1000)})])}
+  finally{clearTimeout(timer)}
+  await drain();
+  assert.deepEqual(seen,[['avc1.64002a',1234,16500]]);
+});
+
+test('compressed selection intersects session decode tiers and native encoders, never assumes a legacy peer',async t=>{
+ const {pair,room,join,peer,leave}=setup(t,true,true,'viewer');
+ const hw={av1:true,h265:true,h264:true};
+ const pick=(h=1080,caps=hw)=>pair.compressionCodec(h,['b'],caps);
+ assert.equal(pick(),undefined);
+ join();
+ const send=async(efficient,from=peer.sid)=>{
+   const msg=await encryptJsonPayload('passphrase',{type:'relay',from,to:'localSession',efficient,avc:42});
+   room.emit(RoomEvent.DataReceived,new TextEncoder().encode(msg),peer,undefined,'syncstage.mesh.v2');
+   await pair.links.get('b').receiving;
+ };
+ await send(3,'stale');
+ assert.equal(pick(),undefined);
+ await send(17);
+ assert.equal(pick(),'h264');
+ await send(3);
+ assert.equal(pick(),'av1');
+ assert.equal(pick(1080,{...hw,av1:false}),'h265');
+ assert.equal(pick(1440),undefined);
+ await send(11);
+ assert.equal(pick(1440),'h265');
+ leave();join({...peer,sid:'new-session'});
+ assert.equal(pick(),undefined);
+});
+
+test('cold decoder can drain after its first output but cannot retain a persistent queue',t=>{
+ const orig=['document','VideoDecoder','EncodedVideoChunk'].map(key=>[key,globalThis[key]]);
+ t.after(()=>{for(const [k,v] of orig){if(v===undefined)delete globalThis[k];else globalThis[k]=v}});
+ let native,requests=0;
+ globalThis.document={createElement:()=>({getContext:()=>({drawImage(){}})})};
+ globalThis.EncodedVideoChunk=class {};
+ globalThis.VideoDecoder=class {
+   constructor({output}){native=this;this.output=output;this.decodeQueueSize=0}
+   configure(){}
+   close(){this.state='closed'}
+   decode(){this.decodeQueueSize++}
+ };
+ const decoder=new ScreenDecoder(()=>{},()=>requests++,true);
+ const push=(frameId,keyframe=false)=>decoder.push('h265',{width:1920,height:1080,bytes:new Uint8Array(2),frameId,timestampUs:frameId,keyframe});
+ push(0,true);
+ for(let i=1;i<=12;i++)push(i);
+ native.output({displayWidth:1920,displayHeight:1080,close(){}});
+ push(13);
+ assert.equal(requests,0);
+ native.decodeQueueSize=2;
+ native.output({displayWidth:1920,displayHeight:1080,close(){}});
+ native.decodeQueueSize=10;
+ push(14);
+ assert.equal(requests,1);
+ push(15,true);
+ native.decodeQueueSize=21;
+ push(16);
+ assert.equal(requests,2);
+});
+
+test('smart negotiation requires current measurements and keeps the running tree unchanged',async t=>{
+ const {pair,room,join,peer,leave}=setup(t,true,true,'viewer');
+ const report={h264:'GPU',av1:'GPU',hevc:'GPU',encodeMs:{h264:1,hevc:2,av1:2}};
+ const pick=(height=1080,ids=['b'])=>pair.smartPlan(ids,report,{height,fps:60,motion:true,preferQuality:true,limit:8e6})?.codec;
+ join();
+ const link=pair.links.get('b');
+ const send=async(timing,from=peer.sid)=>{
+   const msg=await encryptJsonPayload('passphrase',{type:'relay',from,to:'localSession',efficient:15,avc:51,timing});
+   room.emit(RoomEvent.DataReceived,new TextEncoder().encode(msg),peer,undefined,'syncstage.mesh.v2');
+   await link.receiving;
+ };
+ await send(undefined);
+ assert.equal(pick(),undefined);
+ await send([1,1,1,1,1,1],'former');
+ assert.equal(pick(),undefined);
+ await send([1,1,1,1,1,-1]);
+ assert.equal(pick(),'av1');
+ assert.equal(pick(1440),'h265');
+ assert.equal(pick(1080,['b','missing']),undefined);
+ assert.equal(pair.tree.currentStream,undefined);
+ pair.tree.start(1234,8e6,true);
+ pair.activeMode={codec:'av1',height:1080};
+ const watch=(stream,screen=60,decoded=60,queue=0)=>link.readWatch(JSON.stringify([stream,{received:60,decoded,screen,decodeMs:2,queue}]));
+ watch(1233);
+ assert.deepEqual(pair.watchSummary(),{});
+ watch(1234,30);
+ assert.equal(pair.watchSummary().b.screen,30);
+ assert.equal(pick(),'av1');
+ for(let n=0;n<2;n++){link.watch.at-=700; watch(1234,25,25,5)}
+ assert.equal(pick(),'h265');
+ pair.activeMode={codec:'h265',height:1080};
+ link.watch.at-=700;
+ watch(1234);
+ assert.equal(pick(),'h265');
+ assert.equal(pair.tree.currentStream,1234);
+ pair.setInterest(peer,false,true);
+ watch(1234);
+ assert.deepEqual(pair.watchSummary(),{});
+ pair.tree.stop(1234);
+ assert.equal(pair.watchSummary(),undefined);
+ leave();join({...peer,sid:'new-session'});
+ assert.equal(pick(),undefined);
+});
+
+test('a primed codec keeps the old canvas until due, then releases exactly one picture on reset or commit',t=>{
+ const orig=['document','VideoDecoder','EncodedVideoChunk','window'].map(key=>[key,globalThis[key]]);
+ t.after(()=>{for(const [k,v] of orig){if(v===undefined)delete globalThis[k];else globalThis[k]=v}});
+ const decoders=[],shown=[],closed=[];
+ globalThis.window={setTimeout};
+ globalThis.document={createElement:()=>({getContext:()=>({drawImage(){}})})};
+ globalThis.EncodedVideoChunk=class {constructor(init){this.timestamp=init.timestamp}};
+ globalThis.VideoDecoder=class {
+   constructor(init){this.init=init;this.decodeQueueSize=0;decoders.push(this)}
+   configure(){}
+   decode(c){this.ts=c.timestamp}
+   finish(){
+     const timestamp=this.ts;
+     this.init.output({timestamp,displayWidth:1920,displayHeight:1080,close:()=>closed.push(timestamp)});
+   }
+   close(){this.state='closed'}
+ };
+ const d=new ScreenDecoder(s=>shown.push(s.timestampUs),()=>assert.fail('unexpected recovery'),true);
+ const f=i=>({frameId:i,timestampUs:i,keyframe:true,bytes:new Uint8Array([1]),width:1920,height:1080});
+ const first=f(1);
+ d.prime('av1',first,performance.now()+80);
+ decoders[0].finish();
+ assert.deepEqual(shown,[]);
+ d.push('av1',first);
+ assert.deepEqual(shown,[1]);
+ const key=f(3);
+ d.prime('h265',key,performance.now()+80);
+ decoders[1].finish();
+ assert.deepEqual(shown,[1]);
+ d.push('av1',f(2));decoders[0].finish();
+ d.push('h265',key);
+ assert.equal(decoders[0].state,'closed');
+ assert.equal(decoders.length,2);
+ assert.deepEqual(shown,[1,2,3]);
+ assert.deepEqual(closed,[1,2,3]);
+ d.prime('h265',f(4),performance.now()+80);
+ assert.equal(decoders.length,2);
+ const resize={...f(4),width:1280,height:720};
+ d.prime('h265',resize,performance.now()+80);
+ decoders[2].finish();
+ assert.deepEqual(shown,[1,2,3]);
+ d.push('h265',resize);
+ assert.equal(decoders[1].state,'closed');
+ d.prime('h264',f(5),performance.now()+80);
+ decoders[3].finish();d.reset();
+ assert.equal(decoders[3].state,'closed');
+ assert.deepEqual(closed,[1,2,3,4,5]);
+ assert.deepEqual(shown,[1,2,3,4]);
 });

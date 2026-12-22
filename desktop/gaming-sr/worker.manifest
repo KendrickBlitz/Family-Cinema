@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="Microsoft.Windows.AI.Video.dll">
+    <activatableClass name="Microsoft.Windows.AI.Video.VideoScaler" threadingModel="both" xmlns="urn:schemas-microsoft-com:winrt.v1"/>
+    <activatableClass name="Microsoft.Windows.AI.Video.VideoScalerOptions" threadingModel="both" xmlns="urn:schemas-microsoft-com:winrt.v1"/>
+    <activatableClass name="Microsoft.Windows.AI.Video.VideoScalerCreationOptions" threadingModel="both" xmlns="urn:schemas-microsoft-com:winrt.v1"/>
+  </file>
+  <file name="Microsoft.Graphics.Imaging.dll">
+    <activatableClass name="Microsoft.Graphics.Imaging.ImageBuffer" threadingModel="both" xmlns="urn:schemas-microsoft-com:winrt.v1"/>
+  </file>
+</assembly>

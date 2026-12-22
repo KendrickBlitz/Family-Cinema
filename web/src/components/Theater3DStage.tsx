@@ -1,16 +1,22 @@
+import {emptyScreen, getMotion} from '../utils/animationSettings';
+import {HdrFirstLook} from './HdrFirstLook';
+import {hdrTrace} from '../utils/hdrTrace';
+import {HdrCinema} from '../utils/hdrCinema';
 import { AudienceVisibility, settleCamera } from '../utils/environmentCache';
 import { getSceneMode, reportSceneQuality } from '../hooks/useSceneQuality';
 import { SceneBudget, RepeatFrameBudget, sceneScale } from '../utils/sceneQuality';
 import { createScenePass } from '../utils/scenePass';
-import { getPicture, comparingPicture } from '../hooks/usePicture';
+import { Reconstruction, strategies } from '../utils/reconstruction';
+import { getPicture, comparingPicture, reportStrategy } from '../hooks/usePicture';
 import { options as pictureOptions, pictureAllowed } from '../utils/picture';
+import { ReceiverSR, engineName } from '../utils/receiverSR';
 import { RtxPass } from '../utils/rtxPass';
 import { ScreenFootprint } from '../utils/screenFootprint';
 import { screenFrame, frameRatio, broadcastHeight } from '../utils/screenTransport';
 import { createPicturePass, screenSampler } from '../utils/picturePass';
 import type { DecodedScreen } from '../utils/webcodecsScreen';
 import React, { useEffect, useRef } from 'react';
-import { frameCinema, frameSeat, seatEye, type CinemaView } from '../utils/cinemaView';
+import { frameCinema, frameSeat, seatEye, seatNearPlane, type CinemaView } from '../utils/cinemaView';
 import * as THREE from 'three';
 import { bindCinemaTexture, CinemaCanvasTexture, CinemaVideoTexture } from '../utils/cinemaVideoTexture';
 import { createScreenLight } from '../utils/screenLight';
@@ -177,6 +183,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     animateLights,
     showAvatarNames,
     renderPaused: suspended, lowLoad,
+    vacant: emptyScreen(roomState),
+    watchingShare: roomState?.sourceMode==='webrtc_screenshare',
     publishingScreen: !!publishingScreen,
     sharingLocally: Boolean(myUserId && roomState?.screenSharerIdentity === myUserId),
     nasTicket: roomState?.sourceMode === 'nas_movie' ? roomState.nasMovie?.ticket : undefined,
@@ -263,8 +271,15 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#07070a');
-    scene.fog = new THREE.FogExp2('#07070a', 0.025);
+    const roomBlack = new THREE.Color('#07070a');
+    const background = scene.background = roomBlack.clone();
+    const fog = scene.fog = new THREE.FogExp2(roomBlack, 0.025);
+    // Clearing and fog bypass Three's material exposure. An offscreen
+    // environment keeps its original values until the final blend.
+    const exposeAtmosphere = (gain:number) => {
+      background.copy(roomBlack).multiplyScalar(gain);
+      fog.color.copy(background);
+    };
 
     const camera = new THREE.PerspectiveCamera(
       56,
@@ -282,7 +297,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     renderer.setPixelRatio(lastBudget ? scaleForBudget() : Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    // Keep the same shaders across monitor changes. Only the output
+    // exposure uniform varies. Projection and comment materials opt out.
+    renderer.toneMapping = THREE.LinearToneMapping;
     container.appendChild(renderer.domElement);
+    const hdr=new HdrCinema(renderer.domElement);
 
     const lightField = createScreenLight(renderer, new URL('../assets/hall-arc-light.png', import.meta.url).href);
     const projector = createProjector(scene,lightField);
@@ -295,6 +314,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       toneMapped: false, // 关键：禁用色调映射，确保比赛计分牌与电影原画 100% 锐利无偏色
     });
     let picture: ReturnType<typeof createPicturePass> | undefined;
+    const reconstruction=new Reconstruction();
+    const receiverSR=new ReceiverSR();
     const screenArea = new ScreenFootprint(screenFrame);
     const sceneBudget = new SceneBudget();
     const repeats = new RepeatFrameBudget();
@@ -305,6 +326,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const turnEuler = new THREE.Euler(0,0,0,'YXZ');
     let scenePass: ReturnType<typeof createScenePass> | undefined;
     const restoreScene = () => {
+      picture?.dispose();
+      picture=undefined;
       scenePass?.dispose();
       scenePass = undefined;
       sceneBudget.reset();
@@ -319,7 +342,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       rtx = undefined;
     }
     const screenMesh = new THREE.Mesh<THREE.PlaneGeometry, THREE.Material>(
-      new THREE.PlaneGeometry(screenFrame.width,screenFrame.height), interior.idle
+      new THREE.PlaneGeometry(screenFrame.width,screenFrame.height), interior.standbyScreen.waiting
     );
     screenMesh.position.set(0,screenFrame.y,screenFrame.z);
     screenMesh.scale.y=broadcastHeight/screenFrame.height;
@@ -580,6 +603,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if (seat) stateRef.current.onPickSeat(seat);
     };
 
+    const retryDriver=()=>{
+      stopRtx();
+      receiverSR.policy.retryDriver();
+    };
+    window.addEventListener('syncstage-driver-retry',retryDriver);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
@@ -603,6 +631,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let revision = -1, canvasWidth = 0, canvasHeight = 0;
     let videoTexture: CinemaCanvasTexture | CinemaVideoTexture | null = null;
     let boundVideo: HTMLVideoElement | null = null;
+    let lastHdr=false;
     let projection = 0;
     const restingLeft = leftBounce.color.clone(), restingRight = rightBounce.color.clone();
     const restingCenter = centerBounce.color.clone(), unlit = new THREE.Color(0);
@@ -615,13 +644,29 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     let framing: { view: CinemaView; aspect: number; x: number; y: number; frame: ReturnType<typeof frameCinema> } | undefined;
     let lastFrameTime = performance.now();
     let nextRender = 0;
+    let restDue = 0;
+    let artAfter = 0;
+    let restCamera = stateRef.current.cameraMode;
+    let restLights = stateRef.current.houseLightsOn;
     let animId = 0;
 
     const animate = (nowPerf: number) => {
       animId = requestAnimationFrame(animate);
       const backgroundShare = !window.syncstageDesktop?.onWindowMinimized && stateRef.current.sharingLocally && (document.hidden || !document.hasFocus());
       if (backgroundShare && nowPerf - lastFrameTime < 100) return;
-      const economy = stateRef.current.lowLoad;
+      // Only pace a settled, solitary, empty hall. A new video or an
+      // interaction wakes it on the first rAF, including high-Hz mice.
+      const cur = stateRef.current;
+      const resting=cur.vacant && !cur.screenIdle && !cur.publishingScreen && !cur.sharingLocally &&
+        !cur.decodedScreenRef?.current && !cur.activeVideoRef.current?.srcObject &&
+        !cur.activeVideoRef.current?.currentSrc && !cur.activeVideoRef.current?.getAttribute('src') &&
+        cur.curtainOpen && cur.members.length<=1 && !cur.activeSpeakers.length &&
+        cur.cameraMode===restCamera && cur.houseLightsOn===restLights &&
+        !lookOffsetRef.current.dragging && !pendingReactionsRef.current.length &&
+        !pendingDanmakuRef.current.length && !liveQueue.current.length &&
+        !reactionMapRef.current.size && (cur.entryWakeRef?.current??1)>=1;
+      if(resting && nowPerf+.5<restDue)return;
+      const economy = cur.lowLoad;
       const sceneMode = getSceneMode();
       if (economy && nowPerf + 0.75 < nextRender) return;
       if (economy) nextRender = (nowPerf - nextRender > 1000 / 60 ? nowPerf : nextRender) + 1000 / 60;
@@ -633,7 +678,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const dt = Math.min(0.05, elapsed);
       lastFrameTime = nowPerf;
       const nowMs = Date.now();
-      const cur = stateRef.current;
       const zones = houseFade.update(cur.houseLightsOn, cur.animateLights, elapsed);
       const lightLevel = zones.ambient;
       houseLights.intensity = 1.9 * lightLevel;
@@ -685,7 +729,20 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if (frameReady && activeVideoEl?.srcObject && activeVideoEl.paused) {
         activeVideoEl.play().catch(() => {});
       }
-      screenMesh.material = hasActiveSignal ? screenMat : interior.idle;
+      // A seek, buffering, disabled viewing or a missing first frame must
+      // never reveal the standby art. Playback bypasses even the idle clock.
+      const standbyScreen=interior.standbyScreen;
+      // A stop/reselect can briefly publish an empty snapshot. Give switches
+      // 1.5 s of black between sources, never delaying an arriving frame.
+      if(!cur.vacant || hasActiveSignal || cur.screenIdle || cur.publishingScreen || cur.sharingLocally){
+        artAfter=nowPerf+1500;
+      }
+      screenMesh.material = hasActiveSignal ? screenMat :
+        (nowPerf>=artAfter && (cur.curtainOpen || !interior.curtainStable))
+          ? standbyScreen.present(elapsed, getMotion(), economy || document.hidden || sceneMode==='performance',
+              getScreenLight().reduceFlashes,renderer,cur.members,cur.activeSpeakers)
+          : standbyScreen.waiting;
+      if(screenMesh.material===screenMat || screenMesh.material===standbyScreen.waiting)standbyScreen.sleep(elapsed);
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
       const width = canvas?.width ?? activeVideoEl?.videoWidth ?? 0;
@@ -751,8 +808,6 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const skipLighting = backgroundShare || (cur.sharingLocally && !document.hasFocus());
       if (frameReady && videoTexture instanceof CinemaVideoTexture) videoTexture.prepareFrame(nowPerf, cur.nasTicket);
       const lighting = getScreenLight();
-      lightField.update(litScreen && !skipLighting ? videoTexture : null, screenMesh.scale, nowPerf,
-        projection * (1 - lightLevel * .92), lighting, economy, lightLevel);
       const fade = 1 - Math.exp(-4 * dt);
       leftBounce.color.lerp(litScreen ? unlit : restingLeft, fade);
       rightBounce.color.lerp(litScreen ? unlit : restingRight, fade);
@@ -832,11 +887,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         if (!member.seatId) continue;
         let rig = avatarRigs.get(member.userId);
         if (!rig) {
-          rig = avatarModels.create();
+          rig = avatarModels.create(member.nickname || member.userId);
           avatarRigs.set(member.userId, rig);
           avatarsRoot.add(rig.group);
         }
-        updateAvatarAppearance(rig, member.avatar);
+        updateAvatarAppearance(rig,member.avatar,member.seatId,cur.showAvatarNames?member.nickname:'');
         const [x, y, z] = getSeatPosition3D(member.seatId);
         const mine = member.userId === cur.myUserId;
         rig.group.visible = !(mine && (cur.cameraMode === 'seat' || cur.cameraMode === 'cinema'));
@@ -974,7 +1029,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
       // 插值相机位姿。观众席正面与观影方向相反，旋转不会穿过零方向。
       const me = cur.members.find((m) => m.userId === cur.myUserId);
-      const mySeatPos = me?.seatId ? getSeatPosition3D(me.seatId) : [0, 0.58, 0.35];
+      const mySeatPos = getSeatPosition3D(me?.seatId || 11);
 
       let viewFov = 56, lensShift = 0;
       const look = lookOffsetRef.current;
@@ -1028,11 +1083,53 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         targetCamRotation.multiply(turn.setFromEuler(turnEuler.set(look.pitch,look.yaw,0)));
       }
       const moving=settleCamera(camera,targetCamPos,targetCamRotation,targetFov,dt,renderer.domElement.height,lensShift);
+      restCamera=cur.cameraMode;
+      restLights=cur.houseLightsOn;
+      if(resting && !hasActiveSignal && !moving && interior.curtainStable && zones.settled &&
+        projection<.001 && !activeDanmaku.length && !activeProjectiles.length &&
+        !activeBursts.length && !activeBillboards.length){
+        const interval=1000/(getMotion().standby && !economy && sceneMode!=='performance'?60:30);
+        restDue=(nowPerf-restDue>=interval?nowPerf:restDue)+interval;
+      }else restDue=0;
+      const insideSeat=lightField.setSeatEye(camera.position,seatEye.height,cur.cameraMode==='seat'?mySeatPos:undefined);
+      const near=insideSeat?seatNearPlane(camera.projectionMatrix.elements):.1;
+      if(Math.abs(camera.near-near)>1e-6){
+        camera.near=near;
+        camera.updateProjectionMatrix();
+      }
+      // The local avatar must not reappear around the eye as we start to
+      // leave the seat for the audience or overview camera.
+      if(insideSeat && me && cur.cameraMode!=='seat'){
+        const self=avatarRigs.get(me.userId);
+        if(self)self.group.visible=false;
+      }
 
       const prefs = getPicture();
-      const canEnhance = !pictureFailed && hasActiveSignal && cur.curtainOpen &&
+      const smart=prefs.mode==='smart';
+      if(surface)surface.retainSdr=!economy&&!cur.publishingScreen&&!cur.sharingLocally&&
+        !document.hidden&&cur.curtainOpen&&hdr.wantsSdr;
+      const hdrActive=hdr.update(nowPerf,camera,screenMesh,videoTexture,activeVideoEl,surface?.hdrFrame,
+        hasActiveSignal && cur.curtainOpen && !economy && !cur.publishingScreen && !cur.sharingLocally && !document.hidden,surface?.nativeHdr,lighting.reduceFlashes,comparingPicture(),surface?.sample,frameReady&&surface?.hdrInput===false);
+      const patches=hdr.sampleLight(nowPerf,hdrActive && lighting.enabled && lighting.strength>0 &&
+        lighting.quality==='电影' && !skipLighting);
+      lightField.update(litScreen && !skipLighting ? videoTexture : null, screenMesh.scale, nowPerf,
+        projection * (1 - lightLevel * .92), lighting, economy, lightLevel, patches);
+      surfaceDM.gain.value=hdr.captionGain;
+      const exposure=hdr.roomExposure;
+      const hdrChanged=hdrActive!==lastHdr || exposure!==renderer.toneMappingExposure;
+      renderer.toneMappingExposure=exposure;
+      lastHdr=hdrActive;
+      if(hdrActive)screenMesh.material=hdr.hole;
+      const canEnhance = !hdr.detected && !pictureFailed && !surface?.hdrInput && hasActiveSignal && cur.curtainOpen &&
+        (!smart || cur.watchingShare || !!canvas) &&
         pictureAllowed(prefs,cur.publishingScreen || cur.sharingLocally,economy,document.hidden,!!cur.screenIdle);
-      if (rtx && (!canEnhance || prefs.mode !== 'rtx')) stopRtx();
+      const automatic=smart || prefs.mode==='quality';
+      const allowAI=automatic && prefs.smartRtx!==false;
+      if (!automatic || !canEnhance) reconstruction.reset();
+      if (!allowAI || !canEnhance) receiverSR.reset();
+      const manualSR=prefs.mode==='rtx'||prefs.mode==='gaming';
+      if (!automatic || !canEnhance) reportStrategy((automatic||manualSR)&&hdrActive?(hdr.scaleLabel||'原始分辨率'):'');
+      if (rtx && (!canEnhance || (!allowAI && !manualSR))) stopRtx();
       if (nativeAA.map && nativeAA.map!==videoTexture) nativeAA.map=null;
       if (!canEnhance || !videoTexture) {
         screenArea.reset();
@@ -1041,6 +1138,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       } else if (frameReady && !screenArea.update(camera,screenMesh,renderer.domElement.width,
           renderer.domElement.height,width,height,videoTexture.repeat.x,videoTexture.repeat.y,nowPerf)) {
         if (screenArea.expired(nowPerf)) {
+          reportStrategy('');
           stopRtx();
           picture?.release();
         }
@@ -1048,20 +1146,39 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         if (!comparingPicture()) {
           try {
             picture ??= createPicturePass(renderer);
-            if (frameReady) {
-              const enhanced = prefs.mode === 'rtx'
-                ? (rtx ??= new RtxPass()).draw(videoTexture,width,height,screenArea.width,
-                    screenArea.height,prefs.protect!==false,nowPerf)
+            if(automatic && !picture.prepare()){
+              reportStrategy('正在准备 · 保留原画');
+            } else if (frameReady) {
+              let strategy=automatic ? reconstruction.choose(nowPerf,videoTexture.id,width,height,
+                screenArea.width,screenArea.height,surface?.sample) : null;
+              if(!smart && strategy!==strategies.protected && strategy!==strategies.distant)strategy=null;
+              const engine=manualSR ? (prefs.mode==='gaming'?'gaming':'rtx') :
+                allowAI && strategy!==strategies.protected ? receiverSR.choose(nowPerf,smart?'smart':'quality',
+                  videoTexture.id,width,height,screenArea.width,screenArea.height,surface?.sample,videoTexture.version) : undefined;
+              if(rtx && rtx.engine!==engine)stopRtx();
+              const enhanced = engine
+                ? (rtx ??= new RtxPass(engine)).draw(videoTexture,width,height,screenArea.width,
+                    screenArea.height,automatic || prefs.protect!==false,nowPerf)
                 : null;
-              if (enhanced) {
-                if (enhanced !== 'native') screenMesh.material = enhanced;
-                else if (screenArea.width < width*.9) {
+              if(automatic){
+                if(engine && rtx?.failed){
+                  receiverSR.policy.fail(engine,rtx.failed,nowPerf);
+                  stopRtx();
+                }
+                const base=strategy?.label??'超清';
+                reportStrategy(engine && enhanced && enhanced!=='native' ? engineName(engine) :
+                  engine && rtx?.initializing ? base+' · 正在准备 '+engineName(engine) :
+                  receiverSR.policy.reason ? base+' · '+receiverSR.policy.reason : base);
+              }
+              if (enhanced || (strategy && !strategy.filter)) {
+                if (enhanced && enhanced !== 'native') screenMesh.material = enhanced;
+                else if (strategy===strategies.distant || (!strategy && screenArea.width < width*.9)) {
                   if (nativeAA.map!==videoTexture) bindCinemaTexture(nativeAA,videoTexture);
                   updateNativeAA(videoTexture,width,height);
                   screenMesh.material=nativeAA;
                 }
                 picture.release();
-              } else screenMesh.material = picture.draw(videoTexture,width,height,pictureOptions(prefs),screenArea);
+              } else screenMesh.material = picture.draw(videoTexture,width,height,strategy?.filter ?? pictureOptions(prefs),screenArea);
             } else if (picture.held()) {
               screenMesh.material = picture.held()!;
             }
@@ -1086,16 +1203,22 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         !lighting.reduceFlashes && !bypassScene && sceneMode!=='performance' && litScreen &&
         interior.curtainStable && !skipLighting;
       projector.update(camera,showProjector,lightLevel,dt,scale*renderer.domElement.height/1080);
-      if (scale<1 && prefs.mode!=='rtx' &&
+      if (!hdrChanged && scale<1 && !rtx && !manualSR &&
           repeats.skip(nowPerf,videoTexture?.id ?? -1,videoTexture?.version ?? -1,moving || look.dragging || zones.changed)) return;
       const experiment=sceneMode==='smaa' && sceneBudget.state==='smaa' &&
         renderer.domElement.width*renderer.domElement.height<=3_800_000;
       // Do not reuse a frame with any animated geometry. Movie and captions
       // are drawn in the final pass and never affect the static occlusion mask.
-      if (scale===1 && !experiment) {
+      // Windows scales SDR surfaces on an HDR desktop. Compensating inside
+      // the 8-bit drawing buffer would collapse the darkest seat gradients.
+      // Preserve the original direct path when sharing, hidden or low load.
+      const compensatedRoom=!bypassScene && exposure<1;
+      if (scale===1 && !experiment && !compensatedRoom) {
         if (bypassScene || sceneMode==='balanced') scenePass?.release();
         else scenePass?.idle(nowPerf);
+        exposeAtmosphere(exposure);
         renderer.render(scene,camera);
+        hdrTrace.room='直绘';
         reportSceneQuality(1,sceneBudget.state==='smaa'?'limited':sceneBudget.state);
         return;
       }
@@ -1113,11 +1236,15 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         }
       }
       scenePass ??= createScenePass(renderer);
+      exposeAtmosphere(1);
       if(scenePass.render(scene,camera,screenMesh,dmMesh,scale,nowPerf,
           stable ? lightField.revision+interior.materialRevision : undefined,lighting,experiment)){
+        hdrTrace.room=scenePass.precision==='float16'?'FP16 + 抖动':compensatedRoom?'8 位 + 抖动':'8 位';
         reportSceneQuality(scale,experiment ? scenePass.smaaState : sceneBudget.state);
       }else{
+        exposeAtmosphere(exposure);
         renderer.render(scene,camera);
+        hdrTrace.room='直绘回退';
         reportSceneQuality(1,'unsupported');
       }
     };
@@ -1125,6 +1252,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     setRenderPausedRef.current = (paused) => {
       cancelAnimationFrame(animId);
       if (paused) {
+        hdr.reset();
+        reportStrategy('');
+        reconstruction.reset();
+        receiverSR.reset();
         scenePass?.release();
         sceneBudget.reset();
         stopRtx();
@@ -1145,6 +1276,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       projector.dispose();
       lightField.dispose();
       resizeObserver.disconnect();
+      window.removeEventListener('syncstage-driver-retry',retryDriver);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
@@ -1174,6 +1306,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       stopRtx();
       picture?.dispose();
       nativeAA.dispose();
+      reportStrategy('');
+      hdr.dispose();
       screenMat.dispose();
       surfaceDM.dispose();
       videoTexture?.dispose();
@@ -1190,6 +1324,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, [suspended]);
 
   return (
-    <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing" />
+    <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">
+      <HdrFirstLook/>
+    </div>
   );
 };

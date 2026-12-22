@@ -4,7 +4,27 @@ use windows::Win32::Graphics::{
     Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Direct3D11::*, Dxgi::Common::*,
 };
 
+// Refresh only off the hot path. A picker may not expose the HWND, so
+// never guess the display of a picked window in a multi-monitor setup.
+pub fn desktop_white(window: Option<usize>, monitor: Option<usize>) -> Option<f32> {
+    use crate::webview::display;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    let info = match (window, monitor) {
+        (_, Some(m)) => display::monitor_info(m),
+        (Some(w), _) => display::current(w),
+        _ if unsafe { GetSystemMetrics(SM_CMONITORS) } == 1 => display::current(0),
+        _ => None,
+    }?;
+    if !info["active"].as_bool()? {
+        return None;
+    }
+    let white = info["white"].as_f64()?;
+    (60.0..=600.0).contains(&white).then_some(white as f32)
+}
+
 pub struct Hdr {
+    constants: ID3D11Buffer,
+    white: f32,
     size: (u32, u32),
     input: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
@@ -41,7 +61,19 @@ impl Hdr {
                 None,
                 Some(&mut pixel),
             )?;
+            let mut constants = None;
+            gpu.device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 16,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut constants),
+            )?;
             Ok(Self {
+                constants: constants.context("HDR display constants")?,
+                white: 0.0,
                 size: (desc.Width, desc.Height),
                 input,
                 srv: srv.context("HDR shader input")?,
@@ -56,6 +88,7 @@ impl Hdr {
         gpu: &Device,
         state: &mut Option<Hdr>,
         source: ID3D11Texture2D,
+        white: f32,
     ) -> Result<ID3D11Texture2D> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -69,8 +102,14 @@ impl Hdr {
             {
                 *state = Some(Self::new(gpu, desc)?);
             }
-            let hdr = state.as_ref().unwrap();
+            let hdr = state.as_mut().unwrap();
             let ctx = &gpu.context;
+            if white != hdr.white {
+                let data = [white, 0., 0., 0.];
+                ctx.UpdateSubresource(&hdr.constants, 0, None, data.as_ptr().cast(), 0, 0);
+                hdr.white = white;
+            }
+            ctx.PSSetConstantBuffers(0, Some(&[Some(hdr.constants.clone())]));
             ctx.CopyResource(&hdr.input, &source);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&hdr.vertex, None);
@@ -86,6 +125,7 @@ impl Hdr {
             ctx.Draw(3, 0);
             ctx.OMSetRenderTargets(None, None);
             ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.PSSetConstantBuffers(0, Some(&[None]));
             Ok(hdr.bgra.clone())
         }
     }

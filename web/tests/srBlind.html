@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SyncStage · 银幕盲测</title>
+<style>
+*{box-sizing:border-box}body{background:#101215;color:#f3f3f5;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;margin:0;padding:2vw 4vw}
+main{max-width:1550px;margin:auto}header,nav,footer,.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+header,.bar{justify-content:space-between}small{color:#84dec6;letter-spacing:.15em}h1{margin:4px 0 12px;font-size:24px;letter-spacing:.02em}
+button{background:#24272e;color:#ced1da;border:1px solid #ffffff12;border-radius:9px;font:inherit;cursor:pointer;padding:7px 14px}button:hover{background:#31363e}
+button[aria-pressed=true],#pick{background:#a0ead2;color:#132a24;font-weight:600}
+#stage{margin:12px 0;overflow:hidden;border:1px solid #ffffff16;border-radius:14px;height:min(61vh,51vw);position:relative;background:#050608}
+img{object-fit:contain;width:100%;height:100%;position:absolute;inset:0}#stage.zoom{cursor:crosshair}
+.zoom img{width:1920px;height:1080px;max-width:none;inset:auto;left:var(--x);top:var(--y)}
+p,#score{color:#a6abb5;font-size:13px}footer{margin-top:12px}#tabs button{min-width:56px}#info{font-variant-numeric:tabular-nums}
+</style>
+<main>
+<header><div><small>SYNCSTAGE  /  画质实验室</small><h1>银幕盲测</h1></div><div id="info"></div></header>
+<div class="bar"><nav id="tabs"></nav><nav><button id="zoom" aria-pressed="false">像素原大</button><button id="reveal">揭晓本组</button></nav></div>
+<div id="stage"></div>
+<div class="bar"><p>按 A、B、C、D 切换同一帧。原大模式下移动指针查看纹理、准星和小字。</p><nav><button id="prev">上一组</button><button id="pick">选中并继续</button><button id="next">下一组</button></nav></div>
+<footer id="score"></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const labels={original:'直接放大',smart:'WebGL 重建',rtx:'RTX 超分',gaming:'Gaming SR'};
+const groups=[3,4,5].flatMap(rate=>[48,120].map(frame=>{
+ const order=Object.keys(labels);
+ for(let i=3;i>0;i--){const j=Math.floor(Math.random()*(i+1));[order[i],order[j]]=[order[j],order[i]]}
+ return {rate,frame,order,index:0,shown:false};
+}));
+let n=0;
+function position(x=.5,y=.5){
+ const s=$('stage');
+ s.style.setProperty('--x',Math.round((s.clientWidth-1920)*x)+'px');
+ s.style.setProperty('--y',Math.round((s.clientHeight-1080)*y)+'px');
+}
+function select(i){
+ const group=groups[n];
+ group.index=i;
+ [...$('tabs').children].forEach((b,j)=>{b.setAttribute('aria-pressed',i===j);$('stage').children[j].style.visibility=i===j?'visible':'hidden'});
+ $('pick').textContent=n===5?'选中并统计':'选中并继续';
+}
+function show(){
+ const g=groups[n];
+ $('info').textContent=(n+1)+' / 6　·　'+g.rate+' Mbps　·　第 '+(g.frame+1)+' 帧　·　720p → 1080p';
+ $('stage').replaceChildren();$('tabs').replaceChildren();
+ g.order.forEach((id,i)=>{
+   const b=document.createElement('button');
+   b.textContent='ABCD'[i]+(g.shown?'　'+labels[id]:'');b.onclick=()=>select(i);$('tabs').append(b);
+   const img=new Image();img.alt='样本 '+'ABCD'[i];img.src='blind-'+g.rate+'-'+g.frame+'-'+id+'.png';$('stage').append(img);
+ });
+ $('reveal').textContent=g.shown?'隐藏名称':'揭晓本组';
+ position();select(g.index);
+ const voted=groups.filter(x=>x.vote);
+ $('score').textContent=voted.length<6?'已选择 '+voted.length+' / 6 组，结果只保留在当前页面。':
+ Object.keys(labels).map(id=>labels[id]+'　'+voted.filter(x=>x.vote===id).length+' 票').join('　　 ');
+}
+$('stage').onpointermove=e=>{
+ const rect=$('stage').getBoundingClientRect();
+ position((e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height);
+};
+$('zoom').onclick=()=>$('zoom').setAttribute('aria-pressed',$('stage').classList.toggle('zoom'));
+$('reveal').onclick=()=>{groups[n].shown=!groups[n].shown;show()};
+$('next').onclick=()=>{n=(n+1)%6;show()};
+$('prev').onclick=()=>{n=(n+5)%6;show()};
+$('pick').onclick=()=>{const g=groups[n];g.vote=g.order[g.index];if(n<5)n++;show()};
+window.onkeydown=e=>{const i='abcd'.indexOf(e.key.toLowerCase());if(i>=0&&e.key.length===1)select(i)};
+window.onresize=()=>position();show();
+</script>
+</html>

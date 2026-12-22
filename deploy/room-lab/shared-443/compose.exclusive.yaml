@@ -1,0 +1,17 @@
+# Test overlay only. Signal goes to LAN TCP 24443. The exact same SFU
+# terminates TURN TLS directly on TCP 443. Never combine with production.
+services:
+  gateway:
+    ports: !override ["${LAB_BIND_IP:?missing lab IP}:24443:8443/tcp"]
+  cinema-lab:
+    environment:
+      LAB_LIVEKIT_URL: wss://cinema.superbingbing.cn:24443/lab/livekit
+  media:
+    user: "0:0"
+    cap_add: [SETUID, SETGID]
+    environment:
+      LAB_EXCLUSIVE: "1"
+    ports: ["${LAB_BIND_IP:?missing lab IP}:443:443/tcp"]
+    volumes:
+      - ${TURN_CERT_DIR:?missing cert dir}/fullchain.pem:/tls/fullchain.pem:ro
+      - ${TURN_CERT_DIR:?missing cert dir}/privkey.pem:/tls/privkey.pem:ro

@@ -5,6 +5,7 @@
   const native = window.chrome.webview;
   const pending = new Map();
   native.addEventListener('message', ({ data }) => {
+    if (data?.kind === 'displayChanged') window.dispatchEvent(new Event('syncstage-display'));
     if (data?.kind === 'roomInvitation') window.dispatchEvent(new Event('syncstage-invite'));
     const call = pending.get(data?.id);
     if (!call) return;
@@ -120,14 +121,41 @@
   }
 
   let vsr = null;
-  function openRtxVideo(size) {
+  function openRtxVideo(size, engine = 'rtx', texture = false, peak) {
+    texture = texture && typeof native.getTextureStream === 'function' &&
+      typeof native.registerTextureStream === 'function' &&
+      typeof MediaStreamTrackGenerator === 'function' && typeof MediaStreamTrackProcessor === 'function';
+    let input, writer, stream, reader, output, quality = 3;
     vsr?.close();
     const key = crypto.randomUUID();
     const session = {
-      key, buffer: null,
+      key, buffer: null, texture,
+      async exchange(frame, level) {
+        if (vsr !== session || !writer) throw new Error('GPU session closed');
+        if (level !== quality) {
+          native.postMessage({ id: '', method: 'vsrFrame', params: { key, level } });
+          quality = level;
+        }
+        await writer.write(frame);
+        if (!reader) {
+          const result = await stream;
+          if (vsr !== session || !result) throw new Error('GPU output unavailable');
+          reader = new MediaStreamTrackProcessor({ track: result, maxBufferSize: 1 }).readable.getReader();
+        }
+        const {value} = await reader.read();
+        if (!value) throw new Error('GPU stream ended');
+        return value;
+      },
       close() {
         if (vsr !== session) return;
         vsr = null;
+        if (input) {
+          try { Promise.resolve(native.unregisterTextureStream(key)).catch(()=>{}); } catch {}
+          reader?.cancel().catch(()=>{});
+          writer?.abort().catch(()=>{});
+          input.stop();
+          output?.stop();
+        }
         native.postMessage({ id: '', method: 'vsrClose', params: { key } });
         if (session.buffer) native.releaseBuffer(session.buffer);
         session.buffer = null;
@@ -138,17 +166,99 @@
       }
     };
     vsr = session;
-    session.ready = invoke('vsrOpen', { key, size }).then(() => {
-      if (!session.buffer || vsr !== session) throw new Error('RTX buffer unavailable');
+    // Hash only on open, off the UI thread. A superseded request must
+    // never close a newer session after the inventory reply arrives.
+    const decoder = engine === 'av1-p010' || engine === 'hevc-p010';
+    session.ready = (decoder ? Promise.resolve({[engine]:{}}) : invoke('vsrInfo', {})).then(info => {
+      const local = info[engine];
+      if (vsr !== session || !local || local.verified === false ||
+          ((engine === 'gaming' || engine === 'rtx-hdr') && local.verified !== true)) {
+        throw new Error('Video component unavailable');
+      }
+      return invoke('vsrOpen', { key, size, engine, texture, peak });
+    }).then(async () => {
+      if (vsr !== session) throw new Error('GPU request superseded');
+      if (texture) {
+        input = new MediaStreamTrackGenerator({ kind: 'video' });
+        writer = input.writable.getWriter();
+        // getTextureStream resolves only after the host presents the first frame.
+        stream = native.getTextureStream(key).then(result => {
+          output = result.getVideoTracks()[0];
+          if (vsr !== session) output?.stop();
+          return output;
+        }).catch(()=>null);
+        await native.registerTextureStream(key, input);
+        return null;
+      }
+      if (!session.buffer || vsr !== session) throw new Error('Video buffer unavailable');
       return session.buffer;
     });
     return session;
   }
-  window.addEventListener('pagehide', () => vsr?.close());
+  // This decoder and a post-processing engine can run concurrently.
+  let independent = null;
+  let installing, nextAttempt=0;
+  const decoderStatus=()=>invoke('decoderStatus',{});
+  const installDecoder=()=>installing??=(invoke('installDecoder',{}).finally(()=>{installing=null}));
+  function openD3dDecoder(width, height, codec, probe = false, texture = false) {
+    if (!probe && independent?.probe) independent.close();
+    if (independent) throw new Error('Decoder in use');
+    const key = crypto.randomUUID();
+    const engine = codec === 'av1' ? 'av1-d3d11va' : 'hevc-d3d11va';
+    texture=texture && !probe && typeof native.getTextureStream==='function' &&
+      typeof MediaStreamTrackProcessor==='function';
+    let stream,output,reader;
+    const session = independent = {
+      key, probe, buffer: null,
+      async frame(level) {
+        if (independent !== session) return Promise.reject(new Error('closed'));
+        const shared=await invoke('vsrFrame', { key, level, independent: true, texture });
+        if(shared!==true)return null;
+        if(!reader){
+          const track=await stream;
+          if(!track||independent!==session)throw Error('Texture output unavailable');
+          reader=new MediaStreamTrackProcessor({track,maxBufferSize:1}).readable.getReader();
+        }
+        const {value}=await reader.read();
+        if(!value||independent!==session){value?.close();throw Error('Texture stream ended')}
+        return value;
+      },
+      close() {
+        if (independent !== session) return;
+        independent = null;
+        reader?.cancel().catch(()=>{});
+        output?.stop();
+        native.postMessage({ id: '', method: 'vsrClose', params: { key, independent: true } });
+        if (session.buffer) native.releaseBuffer(session.buffer);
+        session.buffer = null;
+      }
+    };
+    session.ready = (async()=>{
+        if(!probe && Date.now()>=nextAttempt && localStorage.getItem('syncstage_auto_decoder')!=='off' &&
+            !(await decoderStatus()).installed && independent===session){
+          nextAttempt=Date.now()+60000;
+          await installDecoder();
+        }
+        if(independent!==session)throw Error('Decoder superseded');
+        const enabled=await invoke('vsrOpen',{key,engine,size:[width,height,width,height],independent:true,texture});
+        if(texture&&enabled&&independent===session){
+          stream=native.getTextureStream(key).then(result=>{
+            output=result.getVideoTracks()[0];
+            if(independent!==session)output?.stop();
+            return output;
+          }).catch(()=>null);
+        }else texture=false;
+        if (independent !== session || !session.buffer) throw new Error('Decoder unavailable');
+        return session.buffer;
+      })();
+    return session;
+  }
+  window.addEventListener('pagehide', () => { vsr?.close(); independent?.close(); });
   native.addEventListener('sharedbufferreceived', event => {
     if (event.additionalData?.vsr) {
       const buffer = event.getBuffer();
       if (vsr && event.additionalData.vsr === vsr.key) vsr.buffer = buffer;
+      else if (independent?.key === event.additionalData.vsr) independent.buffer = buffer;
       else native.releaseBuffer(buffer);
       return;
     }
@@ -163,8 +273,8 @@
     const s = sessions.get(data?.sessionId);
     if (!s) return;
     if (data.kind === 'encodedStats') {
-      const { codec, encoder, encodeMs, width, height, fps, targetBps, encodedBps, rateRejected } = data;
-      s.onStats({ codec, encoder, encodeMs, width, height, fps, targetBps, encodedBps, rateRejected });
+      const { codec, encoder, encodeMs, width, height, fps, captureFps, targetBps, encodedBps, rateRejected, gpu3d, gpuProtected, paceCap, adaptiveVideo } = data;
+      s.onStats({ codec, encoder, encodeMs, width, height, fps, captureFps, targetBps, encodedBps, rateRejected, gpu3d, gpuProtected, paceCap, adaptiveVideo });
       return;
     }
     if (data.kind === 'captureEnded') {
@@ -259,7 +369,21 @@
     isDesktop: true,
     appVersion,
     windowsDisplayCapture: true,
+    viewerDisplay: () => invoke('viewerDisplay', {}),
+    viewerHdr: (action) => invoke('viewerHdr', {action}),
+    viewerGpu: () => invoke('viewerGpu'),
+    videoEngines: () => invoke('vsrInfo', {}),
+    onRtxInstall: callback => subscribe('rtxInstall', callback),
+    installRtx: () => invoke('installRtx', {}),
+    removeRtx: () => invoke('removeRtx', {}),
     openRtxVideo,
+    openD3dDecoder, decoderStatus, installDecoder,
+    videoIdle: () => !independent && !vsr && ![...sessions.values()].some(s => s.kind === 'video' || s.kind === 'encoded'),
+    openDisplaySettings: () => invoke('openDisplaySettings'),
+    openVideoExtension: codec => invoke('openVideoExtension', { codec }),
+    videoExtensions: () => invoke('videoExtensions', {}),
+    openHdrDecoder: (width, height, codec) => openRtxVideo([width,height,width,height],
+      codec === 'av1' ? 'av1-p010' : 'hevc-p010'),
     configureVoiceKey: key => invoke('configureVoiceKey', { key }),
     onVoiceKey: callback => subscribe('voiceKey', event => callback(event.key, event.down)),
     setRefererRule(rule) {
@@ -273,8 +397,12 @@
       } catch {}
     },
     listCaptureSources: () => invoke('listCaptureSources', {}),
+    captureCatalog: () => invoke('captureCatalog'),
+    capturePreview: sourceId => invoke('capturePreview', {sourceId}),
+    pickCaptureSource: () => invoke('pickCaptureSource'),
+    discardCaptureSource: sourceId => invoke('discardCaptureSource', {sourceId}),
     prepareCapture,
-    probeHardwareCodecs: () => invoke('probeHardwareCodecs'),
+    probeHardwareCodecs: options => invoke('probeHardwareCodecs', options),
     ocrHudImage: imageBase64 => invoke('ocrHudImage', { imageBase64 }),
     probeHevcEncoder: () => invoke('probeHevcEncoder'),
     getWindowCovered: () => invoke('getWindowCovered'),
@@ -297,6 +425,13 @@
         const result = await invoke('startEncodedCapture', params);
         if (!result.ok) throw new Error(result.error);
       } catch (e) { finish(s); throw e; }
+    },
+    hdrExperiment: () => invoke('hdrExperiment'),
+    setCaptureHdr(sessionId, enabled) {
+      native.postMessage({id:'',method:'setCaptureHdr',params:{sessionId,enabled}});
+    },
+    switchCaptureCodec(sessionId, codec) {
+      native.postMessage({ id: '', method: 'switchCaptureCodec', params: { sessionId, codec } });
     },
     setCaptureBitrate(sessionId, bps) {
       native.postMessage({ id: '', method: 'setCaptureBitrate', params: { sessionId, bps } });
@@ -328,7 +463,7 @@
     resolveStreamLocal: params => invoke('resolveStreamLocal', params),
     discoverLive: (source, query = '') => invoke('discoverLive', {source, query}),
     openPlatformLogin: platform => invoke('openPlatformLogin', { platform }),
-    getPlatformLoginStatus: () => invoke('getPlatformLoginStatus'),
+    getPlatformLoginStatus: options => invoke('getPlatformLoginStatus', options),
     savePlatformCookie: (platform, cookie) => invoke('savePlatformCookie', { platform, cookie }),
     clearPlatformCookie: platform => invoke('clearPlatformCookie', { platform }),
     buildTimeshiftUrl,

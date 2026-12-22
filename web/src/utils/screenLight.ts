@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { seatBend, tierHalf, tierOffset } from '../types';
+import type { HdrPatches } from './hdrLight';
 import type { LightSettings } from '../hooks/useScreenLight';
 import { decodeScreenSRGB } from './cinemaVideoTexture';
 import { bakeScreenTransfer, cols, rows, width, height, roomRows, fieldRows, vault, screenFrame,
@@ -44,6 +45,7 @@ const transport = `
     return c*c;
   }
   vec3 returnLight(ivec2 cell,out float tau){
+    tau=.08;
     int face=cell.y/${height};
     vec2 uv=vec2(cell.x,cell.y%${height})/vec2(${width-1}.,${height-1}.);
     // Across, depth, height in the hall. Side walls use depth as U,
@@ -358,13 +360,18 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
     picture: {value:null as THREE.Texture|null}, crop: {value:new THREE.Vector4()},
     size: {value:new THREE.Vector2()}, decodeSRGB: {value:false},
   };
+  let hdrTexture:THREE.DataTexture|undefined;
+  let lastHdr:HdrPatches|undefined;
   const filter = {
-    patches:{value:patches.texture}, weights:{value:coefficients}, history:{value:back.texture},
+    patches:{value:patches.texture as THREE.Texture}, weights:{value:coefficients}, history:{value:back.texture},
     elapsed:{value:0}, flash:{value:0}, reset:{value:true}, gentle:{value:false},
     indirect:{value:false},softReflection:{value:false},
   };
   const surface = {
-    seatField:{value:false}, screenPatches:{value:patches.texture}, patchExtent:input.size,
+    occupiedSeat:{value:new THREE.Vector3(0,-100,0)},
+    backPivot:{value:new THREE.Vector3(0,.08,.13)},
+    backTilt:{value:new THREE.Matrix3()},
+    seatField:{value:false}, screenPatches:filter.patches, patchExtent:input.size,
     reflectFilm:filter.softReflection,indirect:filter.indirect,
     screenField:{value:null as THREE.Texture|null}, screenGain:{value:0}, people:{value:1}, glints:{value:1},
     roomFloor:{value:0}, apronLight:{value:0}, houseMix:{value:0},
@@ -387,8 +394,22 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
       if(baked && hall)Object.assign(shader.uniforms,hall.uniforms);
       const varying = 'varying vec2 screenUV; varying float screenFacing, screenSheen, returnFacing;\n';
       const fabric = kind === 'seat' ? 'varying float seatFinish;\n' : '';
+      // Tilt the whole back on its hinge, including the seams and piping.
+      // Run after LOD interpolation, before normal and position projection.
+      if(fabric) shader.vertexShader=shader.vertexShader
+        .replace('#include <defaultnormal_vertex>', `
+          #ifdef USE_INSTANCING
+            bool ownBack=armSide.y>.5 && all(lessThan(abs(instanceMatrix[3].xyz-occupiedSeat),vec3(.001)));
+            if(ownBack)objectNormal=backTilt*objectNormal;
+          #endif
+          #include <defaultnormal_vertex>`)
+        .replace('#include <project_vertex>', `
+          #ifdef USE_INSTANCING
+            if(ownBack)transformed=backPivot+backTilt*(transformed-backPivot);
+          #endif
+          #include <project_vertex>`);
       shader.vertexShader = (baked?'attribute vec2 hallUV; varying vec2 vHallUV;\n':'') +
-        (fabric ? 'attribute float finish,armSide;\nuniform float houseMix; uniform bool seatField;\n' : '') + fabric + varying + shader.vertexShader.replace('#include <project_vertex>', `
+        (fabric ? 'attribute float finish; attribute vec2 armSide; uniform vec3 occupiedSeat,backPivot; uniform mat3 backTilt;\nuniform float houseMix; uniform bool seatField;\n' : '') + fabric + varying + shader.vertexShader.replace('#include <project_vertex>', `
         #include <project_vertex>
         ${baked?'vHallUV = hallUV;':''}
         {
@@ -406,15 +427,15 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
                     / vec2(${width}.,${atlasRows}.);
           ${fabric?`
           #ifdef USE_INSTANCING
+            vec3 base=instanceMatrix[3].xyz;
             if(seatField){
-              vec3 base=instanceMatrix[3].xyz;
               float col=round(base.x/1.35)+3.;
               float row=round(base.y/.58);
               // Only interpolate between vertically adjacent receivers.
               // Consoles have separate left and right visibility.
               float zone=smoothstep(-.27,0.,position.y)+smoothstep(.0,.21,position.y)
                         +smoothstep(.21,.68,position.y);
-              if(abs(armSide)>.5)zone=armSide<0.?4.:5.;
+              if(abs(armSide.x)>.5)zone=armSide.x<0.?4.:5.;
               screenUV=(vec2(row*${seatSamples.length}.+zone,${roomRows}.+col)+.5)/vec2(${width}.,${atlasRows}.);
             }
           #endif`:''}
@@ -510,7 +531,7 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
   let revision=0;
   let lastVersion = -1, lastCapture = -Infinity, lastStep = -Infinity;
   function update(texture: THREE.Texture|null, scale: THREE.Vector3, now: number,
-    gain: number, prefs: LightSettings, lowLoad: boolean, houseLevel = 0) {
+    gain: number, prefs: LightSettings, lowLoad: boolean, houseLevel = 0, hdr?:HdrPatches) {
     const economy = lowLoad || prefs.quality === '节能';
     surface.roomFloor.value = .20 * (prefs.ambient / 100) ** 2 * gain;
     // Lit rooms attenuate screen gain to 8%. Retain the near-screen
@@ -534,10 +555,11 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
     }
     surface.screenGain.value = gain * prefs.strength / 50;
     const reset = input.picture.value !== texture;
+    const version=hdr?.revision??texture.version;
     const dt = (now-lastStep)/1000;
     const {offset,repeat} = texture;
     const crop = input.crop.value;
-    const changed = reset || lastVersion !== texture.version || crop.x !== offset.x || crop.y !== offset.y ||
+    const changed = reset || hdr!==lastHdr || lastVersion !== version || crop.x !== offset.x || crop.y !== offset.y ||
       crop.z !== repeat.x || crop.w !== repeat.y || input.size.value.x !== scale.x || input.size.value.y !== scale.y;
     // A new frame wins over a smoothing tick. In particular a 144Hz display
     // must not quantize 60Hz flashes down to every third refresh.
@@ -550,9 +572,21 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
         input.decodeSRGB.value = decodeScreenSRGB(texture);
         crop.set(offset.x, offset.y, repeat.x, repeat.y);
         input.size.value.set(scale.x,scale.y);
-        renderer.setRenderTarget(patches);
-        renderer.render(capture,ortho);
-        lastVersion = texture.version;
+        if(hdr){
+          if(!hdrTexture){
+            hdrTexture=new THREE.DataTexture(new Uint8Array(cols*rows*4),cols,rows);
+            hdrTexture.minFilter=hdrTexture.magFilter=THREE.LinearFilter;
+          }
+          (hdrTexture.image.data as Uint8Array).set(hdr.data);
+          hdrTexture.needsUpdate=true;
+          filter.patches.value=hdrTexture;
+        }else{
+          renderer.setRenderTarget(patches);
+          renderer.render(capture,ortho);
+          filter.patches.value=patches.texture;
+        }
+        lastHdr=hdr;
+        lastVersion = version;
         lastCapture = now;
       }
       filter.elapsed.value = Math.min(.15,dt);
@@ -573,6 +607,30 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
   }
 
   return { bind, update, get revision(){return revision},
+    setSeatEye(eye:THREE.Vector3,eyeHeight:number,seat?:readonly [number,number,number]){
+      const active=surface.occupiedSeat.value;
+      const y=eye.y-eyeHeight;
+      // Follow the moving eye rather than the selected seat. Turning in
+      // place never changes the hinge, projection or lighting revision.
+      const leaving=active.y!==-100;
+      const retain=leaving && (eye.x-active.x)**2+(y-active.y)**2+(eye.z-active.z)**2<.72**2;
+      if(!retain){
+        if(seat && (eye.x-seat[0])**2+(y-seat[1])**2+(eye.z-seat[2])**2<.48**2){
+          active.set(seat[0],seat[1],seat[2]);
+        }else if(leaving)active.set(0,-100,0);
+        else return false;
+      }
+      const distanceSq=(eye.x-active.x)**2+(y-active.y)**2+(eye.z-active.z)**2;
+      const angle=Math.PI/15*(1-THREE.MathUtils.smoothstep(distanceSq,.25**2,.48**2));
+      const tilt=surface.backTilt.value;
+      const sine=Math.sin(angle);
+      if(!retain || tilt.elements[5]!==sine){
+        const cosine=Math.cos(angle);
+        tilt.set(1,0,0, 0,cosine,-sine, 0,sine,cosine);
+        revision++;
+      }
+      return active.y!==-100;
+    },
     projector:{screenPatches:surface.screenPatches,patchExtent:surface.patchExtent,screenGain:surface.screenGain},
     setSeats(proxy:THREE.BufferGeometry,seats:THREE.InstancedMesh[]){
       if(!proxy.index)return;
@@ -589,6 +647,7 @@ export function createScreenLight(renderer: THREE.WebGLRenderer, atlasUrl?:strin
       if(hall?.update(enabled && renderer.capabilities.maxTextureSize>=2048,dt))revision++;
     },
     dispose() {
+    hdrTexture?.dispose();
     hall?.dispose();
     coefficients.dispose(); panel.dispose(); patches.dispose(); front.dispose(); back.dispose();
     capture.material.dispose(); integrate.material.dispose();

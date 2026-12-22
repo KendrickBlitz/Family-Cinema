@@ -52,6 +52,9 @@ const finish=`
   vec4 scatter(vec3 energy){
     // Native drawing adds in display space. The separate scene pass adds
     // in linear space on the sRGB target. Keep the native glow restrained.
+    #ifdef TONE_MAPPING
+      energy*=toneMappingExposure;
+    #endif
     vec4 encoded=linearToOutputTexel(vec4(energy,0.));
     float native=step(.03,linearToOutputTexel(vec4(.01)).r);
     return encoded*mix(1.,.59,native);
@@ -141,7 +144,7 @@ export function createProjector(scene:THREE.Scene,field:ScreenLight){
   const uniforms={...field.projector,visibility:{value:0},seconds:{value:0},pixels:{value:1}};
   // Preserve the environment pass's alpha hole for video and captions.
   const options={
-    uniforms,depthWrite:false,depthTest:true,transparent:true,toneMapped:false,
+    uniforms,depthWrite:false,depthTest:true,transparent:true,
     blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneFactor,
     blendSrcAlpha:THREE.ZeroFactor,blendDstAlpha:THREE.OneFactor,
   } as const;

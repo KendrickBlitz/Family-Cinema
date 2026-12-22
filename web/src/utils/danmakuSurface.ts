@@ -9,13 +9,13 @@ const BYTES = WIDTH * HEIGHT * 4;
 
 // One draw call per page, not per comment. The layer index selects a cached
 // strip of outlined text. Only newly occupied layers are uploaded.
-function createPage() {
+function createPage(gain:{value:number}) {
   const pixels = new Uint8Array(BYTES * SLOTS);
   const atlas = new THREE.DataArrayTexture(pixels, WIDTH, HEIGHT, SLOTS);
   atlas.magFilter = atlas.minFilter = THREE.LinearFilter;
   const material = new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, toneMapped: false,
-    uniforms: { atlas: { value: atlas }, opacity: { value: 1 } },
+    uniforms: { gain, atlas: { value: atlas }, opacity: { value: 1 } },
     vertexShader: `
       attribute vec3 stripUV;
       varying vec3 coords;
@@ -25,11 +25,12 @@ function createPage() {
       }`,
     fragmentShader: `
       uniform highp sampler2DArray atlas;
+      uniform float gain;
       uniform float opacity;
       varying vec3 coords;
       void main() {
         vec4 ink = texture(atlas, coords);
-        gl_FragColor = vec4(ink.rgb, ink.a * opacity);
+        gl_FragColor = vec4(ink.rgb * gain, ink.a * opacity);
       }`,
   });
   const geometry = new THREE.BufferGeometry();
@@ -89,6 +90,7 @@ export function createDanmakuSurface() {
   pen.textBaseline = 'top';
   pen.lineJoin = 'round';
   pen.strokeStyle = 'rgba(0,0,0,0.88)';
+  const gain={value:1};
   const pages: Page[] = [];
   const cache = new Map<Line, Map<number,Tile>>();
   let generation = 0;
@@ -124,7 +126,7 @@ export function createDanmakuSurface() {
         if (!tile) {
           let page = pages.find(p => p.free.length > 0);
           if (!page) {
-            page = createPage();
+            page = createPage(gain);
             pages.push(page);
             group.add(page.mesh);
           }
@@ -147,7 +149,7 @@ export function createDanmakuSurface() {
     sweep(false);
     for (const page of pages) page.flush(layout.alpha);
   }
-  return { group, pen, draw, dispose() {
+  return { group, pen, draw, gain, dispose() {
     cache.clear();
     for (const page of pages) page.dispose();
     group.clear();

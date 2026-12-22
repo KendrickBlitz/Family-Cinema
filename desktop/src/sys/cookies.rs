@@ -1,7 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Mutex, time::SystemTime};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
 use windows::{
     Win32::{
         Foundation::{HLOCAL, LocalFree},
@@ -99,8 +107,78 @@ pub fn now_ms() -> u64 {
 struct Entry {
     cookie: String,
     updated_at: u64,
+    // Index by pair position, since different paths can have the same cookie name.
+    // Existing encrypted stores do not have expiration metadata.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expires: BTreeMap<usize, u64>,
 }
 type Store = BTreeMap<String, Entry>;
+
+impl Entry {
+    fn active(&self, now: u64) -> String {
+        if self.expires.is_empty() {
+            return self.cookie.clone();
+        }
+        self.cookie
+            .split("; ")
+            .enumerate()
+            .filter_map(|(i, pair)| {
+                self.expires
+                    .get(&i)
+                    .is_none_or(|&until| until > now)
+                    .then_some(pair)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+// Cache only the outcome for this exact session, never a plaintext credential.
+// A timeout must not invalidate a saved login. A manual recheck bypasses the TTL
+// unless another caller already ran the same check while we were waiting.
+#[derive(Clone, Copy)]
+struct Check {
+    fingerprint: [u8; 32],
+    valid: Option<bool>,
+    checked_at: u64,
+    completed: Instant,
+}
+
+impl Check {
+    fn new(header: &str, valid: Option<bool>) -> Self {
+        Self {
+            fingerprint: Sha256::digest(header).into(),
+            valid,
+            checked_at: now_ms(),
+            completed: Instant::now(),
+        }
+    }
+    fn matches(&self, header: &str) -> bool {
+        self.fingerprint == <[u8; 32]>::from(Sha256::digest(header))
+    }
+    fn fresh(&self) -> bool {
+        self.completed.elapsed()
+            < Duration::from_secs(match self.valid {
+                Some(true) => 180,
+                Some(false) => 60,
+                None => 15,
+            })
+    }
+}
+
+struct Verification {
+    gate: tokio::sync::Mutex<()>,
+    last: Mutex<Option<Check>>,
+}
+impl Verification {
+    const fn new() -> Self {
+        Self {
+            gate: tokio::sync::Mutex::const_new(()),
+            last: Mutex::new(None),
+        }
+    }
+}
+static BILI: Verification = Verification::new();
 
 pub(super) fn dpapi(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
@@ -177,41 +255,221 @@ fn path() -> Result<std::path::PathBuf> {
     Ok(super::config::directory()?.join("login-cookies.dat"))
 }
 
-pub fn get(platform: Platform) -> Result<Option<String>> {
+fn snapshot(path: &Path) -> Result<Store> {
     let _guard = LOCK.lock().unwrap();
-    Ok(read(&path()?)?
-        .remove(platform.key())
-        .map(|entry| entry.cookie))
+    read(path)
 }
 
-pub fn status() -> Result<Value> {
-    let _guard = LOCK.lock().unwrap();
-    let store = read(&path()?)?;
-    Ok(Value::Object(PLATFORMS.into_iter().map(|key| {
+fn has_session(platform: Platform, header: &str) -> bool {
+    // Do not let closing a fresh anonymous WebView replace the user's previous
+    // login with analytics/preferences. Presence is NOT proof of authentication.
+    header.split("; ").any(|pair| {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        !value.is_empty()
+            && match platform.key() {
+                "bilibili" => key == "SESSDATA",
+                "youtube" => matches!(key, "SID" | "__Secure-1PSID" | "__Secure-3PSID"),
+                "douyu" => matches!(key, "acf_auth" | "acf_stk"),
+                "huya" => matches!(key, "udb_passdata" | "udb_oar" | "udb_l"),
+                "douyin" => matches!(key, "sessionid" | "sessionid_ss"),
+                "twitch" => key == "auth-token",
+                _ => false,
+            }
+    })
+}
+
+fn usable(platform: Platform, entry: &Entry, now: u64) -> Option<String> {
+    let active = entry.active(now);
+    if active.is_empty()
+        || (has_session(platform, &entry.cookie) && !has_session(platform, &active))
+    {
+        return None;
+    }
+    Some(active)
+}
+
+pub fn get(platform: Platform) -> Result<Option<String>> {
+    get_at(&path()?, &BILI, platform)
+}
+
+fn get_at(path: &Path, cache: &Verification, platform: Platform) -> Result<Option<String>> {
+    let Some(entry) = snapshot(path)?.remove(platform.key()) else {
+        return Ok(None);
+    };
+    let active = usable(platform, &entry, now_ms());
+    if platform.key() == "bilibili"
+        && active.as_deref().is_some_and(|header| {
+            cache
+                .last
+                .lock()
+                .unwrap()
+                .is_some_and(|c| c.valid == Some(false) && c.fresh() && c.matches(header))
+        })
+    {
+        return Ok(None);
+    }
+    Ok(active)
+}
+
+fn describe(store: &Store, check: Option<Check>, now: u64) -> Value {
+    Value::Object(PLATFORMS.into_iter().enumerate().map(|(i,key)| {
         let entry = store.get(key);
-        (key.to_owned(), json!({"loggedIn":entry.is_some(),"updatedAt":entry.map(|entry| entry.updated_at)}))
-    }).collect()))
+        let active = entry.and_then(|e| usable(Platform(i), e, now));
+        let current = check.filter(|c| key == "bilibili" && active.as_deref().is_some_and(|v| c.matches(v)));
+        let state = match (entry,active,current) {
+            (None,..) => "none",
+            (_,None,_) => "invalid",
+            (_,_,Some(c)) => match c.valid {
+                Some(true) => "verified",
+                Some(false) => "invalid",
+                None => "unknown",
+            },
+            _ => "saved",
+        };
+        (key.to_owned(), json!({
+            "verification":state, "loggedIn":state == "verified",
+            "updatedAt":entry.map(|e| e.updated_at), "checkedAt":current.map(|c| c.checked_at),
+        }))
+    }).collect())
+}
+
+async fn status_at(
+    path: &Path,
+    cache: &Verification,
+    force: bool,
+    probe: impl AsyncFnOnce(&str) -> Option<bool>,
+) -> Result<Value> {
+    let started = Instant::now();
+    let _probe_guard = cache.gate.lock().await;
+    let store = snapshot(path)?;
+    let now = now_ms();
+    let Some(header) = store
+        .get("bilibili")
+        .and_then(|e| usable(Platform(0), e, now))
+    else {
+        return Ok(describe(&store, None, now));
+    };
+    let previous = *cache.last.lock().unwrap();
+    if let Some(check) =
+        previous.filter(|c| c.matches(&header) && c.fresh() && (!force || c.completed >= started))
+    {
+        return Ok(describe(&store, Some(check), now));
+    }
+    // Do not block local playback, saving or sign-out on a network probe. Re-read
+    // the store so a late response cannot resurrect a cleared/switched account.
+    drop(store);
+    let result = Check::new(&header, probe(&header).await);
+    let _guard = LOCK.lock().unwrap();
+    let latest = read(path)?;
+    let now = now_ms();
+    let mut last = cache.last.lock().unwrap();
+    if latest
+        .get("bilibili")
+        .and_then(|e| usable(Platform(0), e, now))
+        .as_deref()
+        == Some(&header)
+        && last.is_none_or(|c| c.completed < started)
+    {
+        *last = Some(result);
+    }
+    Ok(describe(&latest, *last, now))
+}
+
+pub async fn status(client: &reqwest::Client, force: bool) -> Result<Value> {
+    status_at(&path()?, &BILI, force, async |header: &str| {
+        crate::stream_resolver::bili_session(client, header).await
+    })
+    .await
 }
 
 pub fn clear(platform: Platform) -> Result<Value> {
-    update(&path()?, |store| {
-        store.remove(platform.key());
-    })?;
-    Ok(json!({"ok":true,"platform":platform.key(),"loggedIn":false}))
+    clear_at(&path()?, &BILI, platform)
 }
 
-pub fn save(platform: Platform, value: &Value) -> Result<Value> {
-    let (cookie, count) = normalize(platform, value)?;
-    update(&path()?, |store| {
+fn clear_at(path: &Path, cache: &Verification, platform: Platform) -> Result<Value> {
+    update(path, |store| {
+        store.remove(platform.key());
+    })?;
+    if platform.key() == "bilibili" {
+        *cache.last.lock().unwrap() = None;
+    }
+    Ok(
+        json!({"ok":true,"platform":platform.key(),"loggedIn":false,"verification":"none","saved":false}),
+    )
+}
+
+pub async fn save(client: &reqwest::Client, platform: Platform, value: &Value) -> Result<Value> {
+    save_at(
+        &path()?,
+        &BILI,
+        platform,
+        value,
+        false,
+        async |header: &str| crate::stream_resolver::bili_session(client, header).await,
+    )
+    .await
+}
+
+pub async fn save_window(
+    client: &reqwest::Client,
+    platform: Platform,
+    value: &Value,
+) -> Result<Value> {
+    save_at(
+        &path()?,
+        &BILI,
+        platform,
+        value,
+        true,
+        async |header: &str| crate::stream_resolver::bili_session(client, header).await,
+    )
+    .await
+}
+
+async fn save_at(
+    path: &Path,
+    cache: &Verification,
+    platform: Platform,
+    value: &Value,
+    from_window: bool,
+    probe: impl AsyncFnOnce(&str) -> Option<bool>,
+) -> Result<Value> {
+    let (cookie, count, expires) = normalize(platform, value)?;
+    let verified = platform.key() == "bilibili";
+    if verified {
+        match probe(&cookie).await {
+            Some(true) => {}
+            Some(false) => {
+                anyhow::bail!("未确认 B 站登录，请确认头像出现后再关闭登录窗口。原登录信息已保留。")
+            }
+            None => anyhow::bail!("暂时无法向 B 站验证登录，原登录信息已保留。请稍后重试。"),
+        }
+    } else if from_window {
+        ensure!(
+            has_session(platform, &cookie),
+            "未检测到登录信息，请在平台完成登录后关闭窗口。原记录已保留。"
+        );
+    }
+    let check = verified.then(|| Check::new(&cookie, Some(true)));
+    update(path, |store| {
         store.insert(
             platform.key().into(),
             Entry {
                 cookie,
                 updated_at: now_ms(),
+                expires,
             },
         );
     })?;
-    Ok(json!({"ok":true,"platform":platform.key(),"loggedIn":true,"cookieCount":count}))
+    if verified {
+        *cache.last.lock().unwrap() = check;
+    }
+    Ok(
+        json!({"ok":true,"platform":platform.key(),"saved":true,"loggedIn":verified,
+        "verification":if verified {"verified"} else {"saved"},"cookieCount":count}),
+    )
 }
 
 pub fn validate_header(value: &str) -> Result<()> {
@@ -222,9 +480,10 @@ pub fn validate_header(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
+fn normalize(platform: Platform, value: &Value) -> Result<(String, usize, BTreeMap<usize, u64>)> {
     let mut pairs = Vec::new();
-    let mut add = |name: &str, value: &str| -> Result<()> {
+    let mut expires = BTreeMap::new();
+    let mut add = |name: &str, value: &str, until_ms: u64| -> Result<()> {
         ensure!(
             !name.is_empty()
                 && name
@@ -238,6 +497,9 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
                 .all(|byte| (32..127).contains(&byte) && byte != b';'),
             "Invalid cookie value"
         );
+        if until_ms > 0 {
+            expires.insert(pairs.len(), until_ms);
+        }
         pairs.push(format!("{name}={value}"));
         Ok(())
     };
@@ -251,22 +513,22 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
             serde_json::from_str(text).map_err(|_| anyhow::anyhow!("Invalid JSON cookie array"))?;
         value = &parsed;
     }
-    let now = now_ms() / 1000;
+    let now = now_ms();
     if let Some(entries) = value.as_array() {
         for entry in entries {
+            let expiry = (entry["expirationDate"].as_f64().unwrap_or(0.) * 1000.) as u64;
             if entry.get("domain").is_some_and(|domain| {
                 !domain
                     .as_str()
                     .is_some_and(|domain| platform.owns_domain(domain))
-            }) || entry["expirationDate"]
-                .as_f64()
-                .is_some_and(|expiry| expiry > 0.0 && expiry <= now as f64)
+            }) || (expiry > 0 && expiry <= now)
             {
                 continue;
             }
             add(
                 entry["name"].as_str().context("Missing cookie name")?,
                 entry["value"].as_str().context("Missing cookie value")?,
+                expiry,
             )?;
         }
     } else {
@@ -284,8 +546,8 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
                 let fields: Vec<_> = line.split('\t').collect();
                 ensure!(fields.len() == 7, "Invalid Netscape cookie row");
                 let expiry: u64 = fields[4].parse().context("Invalid cookie expiration")?;
-                if platform.owns_domain(fields[0]) && (expiry == 0 || expiry > now) {
-                    add(fields[5], fields[6])?;
+                if platform.owns_domain(fields[0]) && (expiry == 0 || expiry > now / 1000) {
+                    add(fields[5], fields[6], expiry.saturating_mul(1000))?;
                 }
             }
         } else {
@@ -299,14 +561,14 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize)> {
                 let (name, value) = pair
                     .split_once('=')
                     .context("Expected name=value cookie pairs")?;
-                add(name, value)?;
+                add(name, value, 0)?;
             }
         }
     }
     ensure!(!pairs.is_empty(), "No valid cookies for this platform");
     let header = pairs.join("; ");
     validate_header(&header)?;
-    Ok((header, pairs.len()))
+    Ok((header, pairs.len(), expires))
 }
 
 #[cfg(test)]
@@ -323,6 +585,7 @@ mod tests {
                 Entry {
                     cookie: "test=private-value".into(),
                     updated_at: 10,
+                    expires: BTreeMap::new(),
                 },
             );
         })
@@ -341,6 +604,189 @@ mod tests {
         assert!(read(&path).unwrap().is_empty());
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
+    }
+
+    async fn no_request(_: &str) -> Option<bool> {
+        panic!("unexpected network request")
+    }
+
+    #[tokio::test]
+    async fn legacy_store_and_per_cookie_expiration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.dat");
+        let cache = Verification::new();
+        let legacy = json!({"twitch":{"cookie":"opaque=test","updated_at":10}});
+        fs::write(&path, dpapi(&serde_json::to_vec(&legacy)?, true)?)?;
+        let status = status_at(&path, &cache, false, no_request).await?;
+        assert_eq!(status["twitch"]["verification"], "saved");
+        assert_eq!(status["twitch"]["loggedIn"], false);
+        assert_eq!(status["twitch"]["updatedAt"], 10);
+        assert_eq!(status["bilibili"]["verification"], "none");
+        assert!(!status.to_string().contains("opaque"));
+
+        let until = now_ms() / 1000 + 60;
+        let imported = json!([
+            {"name":"pref","value":"1","expirationDate":until,"domain":".youtube.com"},
+            {"name":"SID","value":"example","expirationDate":until+60,"domain":"youtube.com"},
+            {"name":"other","value":"x","domain":"youtube.com","session":true}
+        ]);
+        let youtube = Platform::parse("youtube")?;
+        let result = save_at(&path, &cache, youtube, &imported, true, no_request).await?;
+        assert_eq!(result["verification"], "saved");
+        assert_eq!(result["saved"], true);
+        let store = read(&path)?;
+        let entry = &store["youtube"];
+        assert_eq!(
+            usable(youtube, entry, until * 1000).as_deref(),
+            Some("SID=example; other=x")
+        );
+        let later = (until + 60) * 1000;
+        assert!(usable(youtube, entry, later).is_none());
+        assert_eq!(
+            describe(&store, None, later)["youtube"]["verification"],
+            "invalid"
+        );
+        clear_at(&path, &cache, youtube)?;
+        assert_eq!(
+            get_at(&path, &cache, Platform::parse("twitch")?)?.as_deref(),
+            Some("opaque=test")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_window_and_failed_replacement_preserve_saved_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window.dat");
+        let cache = Verification::new();
+        let platform = Platform::parse("bilibili")?;
+        let original = json!("SESSDATA=original");
+        save_at(&path, &cache, platform, &original, true, async |_| {
+            Some(true)
+        })
+        .await?;
+        let before = fs::read(&path)?;
+        for outcome in [Some(false), None] {
+            assert!(
+                save_at(
+                    &path,
+                    &cache,
+                    platform,
+                    &json!("SESSDATA=new"),
+                    true,
+                    async |_| outcome
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(before, fs::read(&path)?);
+        }
+        for key in &PLATFORMS[1..] {
+            assert!(
+                save_at(
+                    &path,
+                    &cache,
+                    Platform::parse(key)?,
+                    &json!("preference=x"),
+                    true,
+                    no_request
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(
+            get_at(&path, &cache, platform)?.as_deref(),
+            original.as_str()
+        );
+        assert_eq!(
+            status_at(&path, &cache, false, no_request).await?["bilibili"]["verification"],
+            "verified"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeout_invalid_recovery_and_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state.dat");
+        let cache = Verification::new();
+        let platform = Platform::parse("bilibili")?;
+        let header = json!("SESSDATA=temporary");
+        save_at(&path, &cache, platform, &header, false, async |_| {
+            Some(true)
+        })
+        .await?;
+        let before = fs::read(&path)?;
+        for (answer, state, usable) in [
+            (None, "unknown", true),
+            (Some(false), "invalid", false),
+            (Some(true), "verified", true),
+        ] {
+            let status = status_at(&path, &cache, true, async |_| answer).await?;
+            assert_eq!(status["bilibili"]["verification"], state);
+            assert_eq!(status["bilibili"]["loggedIn"], state == "verified");
+            assert!(status["bilibili"]["checkedAt"].is_number());
+            assert_eq!(status_at(&path, &cache, false, no_request).await?, status);
+            assert_eq!(get_at(&path, &cache, platform)?.is_some(), usable);
+            assert_eq!(fs::read(&path)?, before);
+        }
+        cache.last.lock().unwrap().as_mut().unwrap().completed -= Duration::from_secs(181);
+        let status = status_at(&path, &cache, false, async |_| None).await?;
+        assert_eq!(status["bilibili"]["verification"], "unknown");
+        clear_at(&path, &cache, platform)?;
+        assert!(get_at(&path, &cache, platform)?.is_none());
+        assert!(cache.last.lock().unwrap().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_share_probe_and_ignore_late_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("races.dat");
+        let cache = Verification::new();
+        let platform = Platform::parse("bilibili")?;
+        save_at(
+            &path,
+            &cache,
+            platform,
+            &json!("SESSDATA=first"),
+            true,
+            async |_| Some(true),
+        )
+        .await?;
+        let (first, second) = tokio::join!(biased;
+            status_at(&path,&cache,true,async |_| {tokio::task::yield_now().await;Some(true)}),
+            status_at(&path,&cache,true,no_request),
+        );
+        assert_eq!(first?, second?);
+        let changed = status_at(&path, &cache, true, async |_| {
+            save_at(
+                &path,
+                &cache,
+                platform,
+                &json!("SESSDATA=second"),
+                true,
+                async |_| Some(true),
+            )
+            .await
+            .unwrap();
+            Some(false)
+        })
+        .await?;
+        assert_eq!(changed["bilibili"]["verification"], "verified");
+        assert_eq!(
+            get_at(&path, &cache, platform)?.as_deref(),
+            Some("SESSDATA=second")
+        );
+        let cleared = status_at(&path, &cache, true, async |_| {
+            clear_at(&path, &cache, platform).unwrap();
+            Some(true)
+        })
+        .await?;
+        assert_eq!(cleared["bilibili"]["verification"], "none");
+        assert!(cache.last.lock().unwrap().is_none());
+        Ok(())
     }
 
     #[test]

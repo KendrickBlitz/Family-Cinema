@@ -4,8 +4,9 @@ import * as THREE from 'three';
 import { RepeatFrameBudget, readSceneMode, sceneScale, SceneBudget } from '../src/utils/sceneQuality.ts';
 import { registerHooks } from 'node:module';
 import { AudienceVisibility, EnvironmentCache, settleCamera } from '../src/utils/environmentCache.ts';
+import { noiseSide, roomThresholds } from '../src/utils/sceneDither.ts';
 const modules=registerHooks({resolve(id,ctx,next){
-  return next(id==='./environmentCache'?id+'.ts':id,ctx);
+  return next(id==='./environmentCache'||id==='./sceneDither'?id+'.ts':id,ctx);
 }});
 const {createScenePass}=await import('../src/utils/scenePass.ts');
 modules.deregister();
@@ -108,6 +109,101 @@ test('unsupported framebuffer restores renderer state and leaves the original sc
   assert.equal(render(),false);
   assert.equal(draws.length,0);
   pass.dispose();
+});
+
+test('HDR room cache preserves linear half floats at native, downsampled and supersampled sizes',()=>{
+  const {renderer,scene,screen,dm,pass,draws}=fixture();
+  const gl=renderer.getContext();
+  gl.getExtension=key=>key==='EXT_color_buffer_float'?{}:null;
+  const camera=new THREE.PerspectiveCamera();
+  const frame=scale=>pass.render(scene,camera,screen,dm,scale,10,2);
+  renderer.toneMappingExposure=1/6;
+  for(const scale of [1,.75,1.5]){
+    draws.length=0;
+    assert.ok(frame(scale));
+    const target=draws[0].bound;
+    assert.equal(pass.precision,'float16');
+    assert.equal(target.texture.colorSpace,THREE.LinearSRGBColorSpace);
+    assert.equal(target.texture.type,THREE.HalfFloatType);
+    assert.equal(target.samples,scale<1?0:4);
+    assert.equal(target.width,1920*scale);
+    const uniforms=draws.at(-1).obj.material.uniforms;
+    assert.ok(uniforms.smoothShadows.value);
+    assert.equal(uniforms.thresholdMap.value.image.data,roomThresholds());
+    assert.equal(uniforms.thresholdMap.value.magFilter,THREE.NearestFilter);
+    assert.deepEqual(draws.slice(1,3).map(d=>d.obj),[screen,dm]);
+    assert.ok(draws.slice(1).every(d=>d.bound===null));
+    assert.ok(frame(scale));
+    assert.equal(draws.filter(d=>d.obj===scene).length,1);
+    assert.equal(draws.filter(d=>d.obj===screen).length,2);
+    assert.equal(draws.filter(d=>d.obj===dm).length,2);
+  }
+  let disposed=0;
+  const shader=draws.at(-1).obj.material;
+  shader.uniforms.thresholdMap.value.addEventListener('dispose',()=>disposed++);
+  renderer.toneMappingExposure=1;
+  assert.ok(frame(1.5));
+  assert.equal(pass.precision,'srgb8');
+  assert.equal(shader.uniforms.smoothShadows.value,false);
+  assert.equal(draws.filter(d=>d.obj===scene).length,2);
+  pass.dispose();
+  assert.equal(disposed,1);
+  assert.equal(pass.precision,'none');
+});
+
+test('unavailable float or incomplete float framebuffer keeps MSAA, the aperture and final dithering',()=>{
+  for(const failure of ['extension','samples','framebuffer']){
+    const {renderer,draws,pass,render}=fixture();
+    const gl=renderer.getContext();
+    gl.getExtension=()=>failure==='extension'?null:{};
+    gl.RGBA16F=0x881a;
+    gl.getInternalformatParameter=(_,fmt)=>failure==='samples'&&fmt===gl.RGBA16F?[]:[4];
+    let floatAttempts=0;
+    gl.checkFramebufferStatus=()=>{
+      if(renderer.getRenderTarget().texture.type===THREE.HalfFloatType){
+        floatAttempts++;
+        return 0;
+      }
+      return gl.FRAMEBUFFER_COMPLETE;
+    };
+    renderer.toneMappingExposure=.25;
+    assert.ok(render(1));
+    assert.ok(render(1));
+    assert.equal(floatAttempts,failure==='framebuffer'?1:0);
+    assert.equal(pass.precision,'srgb8');
+    assert.equal(draws[0].bound.samples,4);
+    assert.ok(draws[3].obj.material.uniforms.smoothShadows.value);
+    assert.equal(renderer.getRenderTarget(),null);
+    pass.dispose();
+  }
+});
+
+test('blue-noise ranks preserve low luminance and suppress broad patches on the 480 nit desktop',()=>{
+  const tile=roomThresholds();
+  assert.equal(tile,roomThresholds());
+  const bins=new Uint16Array(256);
+  for(const n of tile)bins[n]++;
+  assert.ok(bins.every(n=>n===tile.length/256));
+  // In the linear toe of sRGB, one output code spans about 0.146 nit.
+  const step=480/(255*12.92);
+  for(const nit of [0,.006,.05031,.12314,.14049,.97125]){
+    const codes=tile.map(q=>Math.floor(nit/step+(q+.5)/256));
+    const avg=codes.reduce((sum,v)=>sum+v,0)*step/tile.length;
+    assert.ok(Math.abs(avg-nit)<.0003);
+    if(!nit)assert.ok(codes.every(v=>v===0));
+  }
+  // Spatial uniformity of every 8×8 window, including the tile boundary.
+  // An uncorrelated 50% mask would have an RMS count error of 4.
+  for(const threshold of [16,64,128,192,240]){
+    let variance=0;
+    for(let y=0;y<noiseSide;y++)for(let x=0;x<noiseSide;x++){
+      let count=0;
+      for(let j=y;j<y+8;j++)for(let i=x;i<x+8;i++)
+        count+=Number(tile[(j%noiseSide)*noiseSide+i%noiseSide]<threshold);
+      variance+=(count-threshold/4)**2;
+    }
+    assert.ok(Math.sqrt(variance/tile.length)<1.5);
+  }
 });
 
 test('performance mode preserves new frames and keeps movement responsive',()=>{

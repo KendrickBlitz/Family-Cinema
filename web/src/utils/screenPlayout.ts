@@ -36,12 +36,13 @@ export class ScreenClock {
 // Hold compressed access units, not GPU surfaces. A single timer per stream
 // allows reordering until the render deadline, never blocking the forwarder.
 export class FrameQueue {
-  private items=new Map<number,{due:number;bytes:number;deliver:()=>void}>();
+  private items=new Map<number,{due:number;bytes:number;key:boolean;grace?:number;deliver:()=>void}>();
   private timer?:ReturnType<typeof setTimeout>;
   private deadline=Infinity;
   private last=-1;
   private bytes=0;
   private recovering=false;
+  has(id:number){return this.items.has(id)}
   reset(){
     clearTimeout(this.timer);
     this.timer=undefined;
@@ -53,12 +54,14 @@ export class FrameQueue {
   }
   push(id:number,key:boolean,bytes:number,due:number,deliver:()=>void,recover:()=>void) {
     if(id<=this.last || this.items.has(id))return;
-    if(this.items.size>=20||this.bytes+bytes>6*1024*1024||time()-due>160) {
+    // A large IDR can arrive just after smaller dependent frames. Clearing
+    // those on a late key creates a fresh gap immediately after recovery.
+    if(this.items.size>=20||this.bytes+bytes>6*1024*1024||time()-due>(key?320:160)) {
       this.reset();this.recovering=true;recover();
     }
     if(this.recovering&&!key)return;
     this.recovering=false;
-    this.items.set(id,{due,bytes,deliver});
+    this.items.set(id,{due,bytes,key,deliver});
     this.bytes+=bytes;
     if(due<this.deadline)this.arm(due);
   }
@@ -74,6 +77,15 @@ export class FrameQueue {
       for(const id of this.items.keys())if(id<next)next=id;
       const item=this.items.get(next)!;
       if(item.due>time()+.4){this.arm(item.due);return}
+      // Fragments can complete out of order after a large key. When both
+      // deadlines are already past, leave a small window for the missing
+      // predecessor instead of invalidating the whole GOP. No delay on
+      // contiguous frames or an independently decodable keyframe.
+      if(!item.key && this.last>=0 && next>this.last+1){
+        const now=time();
+        item.grace??=now+12;
+        if(now<item.grace){this.arm(item.grace);return}
+      }
       this.items.delete(next);
       this.bytes-=item.bytes;
       this.last=next;
@@ -89,6 +101,7 @@ type Output={
 };
 type Sink={
   source:string;stream:number;clock:ScreenClock;lastPing:number;probe?:number;
+  startup?:{sent:number;due:number};
   arrivals:number[];delay:number;audio:number;lastStats:number;lastAudio:number;
   old?:{receiver:RTCRtpReceiver;count:number;delay:number};
 };
@@ -185,7 +198,20 @@ export class ScreenPlayout {
       s.lastAudio=now;
       this.out.audio(source,s.audio?clamp(meta.delay-s.audio,0,170):0);
     }
-    return now+clamp(meta.delay-age-3,-300,210);
+    let due=now+clamp(meta.delay-age-3,-300,210);
+    // Before clock lock the large first IDR can have a later deadline
+    // than the short deltas behind it. Catch up gradually for the first
+    // samples only. Never wait longer than the original startup buffer.
+    if(s.clock.samples.length<2){
+      const prev=s.startup;
+      if(!prev || meta.sent>prev.sent){
+        if(prev && meta.sent-prev.sent<80 && due>=now-30){
+          due=Math.min(now+meta.delay,Math.max(due,prev.due+Math.min(8,meta.sent-prev.sent)));
+        }
+        s.startup={sent:meta.sent,due};
+      }
+    }
+    return due;
   }
   private async sampleAudio(s:Sink,receiver:RTCRtpReceiver){
     try{

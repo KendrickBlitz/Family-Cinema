@@ -16,9 +16,11 @@ const clamp=THREE.MathUtils.clamp;
 export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
   const lod=detail===3?2:detail;
   const parts:THREE.BufferGeometry[]=[];
+  const backs=new Set<THREE.BufferGeometry>();
   const consoles=new Map<THREE.BufferGeometry,number>();
   const pos=new THREE.Vector3(),normal=new THREE.Vector3(),color=new THREE.Color();
   function add(g:THREE.BufferGeometry,hex:string,finish=0,lumbar=false,cushion=false){
+    if(lumbar)backs.add(g);
     const p=g.getAttribute('position'),n=g.getAttribute('normal');
     const colors=new THREE.BufferAttribute(new Float32Array(3*p.count),3);
     const type=new THREE.BufferAttribute(new Float32Array(p.count),1);
@@ -96,6 +98,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
     [.22,.521,.121,.366],[.515,.54,.122,.406],[.614,.54,.116,.43],
     [.657,.525,.105,.43],[.675,.505,.087,.43],[.68,.41,.052,.43],
     [.685,0,0,.43]],'#171f27',.255,.092);
+  backs.add(shell);
   const pattern=tailor(add,detail,patterns?.[detail-1]);
   if(patterns)patterns[detail]=pattern;
   function block(w:number,h:number,d:number,r:number,x:number,y:number,z:number,hex:string,finish=0){
@@ -240,11 +243,15 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
     band.setIndex(indices);
     band.computeVertexNormals();
     add(band,'#a49e8e',-2);
+    backs.add(band);
   }
   for(const g of parts){
-    // Do not interpolate through unrelated probes at a rounded arm edge.
-    const side=new Int8Array(g.attributes.position.count).fill(consoles.get(g)??0);
-    g.setAttribute('armSide',new THREE.Int8BufferAttribute(side,1));
+    // One attribute slot: X selects an arm lighting probe, Y marks entire
+    // backrest parts (including seams), never just the vertices above a cut.
+    const side=new Int8Array(g.attributes.position.count*2);
+    const arm=consoles.get(g)??0, back=Number(backs.has(g));
+    for(let i=0;i<side.length;i+=2){side[i]=arm;side[i+1]=back;}
+    g.setAttribute('armSide',new THREE.Int8BufferAttribute(side,2));
     if(!g.attributes.grainUV)g.setAttribute('grainUV',g.attributes.uv.clone());
     if(!g.attributes.seatShift){
       const size=4*g.attributes.position.count;

@@ -44,9 +44,10 @@
 }
 
 .lobby-team-theme__emblem--right {
-  bottom: 10%;
-  left: calc(50% + 19rem);
-  opacity: .77;
+  bottom: -7%;
+  left: max(66%, calc(50% + 15rem));
+  opacity: .53;
+  mask-image: linear-gradient(transparent 0%, #0002 26%, #000 60%);
   --emblem-tilt: 7deg;
   --emblem-scale: 1;
   --emblem-rise: 20px;
@@ -153,6 +154,16 @@
 
 @media (prefers-reduced-motion: reduce) {
   .lobby-team-theme, .team-pull__cord, .team-pull__handle { transition: none; }
-  .lobby-team-theme__emblems, .lobby-team-theme__emblem,
   .favorite-team-dialog--lobby[open], .favorite-team-dialog--lobby::backdrop { animation: none; }
+}
+
+.lobby-home[data-background-motion=false] :is(.lobby-team-theme__emblems,.lobby-team-theme__emblem) {
+  animation:none;
+}
+
+/* Keep the text version as a fallback when the GPU or decal is unavailable. */
+.lobby-home:has(.lobby-ascii-wordmark[data-badge]) .lobby-team-theme__emblem { display:none; }
+.lobby-home:has(.lobby-ascii-wordmark[data-badge]) .lobby-team-theme__emblems {
+  background: radial-gradient(ellipse at 74% 47%, color-mix(in srgb,var(--team-accent) 32%,transparent), transparent 42%),
+    radial-gradient(ellipse at 17% 12%,#fffdf7bc,transparent 63%);
 }

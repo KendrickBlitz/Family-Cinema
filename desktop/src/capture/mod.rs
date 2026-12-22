@@ -2,10 +2,18 @@ mod dxgi_screen;
 pub mod enumerate;
 mod gpu;
 mod hdr;
+mod pq;
 
+mod adaptive;
+mod codec_probe;
+mod gpu_guard;
+pub(crate) use gpu_guard::viewer_gpu;
 mod native_share;
+mod switch_encoder;
 use syncstage_desktop::hevc::HardwareEncoder;
-use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_HEVC};
+use windows::Win32::Media::MediaFoundation::{
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+};
 
 #[cfg(test)]
 mod turn_relay;
@@ -38,6 +46,7 @@ use windows::{
 enum Source {
     Screen(usize),
     Window(usize),
+    Picked(usize),
 }
 impl Source {
     fn parse(id: &str) -> Result<Self> {
@@ -49,13 +58,17 @@ impl Source {
             "Invalid capture handle"
         );
         let number = handle.parse::<usize>()?;
-        ensure!(
-            number != 0 && parts.next() == Some("0") && parts.next().is_none(),
-            "Invalid source ID"
-        );
+        let suffix = parts.next().context("Missing capture identity")?;
+        ensure!(number != 0 && parts.next().is_none(), "Invalid source ID");
+        if let (Some("window"), Some(owner)) = (kind, suffix.strip_prefix('p')) {
+            enumerate::validate(number, owner.parse()?)?;
+        } else {
+            ensure!(suffix == "0", "Invalid source ID");
+        }
         match kind {
             Some("screen") => Ok(Self::Screen(number)),
             Some("window") => Ok(Self::Window(number)),
+            Some("picked") => Ok(Self::Picked(number)),
             _ => bail!("Unknown capture source"),
         }
     }
@@ -119,7 +132,7 @@ impl Video {
 #[derive(Clone, Copy)]
 enum Input {
     Video(Source, Video),
-    Encoded(Source, Video, windows::core::GUID, u32),
+    Encoded(Source, Video, windows::core::GUID, u32, Option<u32>),
     Audio { pid: u32, window: Option<usize> },
 }
 #[derive(Default)]
@@ -128,7 +141,7 @@ struct Ring {
     pending: VecDeque<(usize, u64)>,
     posted: [Option<u64>; 3],
     dims: [(u32, u32); 3],
-    encoded: [(usize, bool, u32); 3],
+    encoded: [(usize, bool, u32, &'static str, bool); 3],
     wake: bool,
     sequence: u64,
 }
@@ -234,6 +247,19 @@ impl Sink {
 }
 
 trait VideoSink {
+    fn fp16(
+        &mut self,
+        _gpu: &gpu::Device,
+        _tex: &ID3D11Texture2D,
+        _config: Video,
+        _start: Instant,
+        _white: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn pacing(&self, config: Video) -> Video {
+        config
+    }
     fn idle(&mut self, _start: Instant) -> Result<()> {
         Ok(())
     }
@@ -298,6 +324,8 @@ struct Session {
     ring: Arc<Mutex<Ring>>,
     keyframe: Arc<AtomicBool>,
     target: Arc<AtomicU32>,
+    switch: Arc<AtomicU32>,
+    pq: Arc<AtomicBool>,
     request: Option<String>,
 }
 impl Drop for Session {
@@ -315,16 +343,24 @@ fn post(view: &ICoreWebView2, msg: Value) -> Result<()> {
     unsafe { view.PostWebMessageAsJson(&HSTRING::from(msg.to_string()))? };
     Ok(())
 }
-pub(crate) fn probe_hardware_codecs() -> Result<Value> {
+pub(crate) fn probe_hardware_codecs(params: &Value) -> Result<Value> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let result = (|| -> Result<Value> {
+        if params["hdr"] == true {
+            return codec_probe::measure_hdr();
+        }
+        if params["verify"] == true {
+            return codec_probe::measure(params);
+        }
         let gpu = gpu::Device::new(None)?;
         let probe = |subtype| {
             HardwareEncoder::open_codec(&gpu.device, subtype, 1920, 1080, 60, 8_000_000)
                 .map(|encoder| encoder.name().to_owned())
                 .ok()
         };
-        Ok(json!({"hevc":probe(MFVideoFormat_HEVC),"av1":probe(MFVideoFormat_AV1)}))
+        Ok(
+            json!({"hevc":probe(MFVideoFormat_HEVC),"av1":probe(MFVideoFormat_AV1),"h264":probe(MFVideoFormat_H264)}),
+        )
     })();
     unsafe { RoUninitialize() };
     result
@@ -363,9 +399,40 @@ impl Sessions {
                 }
                 Some(Ok(()))
             }
+            "setCaptureHdr" => {
+                if let Some(s) = self.active.get(sid)
+                    && let Input::Encoded(_, _, codec, _, None) = s.input
+                {
+                    let allowed = p["enabled"] == true
+                        && s.switch.load(Ordering::Acquire) == 0
+                        && (codec == MFVideoFormat_HEVC || codec == MFVideoFormat_AV1)
+                        && std::env::var("SYNCSTAGE_HDR_LAB").as_deref() == Ok("1");
+                    if s.pq.swap(allowed, Ordering::AcqRel) != allowed {
+                        s.keyframe.store(true, Ordering::Release)
+                    }
+                }
+                Some(Ok(()))
+            }
+            "switchCaptureCodec" => {
+                if let Some(s) = self.active.get(sid)
+                    && matches!(s.input, Input::Encoded(..))
+                    && (s.switch.load(Ordering::Acquire) != 0 || p["codec"] == "h264")
+                {
+                    let code = match p["codec"].as_str() {
+                        Some("h264") => 1,
+                        Some("h265") => 2,
+                        Some("av1") => 3,
+                        _ => return Some(Ok(())),
+                    };
+                    s.pq.store(false, Ordering::Release);
+                    s.switch.store(code, Ordering::Release);
+                    s.keyframe.store(true, Ordering::Release);
+                }
+                Some(Ok(()))
+            }
             "setCaptureBitrate" => {
                 if let Some(s) = self.active.get(sid)
-                    && let Input::Encoded(_, _, _, ceiling) = s.input
+                    && let Input::Encoded(_, _, _, ceiling, _) = s.input
                     && let Some(rate) = p["bps"].as_u64()
                     && (100_000..=u64::from(ceiling)).contains(&rate)
                 {
@@ -440,6 +507,7 @@ impl Sessions {
             let bytes = config.bytes()?;
             if method == "startEncodedCapture" {
                 let codec = match p["codec"].as_str() {
+                    Some("h264") => MFVideoFormat_H264,
                     Some("h265") => MFVideoFormat_HEVC,
                     Some("av1") => MFVideoFormat_AV1,
                     _ => bail!("Unknown encoded format"),
@@ -448,8 +516,14 @@ impl Sessions {
                     .as_u64()
                     .filter(|n| (100_000..=100_000_000).contains(n))
                     .context("Invalid bitrate")? as u32;
+                let start = (p["lowUplink"].as_bool() == Some(true)).then(|| {
+                    p["initialBps"]
+                        .as_u64()
+                        .filter(|n| (100_000..=bitrate as u64).contains(n))
+                        .map_or(bitrate, |n| n as u32)
+                });
                 (
-                    Input::Encoded(source, config, codec, bitrate),
+                    Input::Encoded(source, config, codec, bitrate, start),
                     native_share::MAX_FRAME,
                 )
             } else {
@@ -471,7 +545,8 @@ impl Sessions {
                     let Source::Window(h) = source()? else {
                         bail!("Process audio requires a window")
                     };
-                    (wasapi::include_pid(h, browser)?, Some(h))
+                    let audio = enumerate::audio_handle(h);
+                    (wasapi::include_pid(audio, browser)?, Some(audio))
                 }
                 Some("system_no_self" | "exclude") => (browser, None),
                 _ => bail!("Unknown audio mode"),
@@ -503,7 +578,16 @@ impl Sessions {
             paused: Default::default(),
             ring: Default::default(),
             keyframe: Arc::new(AtomicBool::new(true)),
+            pq: Default::default(),
             target: Default::default(),
+            switch: Arc::new(AtomicU32::new(
+                if p["smartSwitch"] == true && matches!(input, Input::Encoded(_, _, _, _, Some(_)))
+                {
+                    4
+                } else {
+                    0
+                },
+            )),
             request: Some(id.to_string()),
         };
         let mut sink = Sink {
@@ -518,6 +602,10 @@ impl Sessions {
         };
         let keyframe = session.keyframe.clone();
         let target = session.target.clone();
+        let switch = session.switch.clone();
+        let pq = session.pq.clone();
+        let policy = (switch.load(Ordering::Acquire) != 0 && p["adaptiveVideo"] == true)
+            .then_some(p["preferDetail"] == true);
         std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
@@ -526,8 +614,21 @@ impl Sessions {
                     let result = match input {
                         Input::Video(Source::Screen(h), v) => dxgi_screen::run(h, v, &mut sink),
                         Input::Video(Source::Window(h), v) => wgc_window::run(h, v, &mut sink),
-                        Input::Encoded(source, v, codec, bitrate) => native_share::run(
-                            source, v, codec, bitrate, keyframe, target, &mut sink,
+                        Input::Video(Source::Picked(id), v) => {
+                            wgc_window::run_picked(id, v, &mut sink)
+                        }
+                        Input::Encoded(source, v, codec, bitrate, start) => native_share::run(
+                            source,
+                            v,
+                            codec,
+                            start.unwrap_or(bitrate),
+                            start.is_some(),
+                            keyframe,
+                            target,
+                            switch,
+                            pq,
+                            policy,
+                            &mut sink,
                         ),
                         Input::Audio { pid, window } => wasapi::run(pid, window, &mut sink),
                     };
@@ -583,8 +684,8 @@ impl Sessions {
                 }
                 Input::Encoded(..) => {
                     let (width, height) = ring.dims[slot];
-                    let (length, keyframe, frame_id) = ring.encoded[slot];
-                    json!({"kind":"encodedFrame","width":width,"height":height,"length":length,"keyframe":keyframe,"frameId":frame_id,"timestampUs":time})
+                    let (length, keyframe, frame_id, codec, pq) = ring.encoded[slot];
+                    json!({"kind":"encodedFrame","pq":pq,"codec":codec,"width":width,"height":height,"length":length,"keyframe":keyframe,"frameId":frame_id,"timestampUs":time})
                 }
                 Input::Audio { .. } => json!({"kind":"audioPacket"}),
             };
@@ -678,7 +779,9 @@ mod tests {
                 },
                 ring: Default::default(),
                 keyframe: Default::default(),
+                pq: Default::default(),
                 target: Default::default(),
+                switch: Default::default(),
                 request: None,
             },
         );

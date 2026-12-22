@@ -5,27 +5,27 @@
 }
 
 .lobby-home[data-entry-exiting='true'] .lobby-header {
-  transform: translate3d(0, -130%, 0);
+  transform: translate3d(0, -28px, 0);
   opacity: 0;
-  transition: transform 340ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+  transition: transform 340ms cubic-bezier(.37,0,.32,1), opacity 280ms ease;
 }
 
 .lobby-home[data-entry-exiting='true'] .lobby-intro {
-  transform: translate3d(-96px, -64px, 0) scale(0.95);
+  transform: translate3d(-32px, -16px, 0) scale(0.975);
   opacity: 0;
-  transition: transform 340ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 260ms ease;
+  transition: transform 340ms cubic-bezier(.37,0,.32,1), opacity 260ms ease;
 }
 
 .lobby-home[data-entry-exiting='true'] .lobby-panel {
-  transform: translate3d(-120%, 24px, 0) scale(0.96);
+  transform: translate3d(-54px, 12px, 0) scale(0.975);
   opacity: 0;
-  transition: transform 360ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+  transition: transform 360ms cubic-bezier(.37,0,.32,1), opacity 280ms ease;
 }
 
 .lobby-home[data-entry-exiting='true'] .lobby-screen {
-  transform: translate3d(130%, 48px, 0) scale(0.94);
+  transform: translate3d(36px, 20px, 0) scale(0.98);
   opacity: 0;
-  transition: transform 360ms cubic-bezier(0.55, 0.05, 0.78, 0.25), opacity 280ms ease;
+  transition: transform 360ms cubic-bezier(.37,0,.32,1), opacity 280ms ease;
 }
 
 .lobby-home[data-entry-exiting='true'] .lobby-version {
@@ -34,8 +34,9 @@
   transition: transform 280ms ease-in, opacity 240ms ease;
 }
 
-/* Hide original lobby ASCII canvas & team ASCII emblems once the fullscreen 3D-dive canvas takes over */
-.lobby-home[data-entry-diving='true'] .lobby-ascii-wordmark,
+/* The live GPU canvas draws over black while its paper backdrop recedes. */
+.lobby-home[data-entry-diving='true'] { background:#000; }
+.lobby-home[data-entry-diving='true'] .lobby-ascii-wordmark:not([data-flight]),
 .lobby-home[data-entry-diving='true'] .lobby-team-theme__emblem {
   opacity: 0;
 }
@@ -111,11 +112,8 @@
   0% {
     filter: blur(14px) brightness(0.35);
   }
-  34% {
-    filter: blur(4px) brightness(0.86);
-  }
-  44% {
-    filter: blur(7px) brightness(0.76);
+  45% {
+    filter: blur(2.5px) brightness(0.88);
   }
   100% {
     filter: blur(0px) brightness(1);
@@ -130,6 +128,27 @@
   letter-spacing: 0.04em;
   color: rgba(255, 255, 255, 0.32);
   pointer-events: none;
+}
+
+.room-display-status {
+  position: fixed;
+  z-index: 88;
+  bottom: 8%;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 20px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  background: rgb(18 20 29 / 82%);
+  color: #f0f0f3;
+  padding: 7px 14px;
+  font-size: 12px;
+  pointer-events: none;
+  animation: room-display-hint 120ms ease-out 150ms backwards;
+}
+
+@keyframes room-display-hint {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .room-entry-veil__status {

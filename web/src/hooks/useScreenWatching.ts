@@ -6,6 +6,7 @@ const defaults = {
   autoWatch: true, pauseVideo: true, keepSound: true, resume: true, pausePreview: true, standby: true,
   background: 'covered' as 'covered' | 'blur' | 'minimized',
 };
+export {defaults as screenPreferenceDefaults};
 type Preferences = typeof defaults;
 const key = 'syncstage_screen_preferences_v1';
 let current = { ...defaults };

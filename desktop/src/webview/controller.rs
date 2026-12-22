@@ -11,7 +11,7 @@ const FLAGS: &str = concat!(
     "--ignore-gpu-blocklist --disable-features=CalculateNativeWinOcclusion,AllowWgcScreenCapturer,D3D12VideoEncodeAccelerator ",
     // Let the runtime advertise its supported RTP codecs. A platform HEVC
     // decoder alone does not provide a WebRTC HEVC depacketizer.
-    "--enable-features=MediaFoundationVideoEncodeAccelerator,",
+    "--enable-features=msWebView2TextureStream,MediaFoundationVideoEncodeAccelerator,",
     "msMediaFoundationHwH264Encoding,PlatformH264CbpEncoding,",
     "MediaFoundationH264CbpEncoding --autoplay-policy=no-user-gesture-required"
 );

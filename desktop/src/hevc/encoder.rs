@@ -73,7 +73,11 @@ pub struct HardwareEncoder {
     _mf: MediaFoundation,
 }
 
-fn candidates(device: &ID3D11Device, subtype: GUID) -> Result<Vec<IMFActivate>> {
+fn candidates(
+    device: &ID3D11Device,
+    subtype: GUID,
+    input_format: GUID,
+) -> Result<Vec<IMFActivate>> {
     unsafe {
         let luid = device
             .cast::<IDXGIDevice>()?
@@ -89,7 +93,7 @@ fn candidates(device: &ID3D11Device, subtype: GUID) -> Result<Vec<IMFActivate>> 
         )?;
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_NV12,
+            guidSubtype: input_format,
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -100,7 +104,11 @@ fn candidates(device: &ID3D11Device, subtype: GUID) -> Result<Vec<IMFActivate>> 
         MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&input),
+            if input_format == MFVideoFormat_P010 {
+                None
+            } else {
+                Some(&input)
+            },
             Some(&output),
             &attrs,
             &mut entries,
@@ -153,6 +161,39 @@ impl HardwareEncoder {
         fps: u32,
         bitrate: u32,
     ) -> Result<Self> {
+        Self::open_tuned(device, subtype, width, height, fps, bitrate, None)
+    }
+    pub fn open_tuned(
+        device: &ID3D11Device,
+        subtype: GUID,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        quality: Option<u32>,
+    ) -> Result<Self> {
+        Self::open_format(device, subtype, width, height, fps, bitrate, quality, false)
+    }
+
+    // Synthetic probe only. The production transport still negotiates 8-bit SDR.
+    pub fn probe_p010(device: &ID3D11Device, subtype: GUID) -> Result<Self> {
+        ensure!(
+            subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_AV1,
+            "10 bit codec"
+        );
+        Self::open_format(device, subtype, 1280, 720, 60, 5_000_000, None, true)
+    }
+
+    fn open_format(
+        device: &ID3D11Device,
+        subtype: GUID,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        quality: Option<u32>,
+        ten_bit: bool,
+    ) -> Result<Self> {
         ensure!(
             width > 0
                 && height > 0
@@ -174,14 +215,33 @@ impl HardwareEncoder {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.context("MF DXGI manager")?;
             manager.ResetDevice(device, token)?;
-            let input = media_type(&MFVideoFormat_NV12, width, height, fps)?;
+            let input_format = if ten_bit {
+                MFVideoFormat_P010
+            } else {
+                MFVideoFormat_NV12
+            };
+            let input = media_type(&input_format, width, height, fps)?;
             let output = media_type(&subtype, width, height, fps)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            if ten_bit {
+                for ty in [&input, &output] {
+                    ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)?;
+                    ty.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32)?;
+                    ty.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)?;
+                }
+            }
             if subtype == MFVideoFormat_HEVC {
-                output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?;
+                let profile = if ten_bit {
+                    eAVEncH265VProfile_Main_420_10
+                } else {
+                    eAVEncH265VProfile_Main_420_8
+                };
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+            } else if subtype == MFVideoFormat_H264 {
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             }
             let mut errors = Vec::new();
-            for activate in candidates(device, subtype)? {
+            for activate in candidates(device, subtype, input_format)? {
                 let activation = Activation(activate);
                 let configure = || -> Result<_> {
                     let mut name = vec![
@@ -193,7 +253,7 @@ impl HardwareEncoder {
                     activation
                         .0
                         .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, None)?;
-                    let name = String::from_utf16_lossy(&name[..name.len() - 1]);
+                    let mut name = String::from_utf16_lossy(&name[..name.len() - 1]);
                     let mft: IMFTransform = activation.0.ActivateObject()?;
                     let attrs = mft.GetAttributes()?;
                     attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
@@ -206,8 +266,39 @@ impl HardwareEncoder {
                     if let Ok(codec) = mft.cast::<ICodecAPI>() {
                         let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                         let _ = codec.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
-                        let _ = codec
-                            .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
+                        if let Some(q) = quality {
+                            // Drivers may accept unsupported settings without applying them.
+                            // Report actual readback separately from the requested preset.
+                            let set = |id: &GUID, value: u32| -> String {
+                                if codec.SetValue(id, &VARIANT::from(value)).is_err() {
+                                    return "unsupported".into();
+                                }
+                                codec
+                                    .GetValue(id)
+                                    .ok()
+                                    .and_then(|v| u32::try_from(&v).ok())
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "unverified".into())
+                            };
+                            let mode = set(
+                                &CODECAPI_AVEncCommonRateControlMode,
+                                eAVEncCommonRateControlMode_CBR.0 as u32,
+                            );
+                            let speed = set(&CODECAPI_AVEncCommonQualityVsSpeed, q.min(100));
+                            // Media Foundation specifies H.264 HRD in bytes. Do not
+                            // guess the units of vendor-specific HEVC/AV1 transforms.
+                            let buffer = if subtype == MFVideoFormat_H264 {
+                                set(&CODECAPI_AVEncCommonBufferSize, bitrate.div_ceil(fps * 4))
+                            } else {
+                                "auto".into()
+                            };
+                            name.push_str(&format!(" · quality={speed} rc={mode} hrd={buffer}"));
+                        } else {
+                            let _ = codec.SetValue(
+                                &CODECAPI_AVEncCommonQualityVsSpeed,
+                                &VARIANT::from(0u32),
+                            );
+                        }
                         let _ = codec
                             .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                     }
@@ -219,7 +310,7 @@ impl HardwareEncoder {
                     mft.SetOutputType(output_id[0], &output, 0)
                         .context("Set encoded video output type")?;
                     mft.SetInputType(input_id[0], &input, 0)
-                        .context("Set NV12 input type")?;
+                        .context("Set video input type")?;
                     let events = mft.cast::<IMFMediaEventGenerator>()?;
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -280,7 +371,10 @@ impl HardwareEncoder {
     /// Transfer an NV12 surface to the MFT. Its contents must stay immutable
     /// while the asynchronous encoder retains the sample.
     pub fn submit(&mut self, surface: ID3D11Texture2D, time_100ns: i64) -> Result<()> {
-        ensure!(self.needs_input(), "HEVC encoder has not requested input");
+        ensure!(
+            self.needs_input(),
+            "Hardware encoder has not requested input"
+        );
         unsafe {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&MFCreateDXGISurfaceBuffer(

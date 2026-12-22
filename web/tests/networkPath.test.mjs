@@ -30,6 +30,22 @@ test('selected transport and room mode are independent',()=>{
   assert.equal(routeSummary([]),'waiting');
 });
 
+test('report selected TURN transport without leaking the server URL or guessing a port',()=>{
+  const relay={...a,candidateType:'relay'};
+  const url='turns:media.example.org:443?transport=tcp';
+  for(const [extra,label] of [
+    [{relayProtocol:'tls',url},'TURN/TLS 443'],[{url},'TURN/TLS 443'],
+    [{relayProtocol:'tls'},'TURN/TLS'],[{url:'turns:media.example.org:5349'},'TURN/TLS'],
+    [{relayProtocol:'udp'},'TURN/UDP'],[{relayProtocol:'tcp'},'TURN/TCP'],[{},'TURN']
+  ]){
+    const result=classifyPair({...relay,...extra},b);
+    assert.equal(result.kind,'relay');
+    assert.equal(result.protocol,label);
+    assert.doesNotMatch(JSON.stringify(result),/example|192\.168/);
+  }
+  assert.equal(classifyPair(a,{...relay,url}).protocol,'UDP');
+});
+
 test('renomination replaces paths and counters without exposing addresses',()=>{
   const s=new NetworkSampler();
   const sample=(id,t)=>{
@@ -65,4 +81,38 @@ test('loss uses fresh per-peer RTP deltas and ignores tiny samples',()=>{
   assert.equal(sampler.links.b.loss,0);
   send(2,4100);
   assert.equal(sampler.links.a.loss,undefined);
+});
+
+test('shared exit uses the selected SFU transport, handles hairpin NAT and discards IPs',()=>{
+  const s=new NetworkSampler();
+  const sample=(local,remote,mapping='11.22.33.44')=>{
+    const report=new Map([
+      ['l',local],['r',remote],['p',{type:'candidate-pair',id:'p',state:'succeeded',nominated:true,
+        localCandidateId:'l',remoteCandidateId:'r'}],
+    ]);
+    const stats=s.sample(new Map([['publish',report],['direct:test',new Map([
+      ['c',{type:'local-candidate',candidateType:'srflx',address:mapping}]
+    ])]]),0);
+    assert(!JSON.stringify([stats,s.server,s.links]).includes(mapping));
+    return stats.sharedExit;
+  };
+  assert.equal(sample(a,b),true);
+  assert.equal(sample(a,host('11.22.33.44')),true);
+  assert.equal(sample(a,host('11.22.33.44'),'11.22.33.45'),false);
+  assert.equal(sample({...a,candidateType:'relay'},host('11.22.33.44')),undefined);
+  assert.equal(s.sample(new Map(),0).sharedExit,undefined);
+});
+
+test('IPv6 common prefixes match only the same /64 and never expose candidate values',()=>{
+ const sampler=new NetworkSampler();
+ function sample(remote){
+   const report=new Map([
+     ['l',{...host('2408:abcd:3::a'),type:'local-candidate'}],
+     ['r',host(remote)],['p',{type:'candidate-pair',id:'p',state:'succeeded',nominated:true,
+       localCandidateId:'l',remoteCandidateId:'r'}]]);
+   return sampler.sample(new Map([['publish',report]]),0);
+ }
+ assert.equal(sample('2408:abcd:3:0000::b').sharedExit,true);
+ assert.equal(sample('2408:abcd:3:1::b').sharedExit,false);
+ assert(!JSON.stringify(sampler.server).includes('abcd'));
 });

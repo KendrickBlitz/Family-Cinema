@@ -113,3 +113,16 @@ test('isolated lost pictures need four hits in a short window to switch routes',
     tick(66);
   }
 });
+
+test('handover sends only recent original fragments, once, to existing viewers',t=>{
+  const tick=clock(t),cache=new ScreenHistory(),out=[];
+  for(let i=0;i<8;i++){cache.remember(8,i,16000,[new Uint8Array([i])],new Set(['B']));tick(16)}
+  const send=p=>!!out.push(p[0]);
+  cache.rescue(7,'B',send);
+  cache.rescue(8,'C',send);
+  assert.deepEqual(out,[]);
+  cache.rescue(8,'B',send);cache.rescue(8,'B',send);
+  assert.deepEqual(out,[3,4,5,6,7]);
+  tick(1500);cache.rescue(8,'B',send);
+  assert.equal(out.length,5);
+});

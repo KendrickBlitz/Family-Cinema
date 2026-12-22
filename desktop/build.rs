@@ -1,6 +1,36 @@
 fn main() {
+    println!("cargo:rerun-if-changed=rtx/driver-probe.cpp");
+    println!("cargo:rerun-if-changed=texture-io.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("rtx/driver-probe.cpp")
+        .define("SYNCSTAGE_BUILTIN", "1")
+        .flag_if_supported("/std:c++17")
+        .flag_if_supported("/EHsc")
+        .compile("driver_video");
+    println!("cargo:rustc-link-lib=dxgi");
+    println!("cargo:rustc-link-lib=d3dcompiler");
+    println!("cargo:rerun-if-changed=src/hevc/av1_p010.cpp");
+    println!("cargo:rerun-if-changed=third_party/nvcodec/nvEncodeAPI.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("src/hevc/av1_p010.cpp")
+        .flag_if_supported("/std:c++17")
+        .compile("av1_p010");
+    println!("cargo:rerun-if-changed=src/webview/hdr_decode.cpp");
+    println!("cargo:rerun-if-changed=src/webview/p010_share.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("src/webview/hdr_decode.cpp")
+        .flag_if_supported("/std:c++17")
+        .compile("hdr_decode");
+    for library in ["mfplat", "mfuuid", "ole32", "strmiids", "d3d11"] {
+        println!("cargo:rustc-link-lib={library}");
+    }
     compile_hdr_shader("vertex", "vs_4_0");
     compile_hdr_shader("pixel", "ps_4_0");
+    compile_hdr_shader("pq_y", "ps_5_0");
+    compile_hdr_shader("pq_uv", "ps_5_0");
     println!("cargo:rerun-if-changed=resources/desktop-hdr.hlsl");
     println!("cargo:rerun-if-changed=resources/app.manifest");
     println!("cargo:rerun-if-changed=resources/app.ico");

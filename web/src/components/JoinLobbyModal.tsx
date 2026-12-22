@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {preferredCut} from '../utils/avatarPreferences';
+import {getMotion,listenMotion} from '../utils/animationSettings';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import {
   ArrowRight, ChevronDown, Cloud, Dices, DoorOpen, Film, Home, Loader2, Lock,
-  Mic, Plus, RefreshCw, Settings2, Wifi,
+  Plus, RefreshCw, Settings2, Wifi,
 } from 'lucide-react';
 import { LobbyConnectionDetails, LobbyDeployGuide } from './LobbyConnectionDetails';
 import { RoomLabEntry, coordinator } from './RoomLabEntry';
 import { LobbyAsciiWordmark } from './LobbyAsciiWordmark';
-import { LobbySettings, savedAvatarColor } from './LobbySettings';
 import { FavoriteTeamPullCord, LobbyTeamBackdrop } from './LobbyTeamTheme';
 import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 import type { AuthSessionBundle, FanAvatar } from '../types';
@@ -22,12 +23,11 @@ interface JoinLobbyModalProps {
   onAuthenticated: (bundle: AuthSessionBundle) => void;
   favoriteTeam?: FavoriteTeam;
   onOpenTeam: () => void;
-  onOpenVoice: () => void;
   appVersion?: string;
   update?: UpdateButtonProps;
   entryPhase?: RoomEntryPhase;
-  roomEntryAnimation: boolean;
-  onRoomEntryAnimationChange: (enabled: boolean) => void;
+  avatar: FanAvatar;
+  onOpenSettings: () => void;
 }
 
 type EndpointSlot = 'lan' | 'home_wan' | 'cloud';
@@ -98,9 +98,10 @@ function ConnectionChoices({ slot, onChange, title }: {
 }
 
 export function JoinLobbyModal({
-  onAuthenticated, favoriteTeam, onOpenTeam, onOpenVoice, appVersion, update, entryPhase = 'idle',
-  roomEntryAnimation, onRoomEntryAnimationChange,
+  onAuthenticated, favoriteTeam, onOpenTeam, appVersion, update, entryPhase = 'idle',
+  avatar, onOpenSettings,
 }: JoinLobbyModalProps) {
+  const {lobby}=useSyncExternalStore(listenMotion,getMotion);
   const desktop = window.syncstageDesktop;
   const desktopMode = Boolean(desktop?.startLocalServer);
   const openFirewallPorts = desktop?.openFirewallPorts;
@@ -120,12 +121,6 @@ export function JoinLobbyModal({
   const [passphrase, setPassphrase] = useState(() => lab ? '' : initialPassphrase());
   const [keyFingerprint, setKeyFingerprint] = useState('');
   const [secretOpen, setSecretOpen] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [avatar, setAvatar] = useState<FanAvatar>(() => ({
-    jacketColor: savedAvatarColor('jacketColor'), hairStyle: 0, accessory: 'none',
-    glowstickColor: savedAvatarColor('glowstickColor'), badgeText: '',
-  }));
-
   const [healthTick, setHealthTick] = useState(0);
   const [health, setHealth] = useState<{ url: string; tick: number; data?: Health } | null>(null);
   const [localServer, setLocalServer] = useState<LocalServerStatus | null>(null);
@@ -252,7 +247,7 @@ export function JoinLobbyModal({
   }
 
   function casualAvatar(nick: string): FanAvatar {
-    return { ...avatar, badgeText: avatar.badgeText.trim() || nick.slice(0, 8) };
+    return { ...avatar, hairStyle:preferredCut(nick), badgeText: avatar.badgeText.trim() || nick.slice(0, 8) };
   }
 
   async function authenticateHost(url: string, password: string, nick: string) {
@@ -436,7 +431,6 @@ export function JoinLobbyModal({
   }
 
   const openSecret = requiresPassphrase || secretOpen;
-  const openSettings = () => setShowSettings(true);
   const hostNeedsPassword = task === 'host' && (!localCreate || (slot === 'lan' && localServer?.external));
   const submitLabel = task === 'guest' ? '请求加入' : localCreate ? '创建并进入房间' : '以房主身份进入';
 
@@ -445,18 +439,18 @@ export function JoinLobbyModal({
 
   return (
     <div
-      className="lobby-home"
+      className="lobby-home" data-background-motion={lobby}
       data-themed={Boolean(favoriteTeam)}
       data-entry-exiting={entryExiting}
       data-entry-diving={entryDiving}
     >
       <LobbyTeamBackdrop team={favoriteTeam} />
-      {!favoriteTeam && <LobbyAsciiWordmark anchor={wordmarkAnchor} />}
+      <LobbyAsciiWordmark anchor={wordmarkAnchor} animated={lobby} accent={favoriteTeam?.jacketColor} logoUrl={favoriteTeam?.logoUrl} hue={favoriteTeam?.accentColor} />
       <header className="lobby-header">
         <span className="lobby-brand"><Film size={20} aria-hidden="true" /><span>SyncStage 3D</span></span>
         <div className="lobby-header__actions">
           {update?.version && <span className="lobby-update-notice"><UpdateButton {...update} /></span>}
-          <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={openSettings}>
+          <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={onOpenSettings}>
             <Settings2 size={17} aria-hidden="true" /><span>设置</span>
           </button>
           <FavoriteTeamPullCord team={favoriteTeam} onOpen={onOpenTeam} />
@@ -633,29 +627,12 @@ export function JoinLobbyModal({
               onClick={()=>setLab(true)}>返回首页</button>}
           </section>
 
-          <aside className={`lobby-screen${favoriteTeam ? '' : ' lobby-screen--wordmark'}`}>
-            {favoriteTeam ? (
-              <div className="lobby-screen__art" aria-hidden="true">
-                <div className="lobby-screen__beam" />
-                <div className="lobby-screen__frame"><Film size={38} strokeWidth={1.15} /></div>
-                <div className="lobby-screen__seats"><i /><i /><i /><i /><i /></div>
-              </div>
-            ) : <div className="lobby-screen__wordmark" data-wordmark-anchor="true" ref={wordmarkAnchor} aria-hidden="true" />}
-            <button type="button" className="lobby-screen__voice" aria-label="打开麦克风和语音设置" aria-haspopup="dialog" onClick={onOpenVoice}>
-              <span className="lobby-screen__voice-icon"><Mic size={19} /></span>
-              <span><strong>语音设置</strong><small>选择麦克风，调整语音</small></span>
-              <ArrowRight size={17} />
-            </button>
+          <aside className="lobby-screen lobby-screen--wordmark">
+            <div className="lobby-screen__wordmark" data-wordmark-anchor="true" ref={wordmarkAnchor} aria-hidden="true" />
           </aside>
         </div>
       </main>
       {appVersion && <span aria-label={'当前版本 ' + appVersion} className="lobby-version">v{appVersion}</span>}
-      {showSettings && <LobbySettings avatar={avatar} team={favoriteTeam} appVersion={appVersion} update={update}
-        roomEntryAnimation={roomEntryAnimation} onRoomEntryAnimationChange={onRoomEntryAnimationChange}
-        onClose={() => setShowSettings(false)} onSelectTeam={onOpenTeam} onAvatar={(field, color) => {
-          setAvatar(previous => ({ ...previous, [field]: color }));
-          try { localStorage.setItem('syncstage_lobby_' + field, color); } catch {}
-        }} />}
     </div>
   );
 }

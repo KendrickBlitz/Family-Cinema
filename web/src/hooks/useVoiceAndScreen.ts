@@ -2,9 +2,12 @@ import { gatherWindow } from './useNetworkProfile';
 import { useScreenWatching } from './useScreenWatching';
 import { ScreenAudience, type AudienceState } from '../utils/screenAudience';
 import { cinemaUploads } from '../utils/cinemaVideoTexture';
-import { NetworkSampler, estimateBudget, routeNames, type RoomNetwork } from '../utils/roomNetwork';
+import { TurnScreenRecovery, withTurnScreenStart } from '../utils/turnScreenRecovery';
+import { UploadWindow } from '../utils/smartCodec';
+import { NetworkSampler, estimateBudget, usableUpload, routeNames, type ExitChoice, type RoomNetwork } from '../utils/roomNetwork';
+import { MediaRecovery, RoomSignal, renewMedia } from '../utils/mediaRecovery';
 import { PairMedia, pairMedia, publishMedia, unpublishMedia, type MediaPath, type MemberPaths } from '../utils/pairMedia';
-import { receiveScreen, type DecodedScreen } from '../utils/webcodecsScreen';
+import { efficientReceiveMask, avcReceiveTier, receiveScreen, type DecodedScreen } from '../utils/webcodecsScreen';
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
   ExternalE2EEKeyProvider,
@@ -162,14 +165,15 @@ export function useVoiceAndScreen({
 
   const [routeLabels,setRouteLabels]=useState<Record<string,string>>({});
   const sampleNetwork = useMemo(()=>{
+    let windowed=new UploadWindow();
     let lastRoom:Room|undefined;
     let sampler = new NetworkSampler();
-    let budget=12;
-    return async ():Promise<RoomNetwork>=>{
+    let budget=0;
+    return async (probe?:number,exit?:ExitChoice):Promise<RoomNetwork>=>{
       const room=roomRef.current;
       const pair=room && pairMedia(room);
       if(!room) return {};
-      if(lastRoom!==room){lastRoom=room;sampler=new NetworkSampler();budget=12}
+      if(lastRoom!==room){lastRoom=room;sampler=new NetworkSampler();budget=0;windowed=new UploadWindow()}
       const reports=pair ? await pair.connectionStats() : new Map<string,RTCStatsReport>();
       if(!pair){
         const manager=room.engine?.pcManager;
@@ -180,26 +184,41 @@ export function useVoiceAndScreen({
       }
       if(room!==roomRef.current)return {};
       const stats={...sampler.sample(reports,cinemaUploads),links:sampler.links,
-        server:sampler.server,video:pair?.topology(),recovery:pair?.recovery()};
+        server:sampler.server,video:pair?.topology(),viewers:pair?.watchSummary(),recovery:pair?.recovery()};
       if(pair){
         pair.observeRoutes(stats.links,stats.server?.rtt);
         const labels=Object.fromEntries(Object.entries(stats.links).map(([id,link])=>[id,routeNames[link.kind]]));
         setRouteLabels(before=>Object.keys(before).length===Object.keys(labels).length &&
           Object.keys(labels).every(id=>before[id]===labels[id]) ? before : labels);
       }
-      if(!pair || treeRole!=='auto' || !preferDirect) return stats;
-      budget=treeBudget || estimateBudget(budget,stats);
+      if(!pair?.tree || !preferDirect)return stats;
+      stats.sharedExit=exit?.shared??stats.sharedExit;
+      const measured={...stats,probe,uplink:exit?.uplink};
+      const estimate=usableUpload(measured,pair.rate?.compressed);
+      const startupBudget=pair.playout && adaptiveRate ? windowed.sample(performance.now(),estimate,
+        JSON.stringify([stats.sharedExit,exit?.uplink,Object.values(stats.links).map(link=>link.kind).sort()])) : estimate;
+      // During streaming VideoTree already confirms three consecutive
+      // capacity increases. Do not apply a second ramp to those samples.
+      const sourceBudget=pair.tree.currentStream===undefined?startupBudget:estimate;
+      pair.updateDistribution(sourceBudget,stats.links,stats.server?.rtt,stats.sharedExit,stats.loss,stats.rtt);
+      if(treeRole!=='auto')return {...stats,sourceBudget};
+      budget=treeBudget ? Math.min(treeBudget,sourceBudget??treeBudget) : estimateBudget(budget,measured);
       pair.tree?.setBudget(budget);
-      return {...stats,budget,automatic:!treeBudget};
+      return {...stats,budget,sourceBudget,automatic:!treeBudget};
     };
-  },[treeRole,treeBudget,preferDirect,livekitToken]);
+  },[treeRole,treeBudget,preferDirect,livekitToken,adaptiveRate]);
   const [treeStatus,setTreeStatus] = useState('');
   const [memberPaths,setMemberPaths] = useState<MemberPaths>({});
   const [mediaPath,setMediaPath] = useState<MediaPath>('relay');
   const [connected, setConnected] = useState(false);
   const [connectionError, setConnectionError] = useState('');
   const [connectionAttempt, setConnectionAttempt] = useState(0);
-  const retryConnection = () => setConnectionAttempt((attempt) => attempt + 1);
+  const recoveryRef=useRef<MediaRecovery>();
+  const smartSocket = preferDirect===undefined ? null : socket;
+  const retryConnection = () => {
+    if(recoveryRef.current)recoveryRef.current.retry();
+    else setConnectionAttempt((attempt) => attempt + 1);
+  };
   const voiceInput = useVoiceInput(roomRef, connected);
   const currentVoice = useRef(voiceInput);
   currentVoice.current = voiceInput;
@@ -249,6 +268,17 @@ export function useVoiceAndScreen({
   modeRef.current = watching.mode;
   const localPreviewSuspended = watching.previewPaused;
   const [shareEpoch, setShareEpoch] = useState(0);
+  useEffect(()=>{
+    if(!smartSocket || !isScreenSharing)return;
+    // Socket loss clears the server's screen owner, even when WebRTC stayed up.
+    // Resume only a capture which is still running. Never reopen the picker.
+    const resume=()=>{
+      if(nativeShareRef.current||publishedScreenVideoTrackRef.current?.readyState==='live')
+        smartSocket.emit('screenshare:resume');
+    };
+    smartSocket.on('connect',resume);
+    return ()=>{smartSocket.off('connect',resume)};
+  },[smartSocket,isScreenSharing]);
   useEffect(() => {
     syncWatch.current?.();
     audienceRef.current?.publish(isScreenSharing, watching.standby);
@@ -291,6 +321,9 @@ export function useVoiceAndScreen({
     limitation?: string;
     encoder?: string;
     encodeMs?: number;
+    captureFps?: number;
+    sendDelayMs?: number;
+    bweBps?: number;
     targetBps?: number;
     encodedBps?: number;
     rateRejected?: boolean;
@@ -393,7 +426,7 @@ export function useVoiceAndScreen({
 
   const cleanupScreenMixer = useCallback(() => {
     if (statsTimerRef.current) {
-      window.clearInterval(statsTimerRef.current);
+      window.clearTimeout(statsTimerRef.current);
       statsTimerRef.current = null;
     }
     window.syncstageDesktop?.stopWasapiCapture?.().catch(() => {});
@@ -518,7 +551,7 @@ export function useVoiceAndScreen({
   }, [screenAudioVolume, autoDucking, audibleSpeaker]);
 
   useEffect(() => {
-    if (!livekitUrl || !livekitToken) return;
+    if (!livekitUrl || !livekitToken || (preferDirect!==undefined && !smartSocket)) return;
     setConnectionError('');
 
     let cancelled = false;
@@ -542,6 +575,11 @@ export function useVoiceAndScreen({
     const room = new Room({
       // 禁用 adaptiveStream 与 dynacast：3D 银幕通过离屏 <video> 喂给 WebGL VideoTexture 且投屏为单层无 simulcast，
       // 避免 LiveKit 误判不可见或瞬时暂停推送导致静止帧
+      ...(smartSocket ? {
+        stopLocalTrackOnUnpublish:false,
+        reconnectPolicy:{nextRetryDelayInMs:({retryCount}:{retryCount:number})=>
+          retryCount<4 ? [150,500,1200,2400][retryCount]+Math.floor(Math.random()*250) : null},
+      } : {}),
       adaptiveStream: false,
       dynacast: false,
       ...(keyProvider && e2eeWorker
@@ -563,11 +601,21 @@ export function useVoiceAndScreen({
     let directScreen: MediaStream | null = null;
     let directOwner = '';
     const activeScreenAudio=new Map<string,MediaStreamTrack>();
-    const pair = preferDirect !== undefined && e2eePassphrase ? new PairMedia(room,e2eePassphrase,new URL(livekitUrl).hostname,{
+    let relayUp=false;
+    let recovery:MediaRecovery|undefined;
+    let direct=false;
+    const pair:PairMedia|undefined = preferDirect !== undefined && e2eePassphrase ? new PairMedia(room,e2eePassphrase,new URL(livekitUrl).hostname,{
       gatherMs:()=>gatherWindow(new URL(livekitUrl).hostname),
       syncPlayout, delayScreen:(id,ms)=>cinemaEngineRef.current?.delayScreen('screen_'+id,ms),
       treeRole, treeBudget, treeStatus:setTreeStatus,
-      path:(value,paths)=>{ setMediaPath(value); setMemberPaths(paths); },
+      path:(value,paths)=>{
+        if(cancelled)return;
+        setMediaPath(value); setMemberPaths(paths);
+        direct=Object.values(paths).includes('direct');
+        setConnected(relayUp||direct);
+        if(direct)setConnectionError('');
+        setMediaParticipants([...new Set([...room.remoteParticipants.keys(),...Object.keys(paths).filter(id=>paths[id]==='direct')])]);
+      },
       speakers:speakersChanged,
       localSpeaking:()=>currentVoice.current.micEnabled && (currentVoice.current.graph?.outputLevel() ?? -90)>-40,
       error:setScreenNotice,
@@ -609,9 +657,15 @@ export function useVoiceAndScreen({
         }
       },
     },preferDirect) : undefined;
+    if(pair && preferDirect)void Promise.all([avcReceiveTier(),efficientReceiveMask()]).then(([tier,mask])=>{
+      if(cancelled)return;
+      pair.setAvcTier(tier);
+      pair.setEfficientMask(mask);
+    });
     if (!pair) { setMediaPath('relay'); setMemberPaths({}); }
     const audience = new ScreenAudience(room, setAudience);
     if (pair) audience.onInterest = (peer, video, audio) => pair.setInterest(peer, video, audio);
+    if(pair)pair.onDirect=viewers=>audience.setDirect(viewers);
     audienceRef.current = audience;
     const stopReceiving = receiveScreen(room, e2eePassphrase, () => sharerRef.current ?? null,
       surface => { if (!nativeShareRef.current) decodedScreenRef.current = surface; }, setScreenNotice);
@@ -681,7 +735,7 @@ export function useVoiceAndScreen({
     };
     room.on(RoomEvent.TrackPublished, applyScreenPolicy);
     const reportMediaParticipants = () => {
-      if (!cancelled) setMediaParticipants([...room.remoteParticipants.keys()]);
+      if (!cancelled) setMediaParticipants([...new Set([...room.remoteParticipants.keys(),...(pair?.directIds()??[])])]);
     };
     room.on(RoomEvent.ParticipantConnected, reportMediaParticipants);
     room.on(RoomEvent.ParticipantDisconnected, reportMediaParticipants);
@@ -701,24 +755,36 @@ export function useVoiceAndScreen({
 
     room.on(RoomEvent.Connected, () => {
       if (cancelled) return;
+      relayUp=true;
+      recovery?.success();
       setConnected(true);
       setConnectionError('');
       restoreSubscriptions();
     });
     room.on(RoomEvent.Reconnecting, () => {
       if (cancelled) return;
-      setConnected(false);
+      relayUp=false;
+      setConnected(direct);
       setConnectionError('');
-      suspendVoiceInput();
+      if(!direct)suspendVoiceInput();
     });
     room.on(RoomEvent.Reconnected, () => {
       if (cancelled) return;
+      relayUp=true;
+      recovery?.success();
       setConnected(true);
       setConnectionError('');
       restoreSubscriptions();
     });
     room.on(RoomEvent.Disconnected, () => {
       if (cancelled) return;
+      relayUp=false;
+      if(recovery){
+        setConnected(direct);
+        if(!direct)setConnectionError('中继暂时断开，正在自动恢复');
+        recovery.lost();
+        return;
+      }
       void closeNativeShare();
       setConnected(false);
       setConnectionError('实时音视频连接已断开');
@@ -788,6 +854,7 @@ export function useVoiceAndScreen({
     });
 
     room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
+      if (cancelled || pair) return; // Only the SFU leg may have stopped.
       if (pub.source === Track.Source.ScreenShare) {
         // 仅当不是切屏替换（已无新轨道）时才通知全房结束投屏
         if (!publishedScreenVideoTrackRef.current) {
@@ -808,7 +875,24 @@ export function useVoiceAndScreen({
         } else {
           setE2eeMediaActive(false);
         }
-        if (!cancelled) {
+        if (cancelled)return;
+        if (pair && smartSocket) {
+          if(preferDirect && myUserId)pair.useSignal(new RoomSignal(smartSocket,myUserId,pair.refresh,pair.inbound));
+          let credential={url:livekitUrl,token:livekitToken};
+          recovery=new MediaRecovery(async retry=>{
+            if(retry)credential=await renewMedia(smartSocket,credential.url,credential.token);
+            if(cancelled || room.state!=='disconnected')return;
+            await room.connect(credential.url,credential.token,{
+              autoSubscribe:false,peerConnectionTimeout:8500,websocketTimeout:6500,maxRetries:1,
+            });
+          },()=>cancelled||relayUp||room.state==='reconnecting'||room.state==='connected',
+          err=>{
+            if(!direct)setConnectionError(/pc connection/i.test(String(err))?
+              '信令已连接，正在重试媒体通道':'中继未连接，正在自动重试');
+          });
+          recoveryRef.current=recovery;
+          await recovery.run();
+        } else {
           await room.connect(livekitUrl, livekitToken, { autoSubscribe: !pair });
         }
       } catch (err) {
@@ -826,11 +910,14 @@ export function useVoiceAndScreen({
 
     return () => {
       cancelled = true;
+      recovery?.dispose();
+      recoveryRef.current=undefined;
       resetVoiceInput();
       setConnected(false);
       setMediaParticipants([]);
       room.off(RoomEvent.TrackPublished, applyScreenPolicy);
       syncWatch.current = undefined;
+      if(pair)pair.onDirect=undefined;
       audience?.dispose();
       audienceRef.current = undefined;
       pair?.dispose();
@@ -871,6 +958,7 @@ export function useVoiceAndScreen({
     livekitUrl,
     livekitToken,
     connectionAttempt,
+    smartSocket, myUserId,
     preferDirect,
     treeRole, treeBudget, syncPlayout,
     e2eePassphrase,
@@ -885,6 +973,24 @@ export function useVoiceAndScreen({
     suspendVoiceInput,
     screenVideoRef,
   ]);
+
+  // A peer joining during a share measures only after playback ends. Never
+  // contend with the active receiver or restart voice just to run this probe.
+  useEffect(()=>{
+    const room=roomRef.current;
+    const pair=room && pairMedia(room);
+    if(!connected || !adaptiveRate || !pair?.tree || !pair.playout)return;
+    let cancelled=false;
+    const stale=()=>cancelled || roomRef.current!==room;
+    const busy=()=>stale() || !!sharerRef.current || !!nativeShareRef.current || isScreenSharing;
+    void import('../utils/decoderProbe').then(m=>busy()?m.cachedDecoders():m.verifyDecoders(busy))
+      .then(async t=>{
+        if(!t||stale()||t.includes(0))return;
+        const mask=await efficientReceiveMask();
+        if(!stale()){pair.setEfficientMask(mask);pair.setDecodeTimings(t)}
+      }).catch(()=>{});
+    return ()=>{cancelled=true};
+  },[connected,adaptiveRate,screenSharerIdentity,isScreenSharing,livekitToken,connectionAttempt]);
 
   /**
    * OBS 风格高级投屏：支持指定屏幕/窗口采集、分辨率/FPS/码率/内容提示、推流前独立音量增益+防爆音限幅+实时电平表
@@ -937,12 +1043,48 @@ export function useVoiceAndScreen({
         let videoTrack: MediaStreamTrack | undefined;
         let senderForVideo: (()=>RTCRtpSender | undefined) | undefined;
         let usingNative = false;
-        if ((codecPlan.primary === 'h265' || codecPlan.primary === 'av1') && codecCaps[codecPlan.primary].nativeEncode && config.sourceId && window.syncstageDesktop?.startEncodedCapture) {
+        const router=pairMedia(room);
+        const desktop=window.syncstageDesktop;
+        const automatic=config.videoCodec==='auto' && adaptiveRate && preferDirect && e2eeOn &&
+          router?.tree && router.playout && config.sourceId && desktop?.startEncodedCapture && desktop.setCaptureBitrate;
+        let plan:ReturnType<PairMedia['smartPlan']>;
+        let reselect:((current:import('../utils/smartCodec').NativeCodec)=>typeof plan)|undefined;
+        if(automatic && config.sourceId){
+          const report=await desktop?.probeHardwareCodecs?.({verify:true,sourceId:config.sourceId,...targetRes,fps:config.fps})
+            .catch(()=>undefined);
+          if(roomRef.current!==room)return {ok:false,error:'房间已切换，请重新选择投屏。'};
+          if(report){
+            const select=(current?:import('../utils/smartCodec').NativeCodec)=>router?.smartPlan(
+            membersRef.current.filter(m=>m.userId!==myUserIdRef.current).map(m=>m.userId),
+            {...report,h264:codecCaps.h264.webcodecsDecode?report.h264:null,
+              hevc:codecCaps.h265.webcodecsDecode?report.hevc:null,
+              av1:codecCaps.av1.webcodecsDecode?report.av1:null},{height:targetRes.height,fps:config.fps,motion:config.contentHint==='motion',
+              preferQuality:!!config.lowUplink,limit:targetBitrate},current);
+            plan=select();
+            if(plan)reselect=select;
+          }
+        }
+        const compressed=plan?.codec;
+        if(automatic || config.lowUplink){
+          codecPlan.primary=compressed??'h264';
+          codecPlan.backup='vp8';
+          codecPlan.fallbackNotice=plan ? (config.lowUplink?'低上行':'自动优选')+' · '+plan.codec.toUpperCase()
+            +' 单次硬编 · '+(plan.constrained?'优先节省带宽':'优先流畅')
+            : '未确认全员支持智能编码，已使用普通 H.264。';
+        }
+        const requestedAvc = compressed==='h264' || config.h264Relay && config.videoCodec==='h264';
+        const nativeAvc = requestedAvc && preferDirect && e2eeOn && (compressed || codecCaps.h264.nativeEncode) &&
+          !!config.sourceId && !!window.syncstageDesktop?.startEncodedCapture &&
+          pairMedia(room)?.canSendAvc(targetRes.height,membersRef.current
+            .filter(m=>m.userId!==myUserIdRef.current).map(m=>m.userId));
+        if(requestedAvc && !nativeAvc)codecPlan.fallbackNotice='硬件或部分成员未确认支持转发，已使用普通 H.264。';
+        if ((codecPlan.primary === 'h265' || codecPlan.primary === 'av1' || (codecPlan.primary==='h264' && nativeAvc)) && (compressed || codecCaps[codecPlan.primary].nativeEncode) && config.sourceId && window.syncstageDesktop?.startEncodedCapture) {
           await releaseCurrentLocalScreenTracks();
           replacedOldTracks = true;
           const share = publishNativeScreen({
             // Only experimental sessions set this preference (including explicit relay).
-            reliableRelay: preferDirect !== undefined, adaptiveRate,
+            reliableRelay: preferDirect !== undefined, adaptiveRate, lowUplink:!!compressed,reselect,
+            adaptiveVideo:!!compressed,preferDetail:config.contentHint==='detail',
             room, codec: codecPlan.primary, audience: audienceRef.current,
             passphrase: e2eePassphrase, sourceId: config.sourceId, ...targetRes,
             fps: config.fps, bitrate: targetBitrate,
@@ -957,6 +1099,7 @@ export function useVoiceAndScreen({
           try {
             await share.ready;
             usingNative = true;
+            if(nativeAvc && !compressed)codecPlan.fallbackNotice='H.264 单次硬编已启用，分发路径随带宽和协助者调整。';
           } catch (error) {
             if (nativeShareRef.current !== share || roomRef.current !== room) return { ok: false, error: 'Screen share closed' };
             await closeNativeShare();
@@ -1014,7 +1157,8 @@ export function useVoiceAndScreen({
           publishedScreenVideoTrackRef.current = videoTrack;
           // 三层兼容保障：按本机 GPU 探测结果选定主编码器（H.264 / H.265 / AV1 / VP9），并附带 backupCodec（H.264/VP8）按需双轨回退防老设备黑屏
           if (pairMedia(room)) setLocalPreview(directPreview(videoTrack));
-          senderForVideo = await publishMedia(room,videoTrack, {
+          const track = videoTrack;
+          const publish = () => publishMedia(room,track, {
             source: Track.Source.ScreenShare,
             simulcast: false,
             videoCodec: codecPlan.primary,
@@ -1032,6 +1176,10 @@ export function useVoiceAndScreen({
             degradationPreference:
               config.contentHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate',
           });
+          senderForVideo = adaptiveRate && preferDirect !== undefined && codecPlan.primary==='h264' &&
+            targetRes.height>=1080 && config.fps>=30
+            ? await withTurnScreenStart(room.engine?.pcManager,track,targetBitrate,publish)
+            : await publish();
         }
 
         // OBS 风格推流前音频混音管线：支持 Windows 原生 WASAPI 窗口独占/排除本软件零回环采音，以及标准桌面采音
@@ -1157,14 +1305,25 @@ export function useVoiceAndScreen({
 
         // 每 2 秒读取真实 WebRTC 出站编码帧率与实际协商编码格式（H265/AV1/H264/VP9/VP8）
         let previousEncode: { ssrc: number; codecId: string; frames: number; seconds: number } | undefined;
-        if (senderForVideo) statsTimerRef.current = window.setInterval(async () => {
+        const turnRecovery = senderForVideo && adaptiveRate && preferDirect !== undefined && config.contentHint==='detail' &&
+          targetRes.height>=1080 && config.fps>=30 ? new TurnScreenRecovery(targetBitrate) : undefined;
+        // Reuse the screen timer. Only the first few seconds can need faster
+        // samples, and stop early as soon as a healthy or non-TURN sender is seen.
+        let fastSamples = turnRecovery ? 4 : 0;
+        const readScreenStats = async () => {
           try {
             const sender = senderForVideo?.();
             if (!sender) return;
             const stats = await sender.getStats();
             if (publishedScreenVideoTrackRef.current !== videoTrack) return;
+            let retrySoon = false;
             stats.forEach((report) => {
               if (report.type === 'outbound-rtp' && report.kind === 'video') {
+                const relay = turnRecovery && sender===room.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track?.sender
+                  ? turnRecovery : undefined;
+                void relay?.observe(sender,stats,report).catch(()=>{});
+                const health = relay?.telemetry;
+                retrySoon ||= !!health && (health.targetBps??0)<2_400_000;
                 const liveFps = Math.round(Number(report.framesPerSecond || 0));
                 const liveW = Number(report.frameWidth || 0);
                 const liveH = Number(report.frameHeight || 0);
@@ -1198,14 +1357,32 @@ export function useVoiceAndScreen({
                           limitation: report.qualityLimitationReason,
                           encoder: report.encoderImplementation,
                           encodeMs,
+                          targetBps: health?.targetBps,
+                          encodedBps: health?.encodedBps,
+                          sendDelayMs: health?.sendDelayMs,
+                          bweBps: health?.bweBps,
                         }
                       : prev
                   );
                 }
               }
             });
-          } catch {}
-        }, 2000);
+            if (!retrySoon) fastSamples = 0;
+          } catch {
+            fastSamples = 0;
+          }
+        };
+        if (senderForVideo) {
+          const schedule = () => {
+            const timer = window.setTimeout(async () => {
+              if (fastSamples > 0) fastSamples--;
+              await readScreenStats();
+              if (statsTimerRef.current===timer && publishedScreenVideoTrackRef.current===videoTrack) schedule();
+            }, fastSamples > 0 ? 1000 : 2000);
+            statsTimerRef.current = timer;
+          };
+          schedule();
+        }
 
         setShareEpoch(n => n + 1);
         setIsScreenSharing(true);

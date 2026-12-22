@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createCoordinator } from '../server/dist/coordinator.js';
 
-const lab = fileURLToPath(new URL('../data/coord-lab/',import.meta.url));
+const audioPreview = process.argv.includes('--sounds');
+const lab = fileURLToPath(new URL(audioPreview?'../data/preview-sounds-local/':'../data/coord-lab/',import.meta.url));
 const cwd = path.join(lab,'SyncStage3D');
 const exe = path.join(cwd,'SyncStage3D.exe');
 const webRoot = path.join(cwd,'resources','web-dist');

@@ -7,9 +7,74 @@ const SEATS: [u8; 21] = [
 ];
 const CROPS: [&str; 4] = ["cropTop", "cropBottom", "cropLeft", "cropRight"];
 
-fn merge(base: &mut Value, patch: &Value) {
-    if let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) {
-        base.extend(patch.clone());
+// Same allowlist and patch semantics as applyAvatar in server/src/roomStore.ts.
+// Missing traits are unchanged. Explicit null restores a nickname-based trait.
+fn merge_avatar(base: &mut Value, patch: &Value) {
+    let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) else {
+        return;
+    };
+    for (key, value) in patch {
+        let text = str_value(value);
+        let range = match key.as_str() {
+            "jacketColor" | "glowstickColor" => {
+                let color = text.trim();
+                if color.len() == 7
+                    && color.starts_with('#')
+                    && color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    base.insert(key.clone(), json!(color));
+                }
+                continue;
+            }
+            "teamId" => {
+                if value.is_null() || value.is_string() {
+                    let team = text_limit(text.trim(), 40);
+                    base.insert(
+                        key.clone(),
+                        if team.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(team)
+                        },
+                    );
+                }
+                continue;
+            }
+            "badgeText" if value.is_string() => {
+                base.insert(key.clone(), json!(text_limit(text.trim(), 8)));
+                continue;
+            }
+            "accessory" => {
+                if matches!(text, "none" | "cap" | "glasses" | "headband") {
+                    base.insert(key.clone(), value.clone());
+                }
+                continue;
+            }
+            "eyewear" | "headwear" => {
+                if value.is_null() {
+                    base.remove(key);
+                } else if matches!(
+                    (key.as_str(), text),
+                    ("eyewear", "none" | "round" | "square" | "sun")
+                        | ("headwear", "none" | "band" | "cap" | "beanie")
+                ) {
+                    base.insert(key.clone(), value.clone());
+                }
+                continue;
+            }
+            "hairStyle" => 0..=7,
+            "faceShape" | "eyes" | "brows" | "mouth" => 0..=3,
+            "skinTone" | "hairColor" => 0..=5,
+            "eyeSpacing" | "eyeHeight" => -2..=2,
+            _ => continue,
+        };
+        if key != "hairStyle" && value.is_null() {
+            base.remove(key);
+        } else if let Some(n) = value.as_i64()
+            && range.contains(&n)
+        {
+            base.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -25,7 +90,7 @@ fn avatar(nickname: &str, patch: &Value) -> Value {
     let mut value = json!({"jacketColor":palette[hash % palette.len()], "hairStyle":hash % 4,
         "accessory":"none", "glowstickColor":sticks[(hash >> 1) % sticks.len()],
         "badgeText":text_limit(nickname, 8)});
-    merge(&mut value, patch);
+    merge_avatar(&mut value, patch);
     value
 }
 
@@ -282,7 +347,7 @@ impl RoomStore {
         let Some(s) = self.sessions.iter_mut().find(|s| s.user.user_id == user) else {
             return false;
         };
-        merge(&mut s.user.avatar, patch);
+        merge_avatar(&mut s.user.avatar, patch);
         true
     }
 
@@ -485,6 +550,49 @@ impl RoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_traits_survive_approval_and_support_partial_resets() {
+        let mut store = RoomStore::new("home_hybrid", false, 30., 60);
+        let choices = json!({
+            "hairStyle":7, "accessory":"glasses", "teamId":"tyloo",
+            "skinTone":0, "hairColor":5, "faceShape":3, "eyes":0,
+            "brows":1, "mouth":2, "eyeSpacing":-2, "eyeHeight":2,
+            "eyewear":"square", "headwear":"beanie", "unknown":true
+        });
+        let knock = store.knock(Sid::new(), "A".into(), "".into(), &choices, "127.0.0.1");
+        assert!(knock.avatar.get("unknown").is_none());
+        let session = store.create("A".into(), Role::Viewer, false, true, &knock.avatar);
+        store.bind(&session.session_id, Sid::new(), true);
+        let id = &session.user.user_id;
+        let before = session.user.avatar;
+        for (key, value) in choices.as_object().unwrap() {
+            if key != "unknown" {
+                assert_eq!(before[key], *value);
+            }
+        }
+        assert!(store.update_avatar(
+            id,
+            &json!({
+                "hairStyle":8, "eyes":0.5, "brows":-1, "eyeHeight":3, "eyeSpacing":-3,
+                "eyewear":"invalid","headwear":"sun","skinTone":6,"hairColor":"1"
+            })
+        ));
+        assert_eq!(store.snapshot((0., 0)).members[0].user.avatar, before);
+        assert!(store.update_avatar(
+            id,
+            &json!({
+                "eyewear":null, "skinTone":null, "teamId":null, "hairStyle":0, "accessory":"none"
+            })
+        ));
+        let current = &store.snapshot((0., 0)).members[0].user.avatar;
+        assert!(current.get("eyewear").is_none() && current.get("skinTone").is_none());
+        assert_eq!(current.get("teamId"), Some(&Value::Null));
+        assert_eq!(current["hairStyle"], 0);
+        assert_eq!(current["accessory"], "none");
+        assert_eq!(current["headwear"], "beanie");
+        assert_eq!(current["eyeSpacing"], -2);
+    }
 
     #[test]
     fn only_last_host_ends_the_gathering() {

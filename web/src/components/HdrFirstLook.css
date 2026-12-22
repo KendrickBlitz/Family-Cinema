@@ -1,0 +1,30 @@
+.hdr-look{display:grid;gap:10px;border:1px solid #ffffff19;background:#11161def;color:#f4f6fa;border-radius:15px;padding:15px;cursor:auto;font:13px/1.5 "Microsoft YaHei",system-ui,sans-serif;text-align:left;letter-spacing:normal}
+.hdr-look--overlay{will-change:opacity;transition:opacity .2s ease;position:absolute;top:clamp(54px,9vh,100px);left:clamp(10px,2vw,30px);width:min(355px,calc(100% - 20px));box-shadow:0 10px 40px #0006;z-index:4;pointer-events:auto}
+.hdr-look-title,.hdr-look-buttons,.hdr-look-strip{display:flex;align-items:center;gap:5px}
+.hdr-look-title{justify-content:space-between;font-size:14px}
+.hdr-look-title button,.hdr-look small{font-size:12px;color:#a2acbc}
+.hdr-look-strip{border-radius:6px;overflow:hidden;gap:1px;background:#000}
+.hdr-look-strip i{height:23px;flex:1}
+.hdr-look p,.ss-settings .rp-picture .hdr-look p{margin:0;font-size:12px;color:#bdc8d5}
+.hdr-look-buttons{flex-wrap:wrap}
+.hdr-look-buttons button{flex:auto;padding:7px 8px;font-size:12px;line-height:1.5;border-radius:8px;background:#ffffff0d;color:#eef2f7}
+.hdr-look-buttons button:hover,.hdr-look-buttons button[aria-pressed=true]{background:#294842;color:#8bf1cb}
+.hdr-look-buttons button:last-child{background:#c9ddff19;color:#cae2ff}
+.hdr-look-buttons button:last-child:hover{background:#294264}
+.hdr-look button{font-family:inherit}
+.hdr-look button:focus-visible{outline:2px solid #8bf1cb;outline-offset:2px}
+.hdr-signal{font-size:12px;color:var(--rp-sub,#b9c5d1);margin:6px 0 12px;line-height:1.7}
+.hdr-signal strong{color:var(--rp-ink,#f3f6fa);font-weight:500}
+.hdr-signal button{color:var(--ss-accent,#9bdac8);margin-left:8px}
+.hdr-signal summary{cursor:pointer}
+.hdr-signal dl{display:grid;grid-template-columns:1fr auto;gap:4px 10px;padding:8px 0}
+.hdr-signal dd{text-align:right;color:var(--rp-ink,#fff);margin:0}
+
+/* Don't filter the room root, video or a parent of the projection canvas. */
+:root[style*="--cinema-ui-filter"] :is(.rp-top,.rp-bottom,.rp-sheet,.ss-settings,.hdr-look--overlay,.rp-watch-resume) {
+  filter:var(--cinema-ui-filter,none);
+}
+
+/* Zero opacity lets Chromium discard this layer until the first fade-in.
+   Keep it below one 8-bit alpha step only for an unconfirmed HDR display. */
+.hdr-look-mount[aria-hidden=true] .hdr-look--overlay{opacity:.001;pointer-events:none}

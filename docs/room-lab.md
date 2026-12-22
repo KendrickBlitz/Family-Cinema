@@ -31,7 +31,7 @@ Windows 5.1.5 已将智能开房放到首页，新增[一次性设备授权和�
 1. 各位成员解压多人 P2P 实验包 到各自的独立目录，运行 `SyncStage3D.exe`。不要覆盖正式版。只有受邀开房的人需要另存的 `data/cloud-lab/host-code.txt`，此文件不在压缩包内。
 2. 房主输入实验开房码，保留自动生成的本房暗语，点「创建实验房间」，进房后点「分享链接」。邀请含本房暗语，只给要邀请的人。
 3. 来宾点「加入房间」，将完整链接粘贴到房间号栏，敲门。链接供客户端粘贴，浏览器打开只会显示提示。房主可选「批准+可投屏」或「仅观看」，后者仍可语音。
-4. 两端开麦测试，先试选流，再试 H.264 画面。选流由每个客户端独立拉取，双方都需要能访问片源。无 NAS、文件分享或自定义音效上传。总共最多 4 个房间，每房最多 6 人含房主，这是实验限额，未做满载保证。
+4. 两端开麦测试，先试选流，再试 H.264 画面。选流由每个客户端独立拉取，双方都需要能访问片源。早期正式版不支持 NAS、文件分享或自定义音效上传。5.2.0 已接入[智能房特殊音效、加密上传与中场音乐](room-sounds.md)，需要配套升级协调服务。总共最多 4 个房间，每房最多 6 人含房主，这是实验限额，未做满载保证。
 5. 房主主动退出会关房，异常掉线保留约 60 秒，服务重启会清空所有实验房。进入常规房间可切回常规开房。
 
 ## 2026-12-16 多人选路实验记录
@@ -72,6 +72,8 @@ Windows 5.1.5 已将智能开房放到首页，新增[一次性设备授权和�
 
 ## 本机试用
 
+音效专项预览用[独立双窗口入口](room-sounds.md)，与下方早期实验目录分开。
+
 已有实验构建时，在本仓库双击 `scripts/start-room-lab.cmd`。启动器依赖 Node 和 server 的依赖目录，会打开两个使用不同 WebView2 数据目录的 Rust 客户端。保留启动器窗口，关闭两个客户端后服务自动停止。
 
 1. 第一个窗口点「创建实验房间」，进房后点「分享链接」。
@@ -101,7 +103,7 @@ node scripts/room-lab.mjs
 - 独立入口为 `server/src/coordinator.ts`。复用云服务的 TheaterRoomStore，未改动原有单房间服务。每间房拥有独立的会话、申请队列、座位及播放时钟。只给房间内已批准的连接广播，房主权限由服务端会话决定。
 - 房号用于定位。暗语通过链接片段传递，客户端在敲门前用加密校验值检查输入。服务端仍要求房主批准，并为每个成员生成独立的随机令牌。校验暗语是客户端的防误输措施，不能阻止自制客户端敲门。昵称、房号、时间、座位和控制事件对协调服务可见。
 - Windows 构建时将上方 VITE_ROOM_COORDINATOR 换为 `https://cinema.superbingbing.cn:12443/lab`，输出到独立目录 `data/cloud-lab/SyncStage3D`。本机实验不需要生产凭据。不要在 VITE 环境变量内写任何开房码或 LiveKit 密钥。
-- 服务器工作目录为 `~/cinema-lab`。部署文件见 `deploy/room-lab/`，compose 中绑定地址、用户、镜像、网络及 UPnP 脚本针对当前主机。协调容器只挂载 app，内有 server 的 package.json、package-lock.json、生产依赖、assets/builtin-sounds 和 dist 中的 coordinator.js、roomStore.js、labMedia.js。媒体容器只挂载 media 下的 config.yaml 和已验证的 LiveKit Linux amd64 1.13.11 可执行文件。
+- 服务器工作目录为 `~/cinema-lab`。部署文件见 `deploy/room-lab/`，compose 中绑定地址、用户、镜像、网络及 UPnP 脚本针对当前主机。协调容器只挂载 app，内有 server 的 package.json、package-lock.json、生产依赖、assets/builtin-sounds 和 dist 的完整运行依赖（新版音效包括 labSounds.js 与 soundboard.js）。媒体容器只挂载 media 下的 config.yaml 和已验证的 LiveKit Linux amd64 1.13.11 可执行文件。
 - 首次迁移请先按[私有部署配置](private-deployment.md)合并服务器局域网地址和网关地址，同时部署 `lab_network.py`。不要覆盖现有配置。
 - secrets.env 由服务器生成，包含 LAB_ACCESS、LIVEKIT_API_KEY、LIVEKIT_API_SECRET。media.env 有 LIVEKIT_KEYS 和 NODE_IP。两文件权限 0600。服务器 .env 中的 LAB_LIVEKIT_URL 为 `wss://cinema.superbingbing.cn:12443/lab/livekit`。配置后运行 `docker compose --profile media up -d`。去掉该变量可退回纯协调。不要上传凭据或带鉴权参数的原始日志。
 - Caddyfile.inc 置于已有域名的 handle 块内。只开放指定接口和 /rtc 信令，每次握手都要校验房间、用户和当前权限。不要公开 3407、7880 或管理 API。媒体通过 UDP 17882、TCP 17881 和 TURN/UDP 13478。未配置 TURN/TLS，限制外连端口的校园网仍有可能无法连接。

@@ -6,7 +6,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
 import { labMedia } from '../dist/labMedia.js';
 import { createCoordinator } from '../dist/coordinator.js';
-import { encryptJsonPayload, decryptJsonPayload, generateRandomPassphrase } from '../../web/src/utils/e2eeCrypto.ts';
+import { TheaterRoomStore } from '../dist/roomStore.js';
+import { encryptBinaryBuffer, decryptBinaryBuffer, encryptJsonPayload, decryptJsonPayload, generateRandomPassphrase } from '../../web/src/utils/e2eeCrypto.ts';
 const {io} = createRequire(new URL('../../web/package.json',import.meta.url))('socket.io-client');
 const event = (socket,name) => once(socket,name,{signal:AbortSignal.timeout(3000)}).then(([value])=>value);
 async function lab(t, options={}) {
@@ -22,10 +23,10 @@ async function lab(t, options={}) {
     clients.push(socket);
     return socket;
   }
-  async function create(nickname,numberJoin) {
+  async function create(nickname,numberJoin,avatar) {
     const secret=generateRandomPassphrase();
     const res=await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({nickname,keyCheck:await encryptJsonPayload(secret,{lab:1})})});
+      body:JSON.stringify({nickname,avatar,keyCheck:await encryptJsonPayload(secret,{lab:1})})});
     assert.equal(res.status,200);
     const {token,roomCode,livekitToken}=await res.json();
     assert.match(roomCode,/^\d{6}$/);
@@ -33,19 +34,19 @@ async function lab(t, options={}) {
     const state=await event(host,'room:state');
     assert.equal(state.members[0].nickname,nickname);
     assert.equal(state.e2eeRequired,true);
-    return {host,roomCode,token,secret,livekitToken};
+    return {host,roomCode,token,secret,livekitToken,avatar:state.members[0].avatar};
   }
-  async function knock({roomCode,secret,host},nickname){
+  async function knock({roomCode,secret,host},nickname,avatar){
     const socket=dial({roomCode},'/lobby');
     const {keyCheck}=await event(socket,'lobby:status');
     assert.equal(await decryptJsonPayload('wrong-passphrase',keyCheck),null);
     assert.deepEqual(await decryptJsonPayload(secret,keyCheck),{lab:1});
     const list=event(host,'host:knock_list');
-    socket.emit('lobby:knock',{nickname});
+    socket.emit('lobby:knock',{nickname,avatar});
     const {knocks}=await list;
     assert.equal(knocks.length,1);
     assert.equal(knocks[0].nickname,nickname);
-    return {socket,knockId:knocks[0].knockId};
+    return {socket,knockId:knocks[0].knockId,avatar:knocks[0].avatar};
   }
   async function accept(room,knock,count=2){
     const response=event(knock.socket,'lobby:approved');
@@ -58,8 +59,50 @@ async function lab(t, options={}) {
     assert.equal(state.members.length,count);
     return {viewer,roomCode,token,user,livekitToken};
   }
-  return {create,dial,knock,accept,app};
+  return {create,dial,knock,accept,app,url};
 }
+
+const traits = {faceShape:0,skinTone:5,hairColor:0,eyes:3,brows:0,mouth:2,eyeSpacing:-2,
+  eyeHeight:2,eyewear:'square',headwear:'beanie'};
+test('classic rooms accept legacy avatars and limit new traits to their allowed values',()=>{
+  const store=new TheaterRoomStore();
+  const legacy={jacketColor:'#123abc',hairStyle:0,accessory:'glasses',badgeText:'A',glowstickColor:'#ffcc22'};
+  const host=store.createApprovedSession({nickname:'Host',role:'host',isLan:true,avatar:legacy});
+  store.bindSocket(host.sessionId,'socket',true);
+  const current=()=>store.getSnapshot().members[0].avatar;
+  assert.deepEqual(current(),legacy);
+  store.updateAvatar(host.userId,{...traits,hairStyle:7});
+  store.updateAvatar(host.userId,{hairStyle:8,eyeSpacing:3,eyeHeight:-3,faceShape:-1,eyes:0.5,skinTone:6,
+    brows:'2',mouth:4,hairColor:{},eyewear:'hat',headwear:'sun',other:true});
+  assert.deepEqual(current(),{...legacy,...traits,hairStyle:7});
+  store.updateAvatar(host.userId,{...legacy,...Object.fromEntries(Object.keys(traits).map(k=>[k,null]))});
+  assert.deepEqual(current(),legacy);
+});
+
+test('smart rooms carry host and viewer appearance through tickets, live patches and reset',async t=>{
+  const {create,knock,accept}=await lab(t);
+  const initial={...traits,hairStyle:7,accessory:'glasses'};
+  const room=await create('Host',false,initial);
+  const ticket=await knock(room,'Guest',initial);
+  const joined=event(room.host,'room:members');
+  const guest=await accept(room,ticket);
+  const admitted=(await joined).find(m=>m.userId===guest.user.userId).avatar;
+  for(const avatar of [room.avatar,ticket.avatar,guest.user.avatar,admitted]){
+    for(const [key,value] of Object.entries(initial))assert.equal(avatar[key],value);
+  }
+  const update=async patch=>{
+    const changed=event(room.host,'room:members');
+    guest.viewer.emit('theater:update_avatar',patch);
+    return (await changed).find(member=>member.userId===guest.user.userId).avatar;
+  };
+  const modified=await update({hairStyle:6,eyeSpacing:0,headwear:'band',eyes:null,eyewear:null});
+  assert.equal(modified.hairStyle,6);
+  assert.equal(modified.headwear,'band');
+  assert.equal(modified.eyeSpacing,0);
+  assert.equal(modified.eyeHeight,2);
+  assert.equal(Object.hasOwn(modified,'eyes'),false);
+  assert.equal(Object.hasOwn(modified,'eyewear'),false);
+});
 
 test('two simultaneous rooms isolate approvals, credentials, chat, seating, lights, media and moderation',async t=>{
   const {create,dial,knock,accept}=await lab(t);
@@ -251,4 +294,128 @@ test('approved clients can measure node load and a bounded upload', async t=>{
   assert.equal(await send(Buffer.alloc(32)),false);
   assert.equal(await send(Buffer.alloc(info.probe)),true);
   assert.equal(await send(Buffer.alloc(info.probe)),false);
+});
+
+test('independent signaling is scoped to admitted devices and expires on removal',async t=>{
+  const {create,knock,accept,app}=await lab(t);
+  const a=await create('A'), b=await create('B');
+  const {viewer,user}=await accept(a,await knock(a,'G'));
+  assert.equal((await app.inject({url:'/internal/idle'})).json().idle,false);
+  const register=async(socket,c)=>{
+    const list=event(socket,'mesh:roster');
+    socket.emit('mesh:register',c.repeat(36));
+    return list;
+  };
+  const [host]=await register(a.host,'a');
+  const [other]=await register(b.host,'b');
+  const roster=await register(viewer,'c');
+  const guest=roster.find(p=>p.identity===user.userId);
+  assert.equal(roster.length,2);
+  assert.notEqual(host.sid,guest.sid);
+  const data=await encryptJsonPayload(a.secret,{from:host.sid,to:guest.sid,type:'hello'});
+  const delivered=[],leaks=[];
+  viewer.on('mesh:signal',x=>delivered.push(x));
+  b.host.on('mesh:signal',x=>leaks.push(x));
+  for(const p of [{from:other.sid,to:guest.sid,data},{from:host.sid,to:other.sid,data},
+      {from:host.sid,to:guest.sid,data:'plaintext'}, {from:host.sid,to:guest.sid,data:data+'0'.repeat(33000)}])
+    a.host.emit('mesh:signal',p);
+  const received=event(viewer,'mesh:signal');
+  a.host.emit('mesh:signal',{from:host.sid,to:guest.sid,data,identity:other.identity});
+  assert.deepEqual(await received,{from:host.sid,to:guest.sid,data,identity:host.identity});
+  const next=event(a.host,'mesh:roster');
+  a.host.emit('host:kick_member',{userId:user.userId});
+  assert.deepEqual(await next,[host]);
+  assert.equal(delivered.length,1);
+  assert.equal(leaks.length,0);
+});
+
+test('media recovery credentials are minted only for the current approved participant',async t=>{
+  const media=labMedia('wss://test.invalid','http://test.invalid','key','x'.repeat(40));
+  media.remove=media.close=media.update=async()=>{};
+  const {create,knock,accept}=await lab(t,{media});
+  const room=await create('room');
+  const {viewer,user}=await accept(room,await knock(room,'viewer'));
+  const next=await viewer.timeout(1500).emitWithAck('media:renew');
+  assert.equal(next.url,media.url);
+  const claims=await media.claims(next.token);
+  assert.equal(claims.userId,user.userId);
+  assert.equal(claims.share,false);
+  await assert.rejects(viewer.timeout(100).emitWithAck('media:renew'));
+});
+
+test('lab sounds: scoped ciphertext, moderation, reconnect, music and expiry',async t=>{
+  const {create,accept,knock,dial,url}=await lab(t);
+  const room=await create('Owner'), other=await create('Other'), {host,secret}=room;
+  const a=await accept(room,await knock(room,'A'));
+  const b=await accept(room,await knock(room,'B'),3);
+  const api=(actor,path='',method='GET',options={})=>fetch(url+'/api/sounds'+path,{
+    method,headers:{Authorization:'Bearer '+actor.token,...options.headers},body:options.body
+  });
+  const upload=async(actor,category,body)=>api(actor,'?category='+category,'POST',{
+    body,headers:{'Content-Type':'application/octet-stream','X-Sound-Meta':
+      await encryptJsonPayload(secret,{name:'secret filename',emoji:'⭐',mimeType:'audio/mpeg'})}
+  });
+  assert.equal((await api({token:''})).status,401);
+  const catalog=await (await api(a)).json();
+  assert.equal(catalog.sounds.length,12);
+  for(const sound of catalog.sounds){
+    const res=await fetch(url+sound.url);
+    assert.ok(res.ok&&res.headers.get('content-type').includes('audio'));
+    assert.ok((await res.arrayBuffer()).byteLength>1000);
+  }
+  const file=await (await fetch(url+catalog.sounds[1].url)).arrayBuffer();
+  const sealed=await encryptBinaryBuffer(secret,file);
+  assert.equal((await upload(b,'meme',file)).status,400);
+  assert.equal((await upload(a,'meme',new Uint8Array(2097190))).status,413);
+  const updates=[host,a.viewer,b.viewer].map(c=>event(c,'sound:catalog_updated'));
+  let leak=0;
+  for(const ev of ['sound:play','sound:catalog_updated','room:state'])other.host.on(ev,()=>leak++);
+  const added=await upload(a,'custom',sealed);
+  assert.equal(added.status,200);
+  const {sound}=await added.json();
+  for(const data of await Promise.all(updates)){
+    assert.equal(data.sounds.length,13);
+    assert.equal(JSON.stringify(data).includes('secret filename'),false);
+    const item=data.sounds.at(-1);
+    assert.equal((await decryptJsonPayload(secret,item.encryptedMeta)).name,'secret filename');
+  }
+  const path='?id='+sound.id;
+  assert.equal((await api(other,path)).status,404);
+  assert.equal((await api(b,path,'DELETE')).status,403);
+  const got=await api(b,path);
+  assert.match(got.headers.get('cache-control'),/no-store/);
+  assert.deepEqual(await decryptBinaryBuffer(secret,await got.arrayBuffer()),file);
+  const plays=[host,a.viewer,b.viewer].map(c=>event(c,'sound:play'));
+  let playCount=0;
+  host.on('sound:play',()=>playCount++);
+  for(let i=0;i<3;i++)a.viewer.emit('sound:trigger',{soundId:sound.id});
+  const played=await Promise.all(plays);
+  for(const ev of played){assert.deepEqual(ev,played[0]);assert.equal(ev.soundId,sound.id)}
+  const mute=event(b.viewer,'room:state');
+  host.emit('room:mute_props',{muted:true});await mute;
+  b.viewer.emit('sound:trigger',{soundId:'builtin_boo'});
+  assert.equal((await upload(b,'meme',sealed)).status,403);
+  const song=(await (await upload(room,'bgm',sealed)).json()).sound;
+  a.viewer.emit('bgm:set',{soundId:song.id});
+  await wait(70);
+  assert.equal(playCount,1);
+  const started=[host,a.viewer,b.viewer].map(c=>event(c,'room:state'));
+  host.emit('bgm:set',{soundId:song.id});
+  const tracks=(await Promise.all(started)).map(s=>s.bgmTrack);
+  assert.equal(tracks[0].soundId,song.id);
+  assert.deepEqual(tracks[1],tracks[0]);assert.deepEqual(tracks[2],tracks[0]);
+  const left=event(host,'room:members');b.viewer.disconnect();await left;
+  assert.equal((await api(b)).status,401);
+  const reconnected=dial({token:b.token,roomCode:room.roomCode});
+  const [snap,items]=await Promise.all([event(reconnected,'room:state'),event(reconnected,'sound:catalog_updated')]);
+  assert.deepEqual(snap.bgmTrack,tracks[0]);assert.equal(items.sounds.length,14);
+  const stop=event(reconnected,'room:state');
+  assert.equal((await api(room,'?id='+song.id,'DELETE')).status,200);
+  assert.equal((await stop).bgmTrack,null);
+  assert.equal((await api(a,path,'DELETE')).status,200);
+  assert.equal((await api(a,path)).status,404);
+  assert.equal(leak,0);
+  const closed=event(reconnected,'room:closed');
+  host.emit('room:leave_explicit');await closed;
+  assert.equal((await api(room)).status,401);
 });

@@ -1,8 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {CaptureSourcePicker} from './CaptureSourcePicker';
+import React, { useEffect, useState } from 'react';
 import {
   Monitor,
-  AppWindow,
-  RefreshCw,
   Volume2,
   VolumeX,
   Crop,
@@ -23,10 +22,16 @@ import {
 } from '../types';
 import {
   probeVideoCodecCapabilities,
+  resolvePublishVideoCodec,
   type CodecCapabilityMap,
 } from '../utils/codecCapabilities';
+import {
+  bitrates,codecs,frameRates,getShareDefaults,resolutions,saveShareDefaults,type ShareDefaults,
+} from '../utils/shareDefaults';
 
 interface ObsScreenShareModalProps {
+  allowLowUplink?:boolean;
+  allowAvcRelay?: boolean;
   open: boolean;
   onClose: () => void;
   isScreenSharing: boolean;
@@ -54,6 +59,13 @@ interface ObsScreenShareModalProps {
     limitation?: string;
     encoder?: string;
     encodeMs?: number;
+    captureFps?: number;
+    gpu3d?:number|null;
+    gpuProtected?:boolean;
+    paceCap?:number;
+    adaptiveVideo?:import('../utils/nativeScreenShare').NativeStats['adaptiveVideo'];
+    sendDelayMs?: number;
+    bweBps?: number;
     targetBps?: number;
     encodedBps?: number;
     rateRejected?: boolean;
@@ -118,6 +130,8 @@ const ASPECT_OPTIONS: Array<{ value: ScreenAspectMode; label: string }> = [
 
 export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   open,
+  allowLowUplink,
+  allowAvcRelay,
   onClose,
   isScreenSharing,
   livekitConnected,
@@ -137,23 +151,18 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   const isDesktop = Boolean(window.syncstageDesktop?.listCaptureSources);
 
   const [sources, setSources] = useState<CaptureSourceItem[]>([]);
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'screen' | 'window'>('all');
-  const [loadingSources, setLoadingSources] = useState(false);
-  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [selectedSource,setSelectedSource]=useState<CaptureSourceItem|null>(null);
   const [gameDisplayId, setGameDisplayId] = useState('');
-  const selectedSourceIdRef = useRef<string | null>(null);
-  selectedSourceIdRef.current = selectedSourceId;
+  const [picking,setPicking]=useState(false);
 
-  const [resolution, setResolution] = useState<'720p' | '1080p' | '1440p'>('1080p');
-  const [fps, setFps] = useState<15 | 30 | 60>(60);
-  const [maxBitrateKbps, setMaxBitrateKbps] = useState<number>(8000);
-  const [contentHint, setContentHint] = useState<'motion' | 'detail'>('motion');
-  const [videoCodec, setVideoCodec] = useState<ScreenShareVideoCodec>(() => {
-    const saved = localStorage.getItem('syncstage_share_codec') as ScreenShareVideoCodec | null;
-    if (saved && ['auto', 'h264', 'h265', 'av1', 'vp9'].includes(saved)) return saved;
-    return window.syncstageDesktop?.windowsDisplayCapture ? 'auto' : 'h264';
-  });
+  const [quality,setQuality]=useState(getShareDefaults);
+  const {resolution,fps,maxBitrateKbps,contentHint,videoCodec}=quality;
+  const patchQuality=(patch:Partial<ShareDefaults>)=>setQuality(old=>({...old,...patch}));
+  const [lowUplink,setLowUplink]=useState(false);
+  const canCompress=allowLowUplink && isDesktop && e2eeActive;
+  const [avcRelay,setAvcRelay]=useState(false);
   const [codecCaps, setCodecCaps] = useState<CodecCapabilityMap | null>(null);
+  const canRelayAvc=!!(allowAvcRelay && isDesktop && e2eeActive && codecCaps?.h264.nativeEncode);
   const [audioMode, setAudioMode] = useState<ScreenShareAudioMode>(() =>
     isDesktop ? 'system_no_self' : 'system'
   );
@@ -166,44 +175,51 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
     setTransform(currentTransform);
   }, [currentTransform, open]);
 
+  // Snapshot on open. Editing preferences elsewhere must never reconfigure
+  // a live capture or replace a choice already in progress.
+  useEffect(()=>{
+    if(!open)return;
+    setQuality(getShareDefaults());
+    setLowUplink(false);
+    setAvcRelay(false);
+    setErrorMsg(null);
+  },[open]);
+
+  useEffect(()=>{
+    if(!canCompress)setLowUplink(false);
+    if(!canRelayAvc)setAvcRelay(false);
+  },[canCompress,canRelayAvc]);
+
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    setCodecCaps(null);
     probeVideoCodecCapabilities(e2eeActive).then((caps) => {
       if (!cancelled) setCodecCaps(caps);
-    });
+    }).catch(()=>{ /* the publishing path probes again before starting */ });
     return () => {
       cancelled = true;
     };
   }, [open, e2eeActive]);
 
-  const loadSources = useCallback(async () => {
-    if (!window.syncstageDesktop?.listCaptureSources) return;
-    setLoadingSources(true);
-    try {
-      const list = await window.syncstageDesktop.listCaptureSources();
-      setSources(list);
-      const curSel = selectedSourceIdRef.current;
-      if (curSel && !list.some((s) => s.id === curSel)) {
-        setSelectedSourceId(null);
-        setGameDisplayId('');
-      }
-    } finally {
-      setLoadingSources(false);
+  useEffect(()=>{
+    if(open || busy)return;
+    if(selectedSource?.kind==='picked'){
+      // The live WGC session owns its item once startup has completed.
+      void window.syncstageDesktop?.discardCaptureSource?.(selectedSource.id).catch(()=>{});
     }
-  }, []);
-
-  useEffect(() => {
-    if (open && isDesktop) {
-      loadSources();
-    }
-  }, [open, isDesktop, loadSources]);
+    setSources([]);setSelectedSource(null);setGameDisplayId('');
+  },[open,busy,selectedSource]);
 
   if (!open) return null;
-
-  const filteredSources =
-    sourceFilter === 'all' ? sources : sources.filter((s) => s.kind === sourceFilter);
-  const selectedSource = sources.find((s) => s.id === selectedSourceId) || null;
+  const defaults=getShareDefaults();
+  const isDefault=(Object.keys(defaults) as (keyof ShareDefaults)[]).every(key=>defaults[key]===quality[key]);
+  const fallback=codecCaps&&videoCodec!=='auto'&&!codecCaps[videoCodec].selectable
+    ?resolvePublishVideoCodec(videoCodec,codecCaps,e2eeActive).primary:undefined;
+  const selectSource=(s:CaptureSourceItem|null)=>{
+    setSelectedSource(s);setGameDisplayId('');
+    if(s)setAudioMode(old=>s.kind==='picked'||old==='none'?'none':s.kind==='window'?'window':'system_no_self');
+  };
   const useGameDisplay = !!window.syncstageDesktop?.windowsDisplayCapture &&
     selectedSource?.kind === 'window' && !!gameDisplayId;
   const videoSource = useGameDisplay
@@ -219,6 +235,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
   };
 
   const handleStart = async () => {
+    if(picking || busy || (isDesktop && !videoSource))return;
     setErrorMsg(null);
     setBusy(true);
     try {
@@ -231,6 +248,8 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
         maxBitrateKbps,
         contentHint,
         videoCodec,
+        lowUplink:!!(canCompress && lowUplink),
+        h264Relay:videoCodec==='h264' && canRelayAvc && avcRelay,
         audioMode,
         audioGain: screenAudioGain,
         audioMuted: screenAudioMuted,
@@ -254,23 +273,33 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
           <div>
             <h2 className="text-base font-bold text-white flex items-center gap-2">
               <Monitor className="w-4 h-4 text-purple-400" />
-              投屏导播台（选窗 / 选屏 / 比例裁剪 / 混音推流）
+              投屏设置
             </h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
               {isScreenSharing && screenCaptureInfo
                 ? `正在推送：${screenCaptureInfo.sourceName} (${screenCaptureInfo.width}×${screenCaptureInfo.height} @ ${screenCaptureInfo.fps}fps${screenCaptureInfo.codec ? ` · ${screenCaptureInfo.codec}` : ''})`
-                : '自由选择单个窗口或整块显示器，实时调节 3D 银幕比例裁剪与推流音频增益'}
+                : '选择共享画面后，可调整画质、裁剪和声音。'}
             </p>
-            {isScreenSharing && (screenCaptureInfo?.encoder || screenCaptureInfo?.encodeMs != null) && (
+            {isScreenSharing && (screenCaptureInfo?.encoder || screenCaptureInfo?.encodeMs != null || screenCaptureInfo?.sendDelayMs != null) && (
               <p className="text-xs text-zinc-400">
-                {[screenCaptureInfo.encoder, screenCaptureInfo.encodeMs != null && `每帧编码 ${screenCaptureInfo.encodeMs} ms`,
+                {[screenCaptureInfo.encoder,
+                  screenCaptureInfo.captureFps!=null && `采集 ${screenCaptureInfo.captureFps} → 编码 ${screenCaptureInfo.fps} fps`,
+                  screenCaptureInfo.encodeMs != null && `每帧编码 ${screenCaptureInfo.encodeMs} ms`,
+                  screenCaptureInfo.gpu3d!=null && `GPU 3D ${screenCaptureInfo.gpu3d}%`,
+                  (screenCaptureInfo.gpuProtected || !!screenCaptureInfo.paceCap) && (screenCaptureInfo.paceCap ? `游戏保护 · ${screenCaptureInfo.paceCap} FPS`:'游戏保护 · 降低采集优先级'),
+                  screenCaptureInfo.adaptiveVideo && (screenCaptureInfo.adaptiveVideo.preparing ? '正在切换分辨率' :
+                    screenCaptureInfo.adaptiveVideo.cadence===12 ? '静态省流' :
+                    screenCaptureInfo.adaptiveVideo.cadence===30 ? '细节优先' :
+                    screenCaptureInfo.adaptiveVideo.baseHeight>screenCaptureInfo.height ? '动态分辨率' : '自适应画质'),
+                  screenCaptureInfo.bweBps != null && `上行估计 ${(screenCaptureInfo.bweBps/1e6).toFixed(2)} Mbps`,
+                  screenCaptureInfo.sendDelayMs != null && `本地排队 ${screenCaptureInfo.sendDelayMs} ms`,
                   screenCaptureInfo.targetBps && `${screenCaptureInfo.rateRejected?'固定':'动态'}目标 ${(screenCaptureInfo.targetBps/1e6).toFixed(2)} Mbps`,
                   screenCaptureInfo.encodedBps != null && `实际 ${(screenCaptureInfo.encodedBps/1e6).toFixed(2)} Mbps`].filter(Boolean).join(' · ')}
                 {screenCaptureInfo.encoder === 'OpenH264' && ' · 当前使用 CPU 编码。可尝试自动优选后重新推流。'}
               </p>
             )}
             {isDesktop && fps === 60 && contentHint === 'motion' && !isScreenSharing && (
-              <p className="text-xs text-zinc-400">切回游戏时自动暂停本机影院预览，返回此窗口后恢复。</p>
+              <p className="text-xs text-zinc-400">游戏在前台时，自动暂停本机影院预览。</p>
             )}
             {isScreenSharing && screenCaptureInfo?.limitation === 'cpu' && (
               <p className="text-xs text-amber-300">编码受处理能力限制，可降低投屏分辨率。</p>
@@ -279,110 +308,21 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               <p className="text-xs text-amber-300">发送带宽受限，可降低投屏码率或分辨率。</p>
             )}
           </div>
-          <button type="button" onClick={onClose} className="text-zinc-400 hover:text-white">
+          <button type="button" onClick={onClose} aria-label="关闭投屏设置" className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* 1. 采集源选择区（屏幕 / 应用窗口缩略图） */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="font-semibold text-zinc-200 mr-1">1. 选择采集源</span>
-              {isDesktop && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setSourceFilter('all')}
-                    className={`rounded-md px-2 py-0.5 text-[11px] ${
-                      sourceFilter === 'all' ? 'bg-purple-600 text-white' : 'bg-zinc-800 text-zinc-400'
-                    }`}
-                  >
-                    全部 ({sources.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSourceFilter('screen')}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
-                      sourceFilter === 'screen' ? 'bg-purple-600 text-white' : 'bg-zinc-800 text-zinc-400'
-                    }`}
-                  >
-                    <Monitor className="w-3 h-3" /> 屏幕
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSourceFilter('window')}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
-                      sourceFilter === 'window' ? 'bg-purple-600 text-white' : 'bg-zinc-800 text-zinc-400'
-                    }`}
-                  >
-                    <AppWindow className="w-3 h-3" /> 应用窗口
-                  </button>
-                </>
-              )}
-            </div>
-            {isDesktop && (
-              <button
-                type="button"
-                onClick={loadSources}
-                disabled={loadingSources}
-                className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1 text-[11px] text-zinc-200"
-              >
-                <RefreshCw className={`w-3 h-3 ${loadingSources ? 'animate-spin' : ''}`} />
-                刷新窗口列表
-              </button>
-            )}
-          </div>
-
           {isDesktop ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-52 overflow-y-auto pr-1">
-              {filteredSources.map((src) => {
-                const active = src.id === selectedSourceId;
-                return (
-                  <button
-                    key={src.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedSourceId(src.id);
-                      setGameDisplayId('');
-                      // 选中应用窗口时默认切到「仅采集该窗口声音（零回环）」；选中整屏时默认切到「系统声音剔除本软件」
-                      if (isDesktop && audioMode !== 'none') {
-                        setAudioMode(src.kind === 'window' ? 'window' : 'system_no_self');
-                      }
-                    }}
-                    className={`group rounded-xl border p-1.5 text-left transition ${
-                      active
-                        ? 'border-purple-500 bg-purple-950/40 ring-1 ring-purple-500/60'
-                        : 'border-zinc-800 bg-zinc-950/70 hover:border-zinc-600'
-                    }`}
-                  >
-                    <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-black mb-1.5">
-                      <img
-                        src={src.thumbnailDataUrl}
-                        alt={src.name}
-                        className="w-full h-full object-contain"
-                      />
-                      <span className="absolute top-1 left-1 rounded bg-black/75 px-1.5 py-0.5 text-[9px] text-zinc-200">
-                        {src.kind === 'screen' ? '🖥️ 屏幕' : '🪟 窗口'}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {src.appIconDataUrl && (
-                        <img src={src.appIconDataUrl} alt="" className="w-3.5 h-3.5 shrink-0 rounded-sm" />
-                      )}
-                      <span className="truncate text-[11px] text-zinc-200" title={src.name}>
-                        {src.name}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-              {!loadingSources && filteredSources.length === 0 && (
-                <div className="col-span-full py-6 text-center text-xs text-zinc-500">
-                  未检测到可采集的屏幕或窗口，请点击刷新
-                </div>
-              )}
-            </div>
+            <CaptureSourcePicker selected={selectedSource} onSelect={selectSource} onPicking={setPicking}
+              blocked={busy||picking} onCatalog={list=>{
+                setSources(list);
+                if(selectedSource && selectedSource.kind!=='picked'){
+                  const updated=list.find(s=>s.id===selectedSource.id);
+                  if(updated)setSelectedSource(updated);
+                }
+              }}/>
           ) : (
             <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs text-zinc-400">
               当前为浏览器环境：点击下方「开始投屏」后，将弹出浏览器原生窗口/标签页/屏幕选择器；下方比例裁剪、码率预设与推流混音器同样全部生效。
@@ -415,23 +355,25 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
               <Sliders className="w-3.5 h-3.5 text-sky-400" />
               2. 画质与编码预设
+              {!lowUplink&&!avcRelay&&<button type="button"
+                disabled={isDefault} className="ml-auto text-[11px] font-normal text-sky-300 disabled:text-zinc-500"
+                onClick={()=>{saveShareDefaults(quality);setQuality(getShareDefaults())}}>
+                {isDefault?'已是默认画质':'设为默认画质'}
+              </button>}
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               {PRESETS.map((p) => {
                 const isSel =
                   resolution === p.resolution &&
                   fps === p.fps &&
-                  maxBitrateKbps === p.maxBitrateKbps;
+                  maxBitrateKbps === p.maxBitrateKbps &&
+                  contentHint === p.contentHint;
                 return (
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => {
-                      setResolution(p.resolution);
-                      setFps(p.fps);
-                      setMaxBitrateKbps(p.maxBitrateKbps);
-                      setContentHint(p.contentHint);
-                    }}
+                    onClick={()=>patchQuality({resolution:p.resolution,fps:p.fps,
+                      maxBitrateKbps:p.maxBitrateKbps,contentHint:p.contentHint})}
                     className={`rounded-lg border p-2 text-left transition ${
                       isSel
                         ? 'border-sky-500 bg-sky-950/40 text-white'
@@ -445,43 +387,46 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
               })}
             </div>
 
+            <label className="flex items-center justify-between text-[11px] text-zinc-400">
+              画面类型
+              <select value={contentHint} onChange={e=>patchQuality({contentHint:e.target.value as ShareDefaults['contentHint']})}
+                className="rounded bg-zinc-900 border border-zinc-700 px-1.5 py-1 text-white">
+                <option value="motion">游戏与赛事</option>
+                <option value="detail">文字与文档</option>
+              </select>
+            </label>
             <div className="grid grid-cols-3 gap-2 text-[11px]">
               <div>
                 <label className="block text-zinc-400 mb-1">分辨率</label>
                 <select
+                  aria-label="分辨率"
                   value={resolution}
-                  onChange={(e) => setResolution(e.target.value as '720p' | '1080p' | '1440p')}
+                  onChange={e=>patchQuality({resolution:e.target.value as ShareDefaults['resolution']})}
                   className="w-full rounded bg-zinc-900 border border-zinc-700 px-1.5 py-1 text-white"
                 >
-                  <option value="720p">720p</option>
-                  <option value="1080p">1080p</option>
-                  <option value="1440p">1440p (2K)</option>
+                  {resolutions.map(r=><option key={r} value={r}>{r==='1440p'?'1440p (2K)':r}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-zinc-400 mb-1">帧率 (FPS)</label>
                 <select
+                  aria-label="帧率"
                   value={fps}
-                  onChange={(e) => setFps(Number(e.target.value) as 15 | 30 | 60)}
+                  onChange={e=>patchQuality({fps:Number(e.target.value) as ShareDefaults['fps']})}
                   className="w-full rounded bg-zinc-900 border border-zinc-700 px-1.5 py-1 text-white"
                 >
-                  <option value={60}>60 fps</option>
-                  <option value={30}>30 fps</option>
-                  <option value={15}>15 fps</option>
+                  {frameRates.map(f=><option key={f} value={f}>{f} fps</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-zinc-400 mb-1">码率上限</label>
                 <select
+                  aria-label="码率上限"
                   value={maxBitrateKbps}
-                  onChange={(e) => setMaxBitrateKbps(Number(e.target.value))}
+                  onChange={e=>patchQuality({maxBitrateKbps:Number(e.target.value)})}
                   className="w-full rounded bg-zinc-900 border border-zinc-700 px-1.5 py-1 text-white"
                 >
-                  <option value={2500}>2.5 Mbps</option>
-                  <option value={4000}>4 Mbps</option>
-                  <option value={6000}>6 Mbps</option>
-                  <option value={8000}>8 Mbps</option>
-                  <option value={12000}>12 Mbps</option>
+                  {bitrates.map(b=><option key={b} value={b}>{b/1000} Mbps</option>)}
                 </select>
               </div>
             </div>
@@ -505,35 +450,47 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
                 )}
               </div>
               <select
-                value={videoCodec}
+                aria-label="视频编码"
+                value={canCompress && lowUplink ? 'low-uplink' : videoCodec==='h264' && canRelayAvc && avcRelay ? 'avc-relay' : videoCodec}
                 onChange={(e) => {
-                  const v = e.target.value as ScreenShareVideoCodec;
-                  setVideoCodec(v);
-                  try {
-                    localStorage.setItem('syncstage_share_codec', v);
-                  } catch {}
+                  setLowUplink(e.target.value==='low-uplink');
+                  if(e.target.value==='low-uplink'){setAvcRelay(false);patchQuality({videoCodec:'auto'});return}
+                  const relay=e.target.value==='avc-relay';
+                  setAvcRelay(relay);
+                  const v = (relay?'h264':e.target.value) as ScreenShareVideoCodec;
+                  patchQuality({videoCodec:v});
                 }}
                 className="w-full rounded bg-zinc-900 border border-zinc-700 px-2 py-1 text-[11px] text-white"
               >
                 <option value="h264">
-                  H.264（默认）{codecCaps ? ` · ${codecCaps.h264.badge}` : ''}
+                  H.264{codecCaps ? ` · ${codecCaps.h264.badge}` : ''}
                 </option>
+                {canCompress && <option value="low-uplink">低上行 · 智能编码（实验）</option>}
+                {canRelayAvc && <option value="avc-relay">H.264 · 单次硬编转发（实验）</option>}
                 <option value="h265" disabled={Boolean(codecCaps && !codecCaps.h265.selectable)}>
-                  H.265 / HEVC（省流 30% · 支持 E2EE）{codecCaps ? ` · ${codecCaps.h265.badge}` : ''}
+                  H.265 / HEVC（支持 E2EE）{codecCaps ? ` · ${codecCaps.h265.badge}` : ''}
                 </option>
                 <option value="av1" disabled={Boolean(codecCaps && !codecCaps.av1.selectable)}>
-                  AV1（极省流 40% · 需40系/Arc硬编）{codecCaps ? ` · ${codecCaps.av1.badge}` : ''}
+                  AV1（优先硬件编码）{codecCaps ? ` · ${codecCaps.av1.badge}` : ''}
                 </option>
                 <option value="auto">
-                  自动优选（公网优先 H.264，局域网优先硬编）
+                  {canCompress?'自动优选（按设备和网络选择）':'自动优选（公网优先 H.264，局域网优先硬编）'}
                 </option>
                 <option value="vp9" disabled={Boolean(codecCaps && !codecCaps.vp9.selectable)}>
                   VP9（备用开源编码）{codecCaps ? ` · ${codecCaps.vp9.badge}` : ''}
                 </option>
               </select>
               <p className="text-[10px] text-zinc-400 leading-relaxed">
-                {codecCaps && videoCodec !== 'auto'
+                {fallback
+                  ? `${codecs[videoCodec]} 在当前设备或房间不可用，本次将自动改用 ${fallback.toUpperCase()}。`
+                  : canCompress && lowUplink
+                  ? '优先单路上传，按成员能力选择 AV1、H.265 或 H.264。保持分辨率和帧率，带宽不足时降低码率。'
+                  : videoCodec==='h264' && canRelayAvc && avcRelay
+                  ? '只编码一次。允许协助的观众可转发加密画面，开播时有旧版成员会自动使用普通 H.264。'
+                  : codecCaps && videoCodec !== 'auto'
                   ? codecCaps[videoCodec].note
+                  : canCompress && videoCodec==='auto'
+                  ? '按设备与上行选择编码，投屏中持续适配。GPU 持续繁忙时优先保护游戏。能力未知时使用普通 H.264。'
                   : '公网房优先使用兼容性更好的 H.264。局域网可在设备支持时自动使用 H.265 硬编。'}
               </p>
             </div>
@@ -790,7 +747,7 @@ export const ObsScreenShareModal: React.FC<ObsScreenShareModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={busy || !livekitConnected || (isDesktop && !videoSource)}
+              disabled={busy || picking || !livekitConnected || (isDesktop && !videoSource)}
               onClick={handleStart}
               className="inline-flex items-center gap-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 px-5 py-2 text-xs font-semibold text-white"
             >

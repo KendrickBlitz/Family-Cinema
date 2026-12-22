@@ -419,38 +419,44 @@ export function numberSurface() {
   });
 }
 
+// Independent masks in RGB. The shader illuminates symbols without
+// regenerating glyphs or changing the type during a camera movement.
 export function idleSurface() {
-  return paint(1536, 864, c => {
-    const random = randomSequence();
-    c.fillStyle = '#060a17';
-    c.fillRect(0, 0, 1536, 864);
-    glow(c, 1000, 372, 610, 583, '#1535647a');
-    for (let i = 0; i < 350; i++) {
-      c.fillStyle = `rgba(177,212,255,${random() * 0.72})`;
-      c.fillRect(random() * 1536, random() * 864, 1.7, 1.7);
-    }
-    // Project a grid of glyphs onto a tilted sphere. Keep the center quiet for the wordmark.
-    c.textAlign = 'center';
-    c.font = '10px monospace';
-    const glyphs = ' .:;+=*+01';
-    for (let j = -66; j <= 66; j++) {
-      const lat = j * Math.PI / 134;
-      const n = Math.round(153 * Math.cos(lat));
-      for (let i = 0; i < n; i++) {
-        const lon = (i / n - 0.5) * Math.PI;
-        const x = Math.sin(lon) * Math.cos(lat), y = Math.sin(lat);
-        const z = Math.cos(lon) * Math.cos(lat);
-        const light = 0.26 * x - 0.97 * y - z * 0.9;
-        if (light < 0.02) continue;
-        const u = 797 + (x * 0.83 - y * 0.558) * 423;
-        const v = 446 + (x * 0.558 + y * 0.83) * 423;
-        const intensity = Math.min(1, light * (0.55 + random() * 0.9));
-        c.fillStyle = `rgba(141,207,255,${intensity})`;
-        c.fillText(glyphs[Math.floor(random() * glyphs.length)], u, v);
+  const texture=paint(1536,864,c=>{
+    const random=randomSequence();
+    c.fillStyle='#000';
+    c.fillRect(0,0,1536,864);
+    c.translate(768,432);
+    c.textAlign='center';
+    c.textBaseline='middle';
+    c.font='500 62px "Segoe UI", sans-serif';
+    c.fillStyle='#f00';
+    c.fillText('SyncStage',0,-2);
+    c.font='11px Consolas, monospace';
+    const symbols=' .:+/10';
+    for(let row=0;row<16;row++){
+      const radius=322+row*15.8;
+      const cells=Math.round(2*Math.PI*radius/14);
+      for(let i=0;i<cells;i++){
+        const angle=i*2*Math.PI/cells+.016*row;
+        const density=.35+.3*Math.sin(angle*5+row*.12)+.19*Math.cos(11*angle);
+        if(random()>density*(1-row/19))continue;
+        c.fillStyle='rgba(0,255,0,'+(.23+.61*random())+')';
+        c.fillText(symbols[Math.floor(random()*symbols.length)],Math.cos(angle)*radius,Math.sin(angle)*radius);
       }
     }
-    c.font = '46px "Segoe UI", sans-serif';
-    c.fillStyle = '#e4eeff';
-    c.fillText('SyncStage', 768, 449);
+    for(let i=0;i<750;i++){
+      const x=random()*1536-768,y=random()*864-432;
+      if(Math.hypot(x,y)<306)continue;
+      c.fillStyle='rgba(0,0,255,'+(.12+.48*random())+')';
+      c.fillRect(x,y,1.4,1.4);
+    }
+    for(const [radius,start,end] of [[303,.08,1.9],[303,2.1,5.55],[311,3.2,4.9],[365,-.65,.67],[365,2.42,3.4],[386,2.87,3.57]]){
+      c.strokeStyle='rgba(0,0,255,.11)';
+      c.lineWidth=1.3;
+      c.beginPath();c.arc(0,0,radius,start,end);c.stroke();
+    }
   });
+  texture.colorSpace=THREE.NoColorSpace;
+  return texture;
 }

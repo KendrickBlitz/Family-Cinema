@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import type { useVoiceInput } from '../hooks/useVoiceInput';
 import type { DenoiseMode } from '../types';
-import { setVoiceOutput, virtualKey, type VoiceInputMode } from '../utils/voiceInput';
+import { defaultVoiceSettings, setVoiceOutput, virtualKey, type VoiceInputMode } from '../utils/voiceInput';
 
-interface Props {
+export interface VoicePreferencesProps {
   voice: ReturnType<typeof useVoiceInput> & { outputError: string };
   sharing: boolean;
-  onClose: () => void;
+  page: 'audio' | 'microphone';
 }
 
-export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps) {
+  const microphone = page === 'microphone';
   const playback = useRef<HTMLAudioElement>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [binding, setBinding] = useState(false);
@@ -20,9 +20,8 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
   const { graph, settings, updateSettings, testing, stopTest } = voice;
 
   useEffect(() => {
-    dialog.current?.showModal();
-    return stopTest;
-  }, [stopTest]);
+    if (microphone) return stopTest;
+  }, [microphone, stopTest]);
 
   useEffect(() => {
     let active = true;
@@ -37,7 +36,7 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
   }, [graph]);
 
   useEffect(() => {
-    if (!testing || !graph || sharing || !playback.current) return;
+    if (!microphone || !testing || !graph || sharing || !playback.current) return;
     const player = playback.current;
     const abort = new AbortController();
     let urls: typeof clips;
@@ -63,7 +62,7 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
       }
       setClips(undefined);
     };
-  }, [graph, settings.output, sharing, testing]);
+  }, [microphone, graph, settings.output, sharing, testing]);
 
   const playClip = (clip: 'before' | 'after') => {
     const player = playback.current;
@@ -93,16 +92,9 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
     selectAudioOutput?: () => Promise<MediaDeviceInfo>;
   }) | undefined)?.selectAudioOutput;
 
-  return <dialog ref={dialog} onClose={onClose} aria-labelledby="voice-settings-title"
-    className="max-h-[90vh] w-[min(32rem,94vw)] rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 backdrop:bg-black/65">
-    <div className="mb-4 flex items-center justify-between">
-      <h2 id="voice-settings-title" className="text-lg font-semibold">语音设置</h2>
-      <button type="button" className="rounded bg-zinc-800 px-3 py-1" onClick={onClose}>关闭</button>
-    </div>
-    <div className="grid gap-3 text-sm">
-      {devicePicker('audioinput', 'input', '麦克风')}
-      {devicePicker('audiooutput', 'output', '语音输出')}
-      {!devices.some(device => device.kind === 'audioinput' && device.label) &&
+  return <div className="ss-voice">
+      {microphone ? devicePicker('audioinput', 'input', '麦克风') : devicePicker('audiooutput', 'output', '好友语音输出设备')}
+      {microphone && !devices.some(device => device.kind === 'audioinput' && device.label) &&
         <button type="button" className="justify-self-start text-sky-300" onClick={() => {
           void (async () => {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -113,13 +105,16 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
             }
           })().catch(() => setMessage('无法读取设备，请检查麦克风权限'));
         }}>读取设备列表</button>}
-      {selectAudioOutput && <button type="button" className="justify-self-start text-sky-300" onClick={() => {
+      {!microphone && selectAudioOutput && <button type="button" className="justify-self-start text-sky-300" onClick={() => {
         void selectAudioOutput.call(navigator.mediaDevices).then(device => {
           setDevices(list => list.some(item => item.deviceId === device.deviceId) ? list : [...list, device]);
           updateSettings({ output: device.deviceId });
         }).catch(() => {});
       }}>选择其他输出设备</button>}
-      {voice.outputError && <p role="status" className="text-amber-300">{voice.outputError}</p>}
+      {!microphone && !selectAudioOutput && !devices.some(item => item.kind === 'audiooutput' && item.deviceId && item.deviceId !== 'default') &&
+        <p className="ss-hint">找不到耳机？可在「麦克风与发言」里点「读取设备列表」，允许访问后再回来选择。</p>}
+      {!microphone && voice.outputError && <p role="status" className="text-amber-300">{voice.outputError}</p>}
+      {microphone && <>
       <label className="grid gap-1">降噪
         <select className="rounded border border-zinc-700 bg-zinc-950 p-2" value={voice.denoiseMode}
           onChange={event => voice.switchDenoiseMode(event.target.value as DenoiseMode)}>
@@ -155,7 +150,7 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
             value={voice.detectorLevel} className="w-full" />
         </label>}
       </>}
-      <button type="button" className="justify-self-start rounded bg-zinc-800 px-3 py-2"
+      {settings.mode === 'ptt' && <button type="button" className="justify-self-start rounded bg-zinc-800 px-3 py-2"
         onClick={() => { setBinding(true); setMessage(''); }}
         onBlur={() => setBinding(false)}
         onKeyDown={event => {
@@ -168,7 +163,7 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
           setBinding(false);
         }}>
         {binding ? '按下新的快捷键' : `按键说话键 ${settings.key.replace(/^(Key|Digit)/, '')}`}
-      </button>
+      </button>}
       {settings.mode === 'ptt' && <p className="text-zinc-400">进房后麦克风待命，按住发话，松开闭麦。</p>}
       <div className="grid gap-2 border-t border-zinc-700 pt-3">
         <button type="button" className="justify-self-start rounded bg-sky-800 px-3 py-2" onClick={() => {
@@ -203,6 +198,12 @@ export function VoiceSettingsDialog({ voice, sharing, onClose }: Props) {
         {testing && sharing && <p className="text-zinc-400">投屏时只测试电平。</p>}
         {(voice.status || message) && <p role="status" className="text-zinc-300">{voice.status} {message}</p>}
       </div>
-    </div>
-  </dialog>;
+      <button className="ss-reset" type="button" onClick={()=>{
+        stopTest();
+        const {input,gain,mode,key,sensitivity,denoise}=defaultVoiceSettings;
+        updateSettings({input,gain,mode,key,sensitivity,denoise});
+        setMessage('已恢复麦克风默认设置，并关闭发言。');
+      }}>恢复麦克风默认设置</button>
+      </>}
+  </div>;
 }

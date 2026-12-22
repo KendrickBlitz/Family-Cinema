@@ -1,6 +1,8 @@
 import { Room, RoomEvent, Track, type RemoteTrackPublication, type Participant, type RemoteParticipant, type TrackPublishOptions } from 'livekit-client';
+import type { Endpoint, RoomSignal } from './mediaRecovery';
 import { decryptJsonPayload, encryptJsonPayload } from './e2eeCrypto';
 
+import {chooseSmart,codecs,encodeTimes,validTimings,validWatch,type EncodeReport,type WatchSample,type AudiencePerf} from './smartCodec';
 import { ScreenHistory, nackTopic, patchTopic } from './screenRepair';
 import type { ScreenRate } from './screenRate';
 import { ScreenPlayout, RelayQueue, SendPressure, syncTopic } from './screenPlayout';
@@ -14,9 +16,12 @@ const sources = [Track.Source.Microphone, Track.Source.ScreenShare, Track.Source
 const routers = new WeakMap<Room, PairMedia>();
 export const pairMedia = (room: Room) => routers.get(room);
 
-type Signal = { from:string; to:string; type:'hello'|'offer'|'answer'|'relay'|'probe'|'wake'|'restart'|'resumed'; sdp?:string; recover?:boolean; repair?:boolean; round?:number };
+type Signal = { from:string; to:string; type:'watchStats'|'capabilities'|'hello'|'offer'|'answer'|'relay'|'probe'|'wake'|'restart'|'resumed'; sdp?:string; recover?:boolean; repair?:boolean; avc?:number; efficient?:number; timing?:number[]; round?:number };
 type Output = {
   gatherMs?:()=>number;
+  avcTier?:number;
+  efficient?:number;
+  timing?:number[];
   syncPlayout?:boolean;
   delayScreen?:(id:string,ms:number)=>void;
   treeRole?:TreeRole;
@@ -49,6 +54,82 @@ export async function unpublishMedia(room:Room,track:MediaStreamTrack,stop:boole
 // capture and one independent WebRTC connection per reachable remote member.
 export class PairMedia {
   private readonly links = new Map<string,PeerLink>();
+  setAvcTier(tier:number){this.out.avcTier=tier}
+  setEfficientMask(mask:number){
+    this.out.efficient=mask;
+    for(const link of this.links.values())link.announceCapabilities();
+  }
+  compressionCodec(height:number,expected:readonly string[],hardware:{av1:boolean;h265:boolean;h264:boolean}){
+    if(!this.enabled || !this.tree || !this.playout || this.disposed ||
+      !this.links.size || expected.some(id=>!this.links.has(id)))return;
+    let mask=15;
+    for(const link of this.links.values()){
+      if(link.path==='checking')return;
+      mask&=link.efficient;
+    }
+    const tier=height>1080?4:1;
+    if(hardware.av1 && (mask&tier))return 'av1';
+    if(hardware.h265 && (mask&(tier*2)))return 'h265';
+    if(hardware.h264 && this.canSendAvc(height,expected))return 'h264';
+  }
+  setDecodeTimings(timing:number[]){
+    if(!validTimings(timing)||this.disposed||this.out.timing===timing)return;
+    this.out.timing=timing;
+    for(const link of this.links.values())link.announceCapabilities();
+  }
+  private conditions?:{at:number;local:boolean;budget?:number;rtt?:number;loss?:number};
+  smartPlan(expected:readonly string[],report:EncodeReport,opts:{height:number;fps:number;motion:boolean;preferQuality:boolean;limit:number},current?:import('./smartCodec').NativeCodec){
+    if(!this.enabled || !this.tree || !this.playout || this.disposed || !this.links.size ||
+      expected.some(id=>!this.links.has(id)))return;
+    const viewers={} as Record<typeof codecs[number],AudiencePerf>;
+    const tier=opts.height>1080;
+    for(const [index,codec] of codecs.entries()){
+      let decodeMs=0,overloaded=false;
+      const available=[...this.links.values()].every(link=>{
+        const supported=codec==='h264'?link.avcTier>=(tier?51:42):!!(link.efficient & ((tier?4:1)*(codec==='av1'?1:2)));
+        const ms=link.timing?.[index+(tier?3:0)];
+        if(!supported || link.path==='checking'||!ms || ms<0)return false;
+        const real=link.recentDecode.get(codec);
+        decodeMs=Math.max(decodeMs,ms);
+        if(real && real.codec===codec && real.height===opts.height && performance.now()-real.at<60000){
+          // Pipeline latency is not the per-frame processing cost. Penalize
+          // only sustained decoder pressure, never a low-refresh display.
+          if(real.strikes>=2)overloaded=true;
+        }
+        return true;
+      });
+      viewers[codec]={available,decodeMs,overloaded};
+    }
+    const net=this.conditions && performance.now()-this.conditions.at<6500 ? this.conditions:undefined;
+    if(current && !net)return;
+    return chooseSmart({...opts,viewers,encoders:encodeTimes(report),local:net?.local??false,
+      budget:net?.budget,rtt:net?.rtt,loss:net?.loss,estimate:rate=>this.tree!.preview(rate)},current);
+  }
+  sendWatch(id:string,stream:number,sample:WatchSample){
+    if(this.disposed||!this.playout||!this.out.allowScreen(id))return;
+    this.links.get(id)?.sendWatch(stream,sample);
+  }
+  watchSummary(){
+    const stream=this.tree?.currentStream;
+    if(stream===undefined)return;
+    const now=performance.now();
+    const result:Record<string,WatchSample>={};
+    for(const [id,link] of this.links){
+      const s=link.watch;
+      if(s && stream===s.stream && now-s.at<3500 && !this.mutedVideo.has(link.sid))result[id]=s.value;
+    }
+    return result;
+  }
+  // Treat missing capability or a missing media session as legacy. A room
+  // identity can be reused on reconnect, so read only the current link.
+  canSendAvc(height:number,expected:Iterable<string>=[]){
+    if(!this.tree || !this.enabled || this.disposed)return false;
+    for(const id of expected)if(!this.links.has(id))return false;
+    for(const link of this.links.values()){
+      if(link.path==='checking' || link.avcTier<(height>1080?51:42))return false;
+    }
+    return true;
+  }
   private readonly inputs = new Map<number,Input>();
   private relayIds:string[] = [];
   private videoRelayIds: string[] = [];
@@ -56,14 +137,46 @@ export class PairMedia {
   private readonly mutedAudio = new Set<string>();
   private localMask = 7;
 
-  setInterest(peer: RemoteParticipant, video: boolean, audio: boolean) {
-    if (this.links.get(peer.identity)?.member !== peer) return;
+  private healthTimer?:number;
+  private channel?:RoomSignal;
+  useSignal(channel:RoomSignal){
+    this.channel=channel;
+    this.refresh();
+  }
+  inbound=(peer:Endpoint,data:Uint8Array)=>this.links.get(peer.identity)?.signal(data,peer);
+  onDirect?:(viewers:Map<string,boolean>)=>void;
+  hasDirect(id?:string){
+    if(id)return this.links.get(id)?.path==='direct';
+    for(const link of this.links.values())if(link.path==='direct')return true;
+    return false;
+  }
+  directIds(){return [...this.links].filter(([,l])=>l.path==='direct').map(([id])=>id)}
+  requestAvc(id:string,stream:number,codec:'av1'|'h265'){
+    const link=this.links.get(id);
+    return !!(link?.path==='direct'&&link.note('avcFallback:'+stream+':'+codec));
+  }
+  requestDirectKey(id:string){
+    const link=this.links.get(id);
+    return !!(link?.path==='direct' && link.independent && link.note('keyframe'));
+  }
+  private audience(){
+    if(!this.onDirect)return;
+    const viewers=new Map<string,boolean>();
+    for(const [id,link] of this.links)if(link.independent && link.path==='direct')
+      viewers.set(id,!this.mutedVideo.has(link.sid));
+    this.onDirect(viewers);
+  }
+  setInterest(remote: Endpoint, video: boolean, audio: boolean) {
+    const peer=this.links.get(remote.identity)?.member;
+    if (!peer || (peer!==remote && this.room.remoteParticipants.get(remote.identity)!==remote)) return;
     if (this.mutedVideo.has(peer.sid) === !video && this.mutedAudio.has(peer.sid) === !audio) return;
+    if(!video)this.links.get(remote.identity)!.watch=undefined;
     if (video) this.mutedVideo.delete(peer.sid);
     else this.mutedVideo.add(peer.sid);
     if (audio) this.mutedAudio.delete(peer.sid);
     else this.mutedAudio.add(peer.sid);
     this.tree?.setWatching(peer.sid, video);
+    this.audience();
     this.refreshVideoRelays();
     if (this.inputs.has(1) || this.inputs.has(2)) this.queueRoute(true);
     if (video) this.onRouteReady?.();
@@ -78,6 +191,35 @@ export class PairMedia {
       const healthy=link.observe(sample[id],serverRtt);
       this.tree?.tryDirect(link.sid,performance.now(),healthy);
     }
+  }
+  // Mesh signalling and LiveKit assign different session IDs. Map only an
+  // authenticated current participant, never a stale or user-supplied SID.
+  videoSession(peer:Endpoint) {
+    if(this.room.remoteParticipants.get(peer.identity)!==peer)return undefined;
+    const link=this.links.get(peer.identity);
+    return link?.path==='direct'?link.sid:undefined;
+  }
+  private availableVideoRelays(){
+    const ready=new Set<string>();
+    if(this.room.state==='connected')for(const [id,link] of this.links){
+      if(link.path==='direct' && this.room.remoteParticipants.has(id))ready.add(link.sid);
+    }
+    return ready;
+  }
+  updateDistribution(mbps:number|undefined, routes:Record<string,{kind?:string;rtt?:number}>,serverRtt?:number,sharedExit?:boolean,loss?:number,rttMs?:number){
+    if(!this.tree)return;
+    this.conditions={at:performance.now(),budget:mbps===undefined?undefined:mbps*1e6,loss,rtt:rttMs,
+      local:this.links.size>0 && [...this.links.keys()].every(id=>routes[id]?.kind==='lan'||routes[id]?.kind==='local')};
+    if(mbps===undefined && !sharedExit){this.tree.setDistribution(undefined,sharedExit);return}
+    const local=new Set<string>(),rtt=new Map<string,number>();
+    for(const [id,link] of this.links){
+      const route=routes[id];
+      if(route?.kind==='lan'||route?.kind==='local')local.add(link.sid);
+      if(route?.rtt!==undefined)rtt.set(link.sid,route.rtt);
+    }
+    this.tree.setDistribution({upload:(mbps??0)*1e6,unknownCapacity:mbps===undefined,
+      local,rtt,serverRtt,sharedExit,serverViewers:this.videoRelayIds.length,
+      reachable:this.availableVideoRelays(),serverActive:!!this.videoRelayIds.length});
   }
   topology(){
     const ids=new Map(Array.from(this.links,([id,peer])=>[peer.sid,id] as const));
@@ -118,12 +260,14 @@ export class PairMedia {
       const link = this.links.get(id);
       return link && !this.mutedVideo.has(link.sid);
     });
+    this.tree?.setServerState(this.availableVideoRelays(),!!this.videoRelayIds.length,this.videoRelayIds.length);
   }
   private sending = Promise.resolve();
   private disposed = false;
   private relaySpeakers:string[] = [];
   private lastSpeakers = '';
   path:MediaPath = 'waiting';
+  activeMode?:{codec:string;height:number};
   rate?:ScreenRate;
   readonly playout?:ScreenPlayout;
   observeRate(size:number,leaves?:ReadonlyMap<string,string>){
@@ -137,11 +281,12 @@ export class PairMedia {
       }
       if(relay)paths.set('sfu',this.relayQueue?.backlog??0);
       return paths;
-    });
+    },this.tree?.sharedRate);
   }
   readonly relayQueue?:RelayQueue;
   readonly tree?: VideoTree;
-  onFrame?: (packet:Uint8Array, peer:RemoteParticipant, forwarded:boolean)=>void;
+  onFrame?: (packet:Uint8Array, peer:Endpoint, forwarded:boolean)=>void;
+  onAvcFallback?:(id:string,stream:number,codec:string)=>void;
   onRouteReady?: ()=>void;
 
   private readonly room:Room;
@@ -160,6 +305,7 @@ export class PairMedia {
     if(next!=='none')this.online();
   };
   private online=()=>{
+    this.conditions=undefined;
     for(const link of this.links.values())link.recheck();
   };
   constructor(room:Room,key:string,host:string,out:Output,enabled=true) {
@@ -169,10 +315,13 @@ export class PairMedia {
     this.out=out;
     this.enabled=enabled;
     if (enabled && out.treeRole && out.treeRole!=='off') {
-      this.tree=new VideoTree(out.treeRole,text=>out.treeStatus?.(text),()=>this.onRouteReady?.(),out.treeBudget===0?12:out.treeBudget);
+      this.tree=new VideoTree(out.treeRole,text=>out.treeStatus?.(text),()=>this.onRouteReady?.(),out.treeBudget);
     }
     if(out.syncPlayout){
       if(enabled)this.history=new ScreenHistory();
+      if(this.tree && this.history)this.tree.rescue=(stream,peer)=>{
+        if(this.repairAudience.has(peer.sid))this.history?.rescue(stream,peer.sid,p=>peer.forward(p));
+      };
       this.relayQueue=new RelayQueue();
       this.playout=new ScreenPlayout({
         send:(id,msg)=>{
@@ -185,7 +334,7 @@ export class PairMedia {
         receiver:id=>{
           const l=this.links.get(id);
           if(l?.path==='direct')return l.audioReceiver();
-          return l?.member.getTrackPublication(Track.Source.ScreenShareAudio)?.track?.receiver;
+          return room.remoteParticipants.get(id)?.getTrackPublication(Track.Source.ScreenShareAudio)?.track?.receiver;
         },
         audio:(id,ms)=>out.delayScreen?.(id,ms)
       });
@@ -194,6 +343,20 @@ export class PairMedia {
       window.addEventListener?.('online',this.online);
       this.network?.addEventListener('change',this.networkChanged);
     }
+    // Check publication presence, never audio volume (silence and PTT are normal).
+    // No frame reads, bandwidth probes or extra tracks on the healthy path.
+    this.healthTimer=window.setInterval(()=>{
+      if(this.disposed || !this.relayIds.length || room.state!=='connected')return;
+      for(const [index,input] of this.inputs){
+        if(input.track.readyState!=='live')continue;
+        const published=room.localParticipant.getTrackPublication?.(sources[index])?.track;
+        if(published?.mediaStreamTrack===input.track){input.relayed=true;continue}
+        if(published)continue;
+        if(input.relayed)input.relayed=false;
+        this.queueRoute();
+        break;
+      }
+    },5000);
     routers.set(room,this);
     room.on(RoomEvent.DataReceived,this.signal)
       .on(RoomEvent.ParticipantConnected,this.refresh)
@@ -202,7 +365,7 @@ export class PairMedia {
       .on(RoomEvent.Reconnected,this.refresh)
       .on(RoomEvent.TrackPublished,this.publication)
       .on(RoomEvent.ActiveSpeakersChanged,this.speakers)
-      .on(RoomEvent.Disconnected,this.clear);
+      .on(RoomEvent.Disconnected,this.offline);
     out.path('waiting',{});
   }
 
@@ -262,6 +425,7 @@ export class PairMedia {
     }));
     if (this.disposed || input.track.readyState==='ended') return;
     const local=this.room.localParticipant;
+    if (this.room.state!=='connected') return;
     if (!this.relayIds.length && input.relayed) {
       await local.unpublishTrack(track,false);
       input.relayed=false;
@@ -285,9 +449,9 @@ export class PairMedia {
       topic:nackTopic,reliable:true,destinationIdentities:[id],
     }).catch(()=>{});
   }
-  isRelay(peer:RemoteParticipant) {
+  isRelay(peer:Endpoint) {
     const link=this.links.get(peer.identity);
-    return link?.member===peer && link.path==='relay';
+    return this.room.remoteParticipants.get(peer.identity)===peer && link?.path==='relay';
   }
   private publication = (pub:RemoteTrackPublication,peer:RemoteParticipant) => {
     const want=this.isRelay(peer);
@@ -295,11 +459,11 @@ export class PairMedia {
   };
   private signal = (bytes:Uint8Array,who?:RemoteParticipant,_kind?:unknown,name?:string) => {
     if(!who || bytes.length>15000)return;
-    if(name===syncTopic && bytes.length<=220 && this.links.get(who.identity)?.member===who)
+    if(name===syncTopic && bytes.length<=220 && this.room.remoteParticipants.get(who.identity)===who)
       return this.playout?.message(who.identity,new TextDecoder().decode(bytes));
     if(name===nackTopic){
       const link=this.links.get(who.identity);
-      if(!link || link.member!==who || !link.repair || link.sid!==who.sid ||
+      if(!link || this.room.remoteParticipants.get(who.identity)!==who || !link.repair ||
          this.mutedVideo.has(link.sid) || this.room.state!=='connected' ||
          (this.relayQueue?.backlog??0)>256*1024)return;
       const repair=this.history?.select(link.sid,bytes);
@@ -318,9 +482,20 @@ export class PairMedia {
     const link=this.links.get(who.identity);
     if (link?.member===who) link.signal(bytes,who);
   };
-  private refresh = () => {
-    if (this.disposed || this.room.state!=='connected') return;
-    const peers=this.room.remoteParticipants;
+  private offline=()=>{
+    for(const input of this.inputs.values())input.relayed=false;
+    this.relaySpeakers=[];
+    this.relayQueue?.clear();
+    if(!this.channel && !this.inputs.size)return this.clear();
+    this.refresh(true);
+  };
+  refresh = (offline:unknown=false) => {
+    if (this.disposed) return;
+    const peers=new Map<string,Endpoint>();
+    if(offline!==true && this.room.state==='connected'){
+      for(const [id,p] of this.room.remoteParticipants)peers.set(id,p);
+    } else if(!this.channel && offline!==true)return;
+    for(const [id,p] of this.channel?.peers??[])peers.set(id,p);
     for (const [id,link] of this.links) {
       const current=peers.get(id);
       if (current===link.member && current.sid===link.sid) continue;
@@ -333,7 +508,9 @@ export class PairMedia {
     }
     for (const peer of peers.values()) {
       if (this.links.has(peer.identity)) continue;
+      const channel=this.channel?.peers.get(peer.identity)===peer ? this.channel : undefined;
       const link=new PeerLink(this.room,this.key,this.host,peer,this.out,{
+        mode:()=>this.activeMode,stream:()=>this.mutedVideo.has(peer.sid)?undefined:this.tree?.currentStream,
         changed:this.reconcile,
         prepare:async()=>{
           // Warm the same capture, without mounting a second playback pipeline.
@@ -343,7 +520,25 @@ export class PairMedia {
           }
         },
         speaking:this.updateSpeakers,
-        control:text=>text.startsWith('clock:')?this.playout?.message(peer.identity,text.slice(6)):this.tree?.control(peer.sid,text,this.out.allowScreen(peer.identity)),
+        control:text=>{
+          if(text.startsWith('avcFallback:')){
+            const m=/^avcFallback:(\d{1,10}):(h265|av1)$/.exec(text);
+            if(m&&this.links.get(peer.identity)===link&&link.path==='direct'&&!this.mutedVideo.has(link.sid))
+              this.onAvcFallback?.(peer.identity,Number(m[1]),m[2]);
+            return;
+          }
+          if(text.startsWith('screenStat:')){
+            if(this.links.get(peer.identity)===link)link.readWatch(text.slice(11));
+            return;
+          }
+          if(channel && text==='keyframe')return this.onRouteReady?.();
+          if(channel && /^watch:[0-7]$/.test(text)){
+            const mask=Number(text.slice(6));
+            return this.setInterest(peer,!!(mask&2),!!(mask&4));
+          }
+          if(text.startsWith('clock:'))this.playout?.message(peer.identity,text.slice(6));
+          else this.tree?.control(peer.sid,text,this.out.allowScreen(peer.identity));
+        },
         video:(packet,member)=>{
           if (this.out.allowScreen(member.identity)) {
             this.tree?.forward(member.sid,packet);
@@ -358,7 +553,7 @@ export class PairMedia {
             }
           }
         }
-      });
+      },channel);
       link.setLocalMask(this.localMask);
       this.links.set(peer.identity,link);
       link.start(this.enabled);
@@ -372,15 +567,18 @@ export class PairMedia {
     let direct=0,checking=0;
     for (const [id,link] of this.links) {
       paths[id]=link.path;
-      if (link.path==='relay') relay.push(id);
+      if (link.path==='relay' && (this.room.state!=='connected'||!this.room.remoteParticipants.has(id))){
+        paths[id]='checking'; checking++;
+      } else if (link.path==='relay') relay.push(id);
       else if (link.path==='direct') direct++;
       else checking++;
     }
     this.path=direct && relay.length ? 'mixed' : checking ? 'checking' :
       direct ? 'direct' : relay.length ? 'relay' : 'waiting';
     this.relayIds=relay;
+    this.audience();
     this.refreshVideoRelays();
-    this.tree?.sync([...this.links.values()].filter(link=>link.path==='direct'),this.room.localParticipant.sid,this.mutedVideo);
+    this.tree?.sync([...this.links.values()].filter(link=>link.path==='direct'),this.channel?.self?.sid??this.room.localParticipant.sid,this.mutedVideo);
     this.out.path(this.path,paths);
     // Both ends enforce the route. No duplicate RTP subscription for a
     // direct peer even when someone else subscribes to this publication.
@@ -388,7 +586,8 @@ export class PairMedia {
       this.room.localParticipant.setTrackSubscriptionPermissions(false,
         relay.map(participantIdentity=>({participantIdentity,allowAll:true})));
       for (const link of this.links.values()) {
-        for (const pub of link.member.trackPublications.values()) this.publication(pub,link.member);
+        const remote=this.room.remoteParticipants.get(link.member.identity);
+        if(remote)for (const pub of remote.trackPublications.values()) this.publication(pub,remote);
       }
     }
     this.updateSpeakers();
@@ -404,7 +603,7 @@ export class PairMedia {
     for (const [id,link] of this.links) {
       if (link.path==='direct' && link.talking) active.push(id);
     }
-    if (this.out.localSpeaking()) active.push(this.room.localParticipant.identity);
+    if (this.out.localSpeaking()) active.push(this.channel?.self?.identity??this.room.localParticipant.identity);
     const signature=active.sort().join(',');
     if (signature!==this.lastSpeakers) {
       this.lastSpeakers=signature;
@@ -416,8 +615,10 @@ export class PairMedia {
   sendFrame(packet:Uint8Array<ArrayBuffer>,leaves?:ReadonlyMap<string,string>) {
     let extra:string[]|undefined;
     for (const [id,link] of this.links) {
-      if(link.path!=='direct'||leaves?.has(link.sid)||!this.needsPacket(link.sid))continue;
-      if(this.tree && (this.tree.usesServer(link.sid) ||
+      if(link.path!=='direct'||!this.needsPacket(link.sid))continue;
+      if(this.tree?.warming(link.sid) && link.queued()<96*1024)link.forward(packet);
+      if(leaves?.has(link.sid))continue;
+      if(this.room.state==='connected' && this.room.remoteParticipants.has(id) && this.tree && (this.tree.usesServer(link.sid) ||
           (link.congested(packet) && (link.queued()>512*1024 || !this.rate?.draining(performance.now())) && this.tree.relayVideo(link.sid)))) {
         (extra??=[]).push(id);
       } else link.sendFrame(packet);
@@ -441,6 +642,8 @@ export class PairMedia {
   };
   dispose() {
     this.disposed=true;
+    clearInterval(this.healthTimer);
+    this.channel?.dispose();
     this.tree?.sync([]);
     this.clear();
     this.inputs.clear();
@@ -451,7 +654,7 @@ export class PairMedia {
       .off(RoomEvent.Reconnected,this.refresh)
       .off(RoomEvent.TrackPublished,this.publication)
       .off(RoomEvent.ActiveSpeakersChanged,this.speakers)
-      .off(RoomEvent.Disconnected,this.clear);
+      .off(RoomEvent.Disconnected,this.offline);
     window.removeEventListener?.('online',this.online);
     this.network?.removeEventListener('change',this.networkChanged);
     routers.delete(this.room);
@@ -459,11 +662,13 @@ export class PairMedia {
 }
 
 type Callbacks={
+  mode:()=>{codec:string;height:number}|undefined;
+  stream:()=>number|undefined;
   changed:()=>void;
   prepare:()=>Promise<void>;
   speaking:()=>void;
   control:(text:string)=>void;
-  video:(packet:Uint8Array<ArrayBuffer>,peer:RemoteParticipant)=>void;
+  video:(packet:Uint8Array<ArrayBuffer>,peer:Endpoint)=>void;
 };
 
 class PeerLink {
@@ -471,7 +676,7 @@ class PeerLink {
   private key: string;
   private stun: string;
   private out: Output;
-  private peer?: RemoteParticipant;
+  private peer?: Endpoint;
   private pc?: RTCPeerConnection;
   stats(){return this.pc?.getStats()}
   private control?: RTCDataChannel;
@@ -493,6 +698,37 @@ class PeerLink {
   private receivedHello = false;
   private enabled=false;
   repair=false;
+  avcTier=0;
+  efficient=0;
+  timing?:number[];
+  watch?:{at:number;stream:number;value:WatchSample};
+  // A healthy fallback must not erase the failed codec's recent history.
+  readonly recentDecode=new Map<string,{at:number;codec:string;height:number;strikes:number;stream:number}>();
+  sendWatch(stream:number,sample:WatchSample){
+    if(!this.timing)return;
+    const text=JSON.stringify([stream,sample]);
+    if(this.path==='direct' && this.note('screenStat:'+text))return;
+    if(this.path==='relay')void this.send('watchStats',text);
+  }
+  readWatch(text:string,current=this.callbacks.stream()){
+    if(current===undefined||!this.timing||text.length>240)return;
+    try{
+      const [stream,value]=JSON.parse(text);
+      const now=performance.now();
+      if(stream!==current||!validWatch(value)|| (this.watch && this.watch.stream===stream && now-this.watch.at<600))return;
+      this.watch={stream,value,at:now};
+      const mode=this.callbacks.mode();
+      if(mode && value.received>10){
+        const last=this.recentDecode.get(mode.codec);
+        const prev=last && last.stream===stream && now-last.at<3000 ? last.strikes:0;
+        const behind=value.decoded<value.received*.85 && value.screen<value.received*.85;
+        const pressure=value.queue>=3 || value.decodeMs>1000/value.received || value.decoded===0;
+        const strikes=behind && pressure?Math.min(4,prev+1):Math.max(0,prev-1);
+        this.recentDecode.set(mode.codec,{at:now,...mode,stream,strikes});
+      }
+    }catch{/* invalid control frame */}
+  }
+  announceCapabilities(){void this.send('capabilities')}
   private compatible=false;
   private round=0;
   private retryTimer?:number;
@@ -522,6 +758,10 @@ class PeerLink {
     if(this.path!=='direct'||!sample){this.degraded=0;return false}
     this.localPath=sample.kind==='lan'||sample.kind==='local';
     const delay=sample.rtt,loss=sample.loss??0;
+    if(this.channel && (this.room.state!=='connected' || !this.room.remoteParticipants.has(this.member.identity))){
+      this.degraded=0;
+      return false;
+    }
     if((delay!==undefined && delay>Math.max(280,serverRtt+130))||loss>12){
       if(++this.degraded>=3)this.fallback();
       return false;
@@ -531,10 +771,15 @@ class PeerLink {
   }
   path:LinkPath='checking';
   talking=false;
-  readonly member:RemoteParticipant;
+  readonly member:Endpoint;
+  private readonly channel?:RoomSignal;
+  get independent(){return !!this.channel}
+  private get me(){return this.channel?.self??this.room.localParticipant}
+  private get online(){return this.channel ? this.channel.online : this.room.state==='connected'}
   readonly sid:string;
   private readonly callbacks:Callbacks;
-  constructor(room:Room,key:string,host:string,peer:RemoteParticipant,out:Output,callbacks:Callbacks) {
+  constructor(room:Room,key:string,host:string,peer:Endpoint,out:Output,callbacks:Callbacks,channel?:RoomSignal) {
+    this.channel=channel;
     this.room=room;
     this.key=key;
     this.stun='stun:'+host+':13478';
@@ -586,10 +831,10 @@ class PeerLink {
   // refresh ICE in place, leaving the existing DTLS and media tracks intact.
   recheck(){
     if(this.disposed||!this.compatible||!this.enabled||this.probing||this.path==='checking'||
-       this.room.state!=='connected'||performance.now()-this.lastCheck<30000)return;
+       !this.online||performance.now()-this.lastCheck<30000)return;
     if(this.path==='direct' && this.localPath)return;
     this.lastCheck=performance.now();
-    if(this.room.localParticipant.identity>this.member.identity)return void this.send('wake');
+    if(this.me.identity>this.member.identity)return void this.send('wake');
     if(this.path==='relay'){
       clearTimeout(this.retryTimer);
       this.retryTimer=undefined;
@@ -614,24 +859,25 @@ class PeerLink {
     const peer = this.peer;
     if (!peer) return;
     const round=this.round;
-    const me = this.room.localParticipant;
+    const me = this.me;
     try {
-      // Bind the encrypted DTLS fingerprints to both current LiveKit sessions.
-      const data = await encryptJsonPayload(this.key,{from:me.sid,to:peer.sid,type,sdp,recover:this.enabled,repair:this.enabled && !!this.out.syncPlayout,round});
-      if (peer!==this.peer || round!==this.round || this.disposed || (this.path==='relay'&&!this.probing&&type!=='relay'&&type!=='wake')) return;
+      // Bind the encrypted DTLS fingerprints to both current signaling sessions.
+      const data = await encryptJsonPayload(this.key,{from:me.sid,to:peer.sid,type,sdp,recover:this.enabled,repair:this.enabled && !!this.out.syncPlayout,avc:this.out.avcTier,efficient:this.out.efficient,timing:this.out.timing,round});
+      if (peer!==this.peer || round!==this.round || this.disposed || (this.path==='relay'&&!this.probing&&type!=='relay'&&type!=='wake'&&type!=='capabilities'&&type!=='watchStats')) return;
+      if(this.channel)return this.channel.send(peer,data);
       const bytes = new TextEncoder().encode(data);
       if (bytes.length>15000) throw Error('SDP too large');
-      await me.publishData(bytes,{reliable:true,topic,destinationIdentities:[peer.identity]});
+      await this.room.localParticipant.publishData(bytes,{reliable:true,topic,destinationIdentities:[peer.identity]});
     } catch {
-      if(type==='wake'||type==='restart'||type==='resumed')return;
+      if(type==='watchStats'||type==='capabilities'||type==='wake'||type==='restart'||type==='resumed')return;
       if (type!=='relay' && peer===this.peer && round===this.round) this.fallback();
     }
   }
-  signal(bytes:Uint8Array,who:RemoteParticipant) {
+  signal(bytes:Uint8Array,who:Endpoint) {
     if (this.disposed || who!==this.peer) return;
     this.receiving = this.receiving.then(async()=>{
       const msg = await decryptJsonPayload<Signal>(this.key,new TextDecoder().decode(bytes));
-      const me = this.room.localParticipant;
+      const me = this.me;
       if (who!==this.peer || !msg || msg.to!==me.sid || msg.from!==who.sid) return;
       const first = me.identity < who.identity;
       const round=msg.round??0;
@@ -644,6 +890,14 @@ class PeerLink {
         return;
       }
       if(round!==this.round)return;
+      if(msg.type==='watchStats'){
+        if(typeof msg.sdp==='string')this.readWatch(msg.sdp,this.callbacks.stream());
+        return;
+      }
+      if(validTimings(msg.timing))this.timing=msg.timing;
+      if(msg.avc===42 || msg.avc===51)this.avcTier=msg.avc;
+      if(msg.efficient!==undefined && Number.isInteger(msg.efficient) && msg.efficient>=0 && msg.efficient<=15)this.efficient=msg.efficient;
+      if(msg.type==='capabilities')return;
       if(msg.repair===true)this.repair=true;
       if(msg.recover===true)this.compatible=true;
       if(msg.type==='relay'){
@@ -761,6 +1015,7 @@ class PeerLink {
         this.probing=false;
         this.stableSince=performance.now();
         this.path='direct';
+        if(this.channel)this.note('watch:'+this.localMask);
         // Replace any SFU input before an asynchronous unsubscribe arrives.
         this.mount();
         this.callbacks.changed();
@@ -816,7 +1071,10 @@ class PeerLink {
   private localMask = 7;
   setLocalMask(mask: number) {
     this.localMask = mask;
-    if (this.path === 'direct') this.mount();
+    if (this.path === 'direct') {
+      if(this.channel)this.note('watch:'+mask);
+      this.mount();
+    }
   }
   private mount() {
     if (!this.peer) return;
@@ -908,12 +1166,12 @@ class PeerLink {
   // both endpoints confirm a warm replacement; never swap a live capture.
   private scheduleRetry(early?:number){
     if(this.disposed || !this.enabled || !this.compatible || this.retryTimer!==undefined ||
-       this.path!=='relay' || this.probing || this.room.localParticipant.identity>=this.member.identity)return;
+       this.path!=='relay' || this.probing || this.me.identity>=this.member.identity)return;
     const delay=early??Math.min(120000,9000*2**Math.min(4,this.failures));
     this.retryTimer=window.setTimeout(()=>{
       this.retryTimer=undefined;
       if(this.disposed || this.path!=='relay'|| !this.enabled || !this.compatible)return;
-      if(this.room.state!=='connected')return this.scheduleRetry();
+      if(!this.online)return this.scheduleRetry();
       this.beginProbe(this.round+1);
       try{
         const pc=this.createConnection();

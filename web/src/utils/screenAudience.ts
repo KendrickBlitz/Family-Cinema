@@ -26,7 +26,12 @@ export class ScreenAudience {
   private timer?: ReturnType<typeof setTimeout>;
   private lastCount = -1;
   standby = false;
-  viewers = new Map<string, RemoteParticipant>();
+  private direct = new Map<string,boolean>();
+  setDirect(viewers:Map<string,boolean>){
+    this.direct=viewers;
+    this.refresh();
+  }
+  viewers = new Map<string, Pick<RemoteParticipant,'identity'>>();
   destinations: string[] = [];
 
   constructor(room: Room, update: (state: AudienceState) => void) {
@@ -102,6 +107,11 @@ export class ScreenAudience {
     // A legacy viewer has no opt-out protocol. Include them until explicitly disabled.
     const peers = this.room.remoteParticipants;
     this.viewers = new Map([...peers].filter(([, p]) => !this.disabled.has(p.sid)));
+    // A direct viewer can be active while the SFU is entirely unreachable.
+    for(const [id,watching] of this.direct){
+      if(watching)this.viewers.set(id,{identity:id});
+      else this.viewers.delete(id);
+    }
     this.destinations = [...this.viewers.keys()];
     if (!this.sharing || !this.canSleep || this.viewers.size) {
       clearTimeout(this.timer);

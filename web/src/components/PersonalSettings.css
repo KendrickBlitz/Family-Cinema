@@ -1,0 +1,135 @@
+/* The panel is a top-layer dialog. No backdrop filter or canvas capture
+   over a moving movie. Only the current category mounts a settings page. */
+.ss-settings {
+  --ss-accent:color-mix(in srgb,var(--ss-team) 64%,#f1f6fa);
+  --ss-on:color-mix(in srgb,var(--ss-accent) 12%,#14171c);
+  --rp-warm:var(--ss-accent);--rp-line:#ffffff14;--rp-sub:#a8b1bf;
+  --rp-ink:#f2f4f7;--rp-ease:cubic-bezier(.22,.76,.3,1);
+  --ss-field:#242830;--ss-radius:10px;
+  margin:auto; padding:0; width:min(884px,calc(100vw - 44px)); height:min(642px,calc(100dvh - 44px));
+  max-width:none;max-height:none;overflow:hidden;border:1px solid #ffffff20;
+  color:var(--rp-ink);background:#191c22;box-shadow:0 26px 80px #0008;
+  color-scheme:dark;border-radius:20px; font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  accent-color:var(--ss-accent);text-align:left;
+}
+.ss-settings::backdrop {background:rgb(5 7 11/.56)}
+.ss-layout {height:100%;display:grid;grid-template-columns:198px minmax(0,1fr);grid-template-rows:56px minmax(0,1fr)}
+.ss-header {grid-column:1/-1;display:flex;align-items:center;gap:10px;background:#15181e;border-bottom:1px solid var(--rp-line);padding:0 16px 0 23px}
+.ss-header>svg {color:var(--ss-accent)}
+.ss-header strong {font-weight:600;letter-spacing:.04em;font-size:15px;margin-right:auto}
+.ss-settings button {transition:color .14s,background-color .14s}
+.ss-settings button:disabled,.ss-settings label:has(>input:disabled){opacity:.52;cursor:not-allowed}
+.ss-settings :focus-visible {outline:2px solid var(--ss-accent);outline-offset:2px}
+.ss-settings .ss-close {width:32px;height:32px;display:grid;place-items:center;border-radius:50%;color:var(--rp-sub)}
+.ss-settings .ss-close:hover,.ss-nav button:hover,.ss-settings .ss-button:hover,.ss-settings button.ss-row:hover {background-color:#ffffff0c;color:var(--rp-ink)}
+.ss-nav,.ss-content {overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#525860 transparent}
+.ss-nav {background:#14171d;border-right:1px solid var(--rp-line);padding:6px 12px 12px}
+.ss-nav section>div {color:#919aa8;font-size:12px;letter-spacing:.1em;margin:11px 11px 4px}
+.ss-nav button {display:flex;align-items:center;width:100%;gap:11px;padding:0 11px;min-height:36px;color:#c6cdd7;border-radius:9px;font-size:13px;margin:1px 0}
+.ss-nav button svg:first-child {opacity:.9}
+.ss-nav button svg:nth-child(2){margin-left:auto}
+.ss-nav button[aria-current] {font-weight:600;background:var(--ss-on);color:var(--ss-accent)}
+.ss-small {display:none}
+.ss-main {min-height:0;min-width:0;display:flex;flex-direction:column;position:relative}
+.ss-page-title {padding:24px 30px 19px;display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--rp-line)}
+.ss-page-title h2 {font-size:21px;font-weight:600;line-height:1.45;margin:0 0 3px}
+.ss-page-title p,.ss-settings .ss-hint,.ss-settings .rp-picture p,.ss-settings .ss-row small,.ss-settings .ss-voice .text-xs {color:var(--rp-sub);font-size:13px;line-height:1.65}
+.ss-page-title>span {display:flex;align-items:center;gap:5px;color:#b7c1cf;font-size:12px;white-space:nowrap}
+.ss-page-title>span svg {color:var(--ss-accent)}
+.ss-content {min-width:0;min-height:0;flex:1;padding:22px 30px 30px;overflow-wrap:anywhere}
+.ss-content>* {min-width:0}
+.ss-settings .ss-row,.ss-settings :is(.rp-level,.rp-toggle) {min-height:48px;display:flex;align-items:center;gap:14px;justify-content:space-between;padding:10px 0;margin:0;width:100%;border-radius:0;font-size:14px}
+.ss-settings .ss-row+.ss-row,.ss-settings .rp-toggle+.rp-toggle {border-top:1px solid var(--rp-line)}
+.ss-settings .ss-row small {display:block;margin-top:2px}
+.ss-settings .ss-row span {min-width:0}
+.ss-settings button.ss-row {justify-content:flex-start;font-size:13px;padding:10px 12px;border-radius:var(--ss-radius);color:var(--ss-accent);background:#ffffff05;margin-top:10px}
+.ss-settings button.ss-row svg:last-child {color:var(--rp-sub);margin-left:auto}
+.ss-settings .ss-section,.ss-settings .picture-section {font-size:14px;font-weight:600;line-height:1.55;padding:0;margin:21px 0 10px}
+.ss-settings .ss-section:not(:first-child),.ss-settings .picture-section:not(:first-child) {border-top:1px solid var(--rp-line);padding-top:19px}
+.ss-settings :is(.ss-section,.picture-section):first-child {margin-top:0}
+.ss-settings .ss-hint {margin:6px 0 13px}
+.ss-settings :is(select,textarea) {border-radius:9px;border:1px solid #ffffff14;padding:8px 11px;background:var(--ss-field);max-width:100%;min-width:0;color:var(--rp-ink);font:inherit;font-size:13px}
+.ss-settings .ss-row select {max-width:65%}
+.ss-settings .rp-choice {background:#101318;display:flex;flex-wrap:wrap;border:1px solid var(--rp-line);border-radius:11px;gap:3px;padding:4px;margin:0 0 12px}
+.ss-settings .rp-choice button {min-height:34px;padding:6px 9px;flex:1 1 auto;border-radius:7px;line-height:1.5;font-size:13px;color:#b6bfcb;white-space:normal}
+.ss-settings .rp-choice button:hover {background:#ffffff0b}
+.ss-settings .rp-choice button[aria-pressed=true],.ss-settings .rp-light button[aria-pressed=true],.ss-voice button[aria-pressed=true] {color:var(--ss-accent);background:color-mix(in srgb,var(--ss-accent) 10%,#242932);font-weight:600}
+.ss-settings input[type=checkbox] {appearance:none;flex:none;width:34px;height:20px;margin:0;padding:3px;border:0;border-radius:12px;background:#525a66;transition:background-color .14s}
+.ss-settings input[type=checkbox]::before {content:"";display:block;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .14s var(--rp-ease)}
+.ss-settings input[type=checkbox]:checked {background:var(--ss-accent)}
+.ss-settings input[type=checkbox]:checked::before {transform:translateX(14px);background:#172024}
+.ss-settings input[type=range]:not(.dm-adjust-rail input){accent-color:var(--ss-accent);min-width:0;max-width:100%;height:5px}
+.ss-settings .rp-level input {flex:0 1 60%;margin-left:auto}
+.ss-settings .rp-level output {width:42px}
+.ss-settings .ss-button,.ss-settings .ss-voice button:not(.ss-reset),.ss-settings .ss-update button {background:var(--ss-field);border:1px solid var(--rp-line);border-radius:9px;color:#e1e7ee;padding:7px 13px;display:inline-flex;align-items:center;justify-content:center;gap:7px;font-size:13px}
+.ss-settings .ss-update {padding-top:0}
+.ss-settings .ss-content>button[aria-label="诊断与反馈"] {background:var(--ss-field);border:1px solid var(--rp-line);border-radius:9px;padding:8px 12px;color:var(--ss-accent);opacity:1;font-size:13px}
+.ss-settings .ss-content>button[aria-label="诊断与反馈"]:hover {background:var(--ss-on)}
+.ss-settings .ss-voice>.ss-hint {margin:-6px 0 0}
+.ss-settings .ss-reset,.ss-settings .rp-text {display:flex;align-items:center;gap:6px;font-size:12px;color:var(--rp-sub);background:transparent;border:0;margin:16px 0 0 auto;padding:6px 0}
+.ss-settings .ss-reset:hover,.ss-settings .rp-text:hover {color:var(--ss-accent)}
+.ss-settings .ss-voice {display:grid;gap:16px}
+.ss-voice label {min-width:0;gap:9px}
+.ss-voice :is(select,input[type=range]) {width:100%}
+.ss-settings .ss-voice button:hover {background:var(--ss-on);color:var(--ss-accent)}
+.ss-settings .ss-voice button.bg-sky-800 {color:var(--ss-accent);background:var(--ss-on)}
+.ss-settings .ss-avatar {display:grid;gap:14px;margin-bottom:12px}
+.ss-color {height:25px;width:25px;border-radius:50%;border:2px solid #191c22}
+.ss-color[aria-pressed=true]{outline:2px solid var(--ss-accent)}
+.ss-settings .dm-adjust {--accent:var(--ss-accent);position:static;max-height:none;width:100%;overflow:visible;padding:6px 0;background:none;border:0;box-shadow:none;font-size:13px;font-weight:400}
+.ss-settings .dm-adjust-heading {flex-wrap:wrap}
+.ss-settings .rp-picture,.ss-settings .rp-light {padding:0}
+.ss-settings .picture-advanced,.ss-settings .rp-equipment,.ss-settings .ss-content>details {background:#ffffff04;border:1px solid var(--rp-line);border-radius:12px;padding:12px 15px;margin:14px 0}
+.ss-settings summary {cursor:pointer;font-size:13px}
+.ss-settings .picture-rtx {border:none;padding:0}
+.ss-settings .picture-compare {padding:8px 10px;border-radius:10px;font-size:13px}
+.ss-settings .rp-light fieldset {min-width:0}
+.ss-message {position:absolute;bottom:16px;max-width:90%;left:50%;transform:translateX(-50%);font-size:13px;padding:9px 15px;background:#30343e;border:1px solid var(--rp-line);border-radius:10px;pointer-events:none}
+.ss-settings[data-motion=true][open] {animation:ss-window-in .18s var(--rp-ease)}
+.ss-settings[data-motion=true] .ss-content {animation:ss-change .14s var(--rp-ease)}
+.ss-settings[data-motion=false] * {transition:none!important;animation:none!important}
+@keyframes ss-window-in {from{opacity:0;transform:translateY(7px) scale(.99)}}
+@keyframes ss-change {from{opacity:.4;transform:translateY(3px)}}
+@media(max-width:680px),(max-height:430px){
+  .ss-settings {width:calc(100vw - 16px);height:calc(100dvh - 16px);border-radius:15px}
+  .ss-layout {grid-template-columns:minmax(0,1fr);grid-template-rows:45px 49px minmax(0,1fr)}
+  .ss-header {padding:0 12px}
+  .ss-nav {display:none}
+  .ss-small {display:block;padding:6px 14px;background:#14171d}
+  .ss-small select {width:100%;height:36px}
+  .ss-page-title {padding:11px 16px}
+  .ss-page-title h2 {display:none}
+  .ss-page-title>span {display:none}
+  .ss-content {padding:15px 16px 22px}
+  .ss-settings .ss-row {flex-wrap:wrap;gap:8px}
+  .ss-settings .ss-row span {flex:1}
+  .ss-settings .ss-row select {max-width:100%}
+  .ss-settings .rp-level {gap:8px;font-size:13px}
+  .ss-settings .rp-level input {flex:1;min-width:36px}
+  .ss-settings .rp-choice button {padding:6px 4px;min-width:48px}
+}
+
+/* Keep pointer capture and keyboard focus while exposing the entire movie. */
+.ss-settings[data-room=true]:has(.picture-compare[aria-pressed=true]) {opacity:0}
+.ss-settings[data-room=true]:has(.picture-compare[aria-pressed=true])::backdrop {background:transparent}
+
+.ss-settings .ss-content>.ss-motion {padding:0 15px; margin-top:10px; overflow-anchor:none}
+.ss-motion summary {display:flex;gap:13px;align-items:center;padding:13px 0;font-size:14px}
+.ss-motion summary::-webkit-details-marker {display:none}
+.ss-motion summary small {display:block;color:var(--rp-sub);font-size:12px;margin-top:2px}
+.ss-motion summary svg {color:var(--rp-sub);margin-left:auto;flex:none}
+.ss-motion summary:hover,.ss-motion[open] summary {color:var(--ss-accent)}
+.ss-motion[open] summary {border-bottom:1px solid var(--rp-line)}
+.ss-motion[open] summary svg {transform:rotate(90deg)}
+.ss-settings .ss-motion .rp-choice {margin:0;flex:none}
+.ss-settings .ss-motion .rp-choice button {min-width:54px}
+.ss-settings .ss-motion .ss-reset {margin:0 0 9px auto}
+.ss-eclipse {flex:none;width:66px;height:41px;border-radius:7px;box-shadow:inset 0 0 0 1px #ffffff12;
+  background:radial-gradient(circle,#060a13 12px,transparent 13px,#080d18cb 16px,#070c14 27px),
+    linear-gradient(50deg,#66d2fb 26%,#344558 44%,#284156 60%,#ffe2ae 78%)}
+@media(max-width:480px){
+  .ss-eclipse {display:none}
+  .ss-settings .ss-motion .rp-choice {width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+  .ss-settings .ss-motion .rp-choice button {min-width:0;padding-inline:2px}
+  .ss-settings .ss-motion .ss-row span {flex-basis:70%}
+}

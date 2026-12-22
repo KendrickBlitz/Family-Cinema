@@ -1,3 +1,4 @@
+import {preferredCut} from '../utils/avatarPreferences';
 import { inspectNetwork,profileLabels,type Profile } from '../hooks/useNetworkProfile';
 import { useEffect, useRef, useState } from 'react';
 import { parseRoomInvite, prepareKnock, type KnockEnvelope } from '../utils/roomInvite';
@@ -161,7 +162,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
     if(remote)void inspectNetwork(coordinator,preferDirect);
     inFlight.current=true;
     setJoining(!host);
-    const casualAvatar = {...avatar,badgeText:avatar.badgeText || nick.slice(0,8)};
+    const casualAvatar = {...avatar,hairStyle:preferredCut(nick),badgeText:avatar.badgeText || nick.slice(0,8)};
     const profile = {nickname:nick,avatar:applyFavoriteTeam(casualAvatar,team)};
     const finish = (bundle:Ticket) => {
       stop();
@@ -363,7 +364,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
           </label>}
       {remote && <label className="lobby-muted" style={{display:'flex',gap:8,alignItems:'center',cursor:'pointer'}}>
         <input id="lab-sync" type="checkbox" checked={sync} onChange={e=>setSyncChoice(e.target.checked)}/>
-        <span>同步观影 · H.265 / AV1 缓冲约 85–200 毫秒，补偿投屏伴音。投屏者和观众都需开启。</span>
+        <span>同步观影 · 单次硬编 H.264、H.265 和 AV1 缓冲约 85–200 毫秒，补偿投屏伴音。投屏者和观众都需开启。</span>
       </label>}
       {sync && window.syncstageDesktop?.setCaptureBitrate && <label className="lobby-muted" style={{display:'flex',gap:8,alignItems:'center',cursor:'pointer'}}>
         <input id="lab-rate" type="checkbox" checked={adaptiveRate} onChange={e=>setAdaptiveRate(e.target.checked)}/>

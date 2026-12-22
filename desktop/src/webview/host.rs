@@ -44,6 +44,8 @@ struct VoiceKey {
 struct Pump {
     view: ICoreWebView2,
     rx: mpsc::Receiver<Event>,
+    vsr: Rc<RefCell<Option<super::vsr::Session>>>,
+    decode: Rc<RefCell<Option<super::vsr::Session>>>,
     sessions: Rc<RefCell<Sessions>>,
     queue: Queue,
     app: Loopback,
@@ -57,6 +59,10 @@ impl Pump {
     fn drain(&self) {
         for event in self.rx.try_iter() {
             match event {
+                Event::VsrPresent(key) => {
+                    if let Some(s)=self.vsr.borrow().as_ref() { s.present(&key); }
+                    if let Some(s)=self.decode.borrow().as_ref() { s.present(&key); }
+                }
                 Event::Capture(id, notice) => {
                     if let Err(e) = self.sessions.borrow_mut().notice(&self.view, &id, notice) {
                         eprintln!("Capture delivery: {e:#}");
@@ -304,6 +310,13 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_EXITSIZEMOVE => {
+                if let Some(c) = CONTROLLER.with(|c| c.borrow().clone())
+                    && let Ok(view) = c.CoreWebView2()
+                {
+                    let _ = view.PostWebMessageAsJson(&HSTRING::from(r#"{"kind":"displayChanged"}"#));
+                }
+            }
             WM_SIZE | WM_MOVE | WM_SETFOCUS => {
                 if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
                     match msg {
@@ -475,7 +488,7 @@ fn redirect_media_request(
     Ok(())
 }
 
-fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions>>, vsr: Rc<RefCell<Option<super::vsr::Session>>>) -> Result<()> {
+fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions>>, vsr: Rc<RefCell<Option<super::vsr::Session>>>, decode: Rc<RefCell<Option<super::vsr::Session>>>,window:usize) -> Result<()> {
     unsafe {
         let mut token = 0;
         let nav_origin = origin.clone();
@@ -483,10 +496,12 @@ fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(view) = sender {
                     drop(vsr.borrow_mut().take());
+                    drop(decode.borrow_mut().take());
                     capture.borrow_mut().navigating(&view);
                 }
                 if let Some(args) = args {
                     let uri = com_string(|p| args.Uri(p))?;
+                    if trusted(&uri,&nav_origin){super::hdr_guard::cleanup(window)}
                     args.SetCancel(!trusted(&uri, &nav_origin))?;
                 }
                 Ok(())
@@ -561,7 +576,8 @@ pub fn run(
     let sessions = Rc::new(RefCell::new(Sessions::default()));
     fullscreen(hwnd, &view)?;
     let vsr = Rc::new(RefCell::new(None));
-    navigation(&view, app.origin.clone(), sessions.clone(), vsr.clone())?;
+    let decode = Rc::new(RefCell::new(None));
+    navigation(&view, app.origin.clone(), sessions.clone(), vsr.clone(), decode.clone(),hwnd.0 as usize)?;
     intercept_media(&view, app.clone())?;
     let script = include_str!("../../resources/preload.js").replace(
         "__SYNCSTAGE_SETTINGS__",
@@ -584,10 +600,24 @@ pub fn run(
     };
     let calls = queue.clone();
     let capture = sessions.clone();
+    let gpu_session = vsr.clone();
+    let decode_session = decode.clone();
     let origin = app.origin.clone();
     unsafe {
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut token = 0;
+        let guard_window=hwnd.0 as usize;
+        view.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_,args| {
+                if let Some(args)=args {
+                    let mut kind=COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                    args.ProcessFailedKind(&mut kind)?;
+                    if matches!(kind,COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED|COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                        super::hdr_guard::cleanup(guard_window);
+                    }
+                }
+                Ok(())
+            })), &mut token)?;
         view.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args
@@ -599,8 +629,16 @@ pub fn run(
                         && (raw.len() <= 64 * 1024 || call.method == "savePlatformCookie")
                         && let Some(view) = sender
                     {
-                        if matches!(call.method.as_str(), "vsrOpen" | "vsrFrame" | "vsrClose") {
-                            super::vsr::handle(&mut vsr.borrow_mut(), &view, &calls, &call);
+                        if call.method=="viewerHdr" {
+                            let action=call.params["action"].as_str().unwrap_or("");
+                            if matches!(action,"acquire"|"status"|"release") {
+                                super::hdr_guard::request(calls.hwnd,action,Some((calls.clone(),call.id)));
+                            } else {
+                                calls.send(Event::Reply(json!({"id":call.id,"error":"Invalid HDR action"})));
+                            }
+                        } else if matches!(call.method.as_str(), "vsrInfo" | "vsrOpen" | "vsrFrame" | "vsrClose") {
+                            let slot = if call.params["independent"] == true { &decode } else { &vsr };
+                            super::vsr::handle(&mut slot.borrow_mut(), &view, &calls, &call, &origin);
                         } else if let Some(result) = capture.borrow_mut().handle(
                             &view,
                             &calls,
@@ -635,6 +673,8 @@ pub fn run(
             cell.replace(Some(Rc::new(Pump {
                 view: view.clone(),
                 rx,
+                vsr: gpu_session,
+                decode: decode_session,
                 sessions: sessions.clone(),
                 queue: queue.clone(),
                 app: app.clone(),
@@ -663,6 +703,7 @@ pub fn run(
             }
         }
         PUMP.with(|cell| cell.take());
+        super::hdr_guard::cleanup(guard_window);
         sessions.borrow_mut().clear();
         CONTROLLER.with(|cell| cell.take());
         c.Close()?;

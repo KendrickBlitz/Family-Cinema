@@ -228,5 +228,7 @@
 .rp-probe summary span {float:right;}
 .rp-probe div {color:var(--rp-sub);justify-content:space-between;padding:4px 7px;}
 .rp-probe div span {color:var(--rp-ink);}
+.rp-probe select,.rp-probe input {width:112px;max-width:52%;padding:4px 6px;border:1px solid #ffffff20;border-radius:7px;background:#ffffff09;color:var(--rp-ink);font:inherit;color-scheme:dark}
+.rp-probe option {background:#171c24;color:#fff}
 @media(max-width:850px){.rp-latency em {display:none}}
 @media(max-width:630px){.rp-latency [data-route-summary] {display:none}}

@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Search, X } from 'lucide-react';
 import { favoriteTeams, type FavoriteTeam } from '../utils/favoriteTeams';
 
+const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const teamChoices = [...favoriteTeams].sort((a, b) => byName.compare(a.name, b.name));
+
 export function FavoriteTeamDialog({ selected, fromLobby, onSelect, onClose }: {
   selected?: FavoriteTeam;
   fromLobby: boolean;
@@ -27,14 +30,21 @@ export function FavoriteTeamDialog({ selected, fromLobby, onSelect, onClose }: {
   }
 
   const filter = query.trim().toLowerCase();
-  const teams = favoriteTeams.filter(team => team.name.toLowerCase().includes(filter) || team.id.includes(filter));
+  const teams = teamChoices.filter(team => team.name.toLowerCase().includes(filter) || team.id.includes(filter));
   return (
     <dialog ref={dialog} aria-labelledby="favorite-team-title" onCancel={event => { event.preventDefault(); dismiss(); }}
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.target instanceof HTMLInputElement && query) setQuery('');
+        else dismiss();
+      }}
       className={`m-auto w-[min(44rem,calc(100vw-2rem))] max-h-[calc(100vh-2rem)] rounded-2xl border border-zinc-700 bg-zinc-950 p-4 text-zinc-100 shadow-2xl backdrop:bg-black/70 sm:p-5 ${fromLobby ? 'favorite-team-dialog--lobby' : ''}`}>
       <header className="mb-3 flex items-start justify-between gap-3">
         <div>
           <h2 id="favorite-team-title" className="text-lg font-semibold">选择主队</h2>
-          <p className="mt-1 text-xs text-zinc-400">HLTV 2026-12-07 世界榜前 25 · TYLOO · Lynn Vision</p>
+          <p className="mt-1 text-xs text-zinc-400">队服、帽徽和应援棒会随主队一起更换</p>
         </div>
         <button type="button" aria-label="关闭主队选择" onClick={dismiss}
           className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-800 hover:text-white"><X className="h-4 w-4" /></button>
@@ -52,9 +62,7 @@ export function FavoriteTeamDialog({ selected, fromLobby, onSelect, onClose }: {
               <img src={team.logoUrl} alt="" width={24} height={24} className="object-contain" />
             </span>
             <span className="min-w-0 flex-1 break-words text-xs font-semibold">{team.name}</span>
-            {selected?.id === team.id ? <Check className="h-4 w-4 shrink-0 text-sky-400" /> : team.rank ? (
-              <span className="shrink-0 text-[10px] tabular-nums text-zinc-400">#{team.rank}</span>
-            ) : null}
+            {selected?.id === team.id && <Check className="h-4 w-4 shrink-0 text-sky-400" />}
           </button>
         ))}
       </div>

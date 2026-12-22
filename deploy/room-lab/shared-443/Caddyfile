@@ -1,0 +1,11 @@
+{
+	admin off
+	auto_https off
+	log {
+		output discard
+	}
+}
+:8080 {
+	import Caddyfile.inc
+	respond 404
+}

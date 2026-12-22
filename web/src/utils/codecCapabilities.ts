@@ -67,15 +67,20 @@ async function checkHardwareEncode(codec: ConcreteShareCodec): Promise<boolean> 
   }
 }
 
-const capsCache = new Map<boolean, Promise<CodecCapabilityMap>>();
+const capsCache = new Map<boolean,{at:number;promise:Promise<CodecCapabilityMap>}>();
 
+if(typeof window!=='undefined'&&window.addEventListener)
+  window.addEventListener('syncstage-retest',()=>capsCache.clear());
 export function probeVideoCodecCapabilities(
   e2eeActive: boolean
 ): Promise<CodecCapabilityMap> {
   const cached = capsCache.get(e2eeActive);
-  if (cached) return cached;
-  const promise = probeVideoCodecCapabilitiesUncached(e2eeActive).finally(() => capsCache.delete(e2eeActive));
-  capsCache.set(e2eeActive, promise);
+  if (cached && performance.now()-cached.at<60000) return cached.promise;
+  const promise = probeVideoCodecCapabilitiesUncached(e2eeActive).catch(error=>{
+    capsCache.delete(e2eeActive);
+    throw error;
+  });
+  capsCache.set(e2eeActive, {at:performance.now(),promise});
   return promise;
 }
 
@@ -83,15 +88,15 @@ async function probeVideoCodecCapabilitiesUncached(
   e2eeActive: boolean
 ): Promise<CodecCapabilityMap> {
   const codecs: ConcreteShareCodec[] = ['h264', 'h265', 'av1', 'vp9'];
-  const [native, hevcDecode, av1Decode] = await Promise.all([
+  const [native, hevcDecode, av1Decode, avcDecode] = await Promise.all([
     window.syncstageDesktop?.probeHardwareCodecs?.().catch(() => null),
-    decoderSupported('h265'), decoderSupported('av1'),
+    decoderSupported('h265'), decoderSupported('av1'), decoderSupported('h264'),
   ]);
   const hwResults = await Promise.all(codecs.map((c) => checkHardwareEncode(c)));
 
   const out = {} as CodecCapabilityMap;
   codecs.forEach((codec, idx) => {
-    const nativeEncode = Boolean(codec === 'h265' ? native?.hevc : codec === 'av1' && native?.av1);
+    const nativeEncode = Boolean(codec==='h264'?native?.h264 : codec === 'h265' ? native?.hevc : codec === 'av1' && native?.av1);
     const hw = hwResults[idx] || nativeEncode;
     const rtpSend = hasRtpCodec('send', MIME_MAP[codec]);
     const rtpRecv = hasRtpCodec('recv', MIME_MAP[codec]);
@@ -119,11 +124,11 @@ async function probeVideoCodecCapabilitiesUncached(
           : '当前浏览器不支持该 WebRTC 编码器';
     } else if (hw) {
       badge = '支持高能效编码';
-      note = nativeEncode ? 'GPU 硬件编码，使用 WebCodecs 播放，支持端到端加密。不兼容的观众可请房主切换 H.264。' :
+      note = nativeEncode && codec!=='h264' ? 'GPU 硬件编码，支持端到端加密。桌面端可尝试独立硬解，解码失败时请求切换 H.264。' :
         codec === 'h265'
-          ? 'GPU 硬件 HEVC 编码，比 H.264 省流约 30% 且支持 E2EE，自动附带 H.264 兼容备份轨'
+          ? 'GPU 硬件 HEVC 编码，支持 E2EE，自动附带 H.264 兼容备份轨'
           : codec === 'av1'
-          ? 'GPU 硬件 AV1 编码，比 H.264 省流约 40%，自动附带 H.264 兼容备份轨'
+          ? 'GPU 硬件 AV1 编码，自动附带 H.264 兼容备份轨'
           : codec === 'h264'
           ? '运行时编码器信息可在投屏后查看'
           : '支持 GPU 硬件加速';
@@ -142,7 +147,7 @@ async function probeVideoCodecCapabilitiesUncached(
       webrtcSend,
       webrtcRecv: rtpRecv,
       hardwareEncode: hw, nativeEncode,
-      webcodecsDecode: codec === 'h265' ? hevcDecode : codec === 'av1' && av1Decode,
+      webcodecsDecode: codec==='h264'?avcDecode : codec === 'h265' ? hevcDecode : codec === 'av1' && av1Decode,
       e2eeBlocked,
       selectable,
       badge,

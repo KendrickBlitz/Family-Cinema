@@ -2,7 +2,7 @@ import { SRGBColorSpace, UnsignedByteType, WebGLRenderTarget, type WebGLRenderer
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 
 // Three's SMAA expects gamma-encoded input and corrects it in the final
-// blend. Our SRGB8_ALPHA8 target is already decoded by the sampler. Compute
+// blend. Both sRGB8 and linear FP16 return linear samples. Compute
 // edge contrast in display space but keep the blend in linear light.
 export function createSceneSmaa(){
   const pass=new SMAAPass(1,1);
@@ -33,6 +33,10 @@ export function createSceneSmaa(){
         pass.setSize(input.width,input.height);
         out.setSize(input.width,input.height);
       }
+      // Match the source precision; 8-bit edge masks are only blend weights.
+      // Reconfiguration of the room target also recreates this pass.
+      out.texture.type=input.texture.type;
+      out.texture.colorSpace=input.texture.colorSpace;
       pass.render(renderer,out,input,0,false);
       return out.texture;
     },

@@ -32,6 +32,7 @@ pub(crate) enum Event {
     Capture(String, crate::capture::Notice),
     Call(Call),
     Reply(Value),
+    VsrPresent(String),
 }
 
 #[derive(Clone)]
@@ -79,15 +80,63 @@ pub(super) fn dispatch(
 ) {
     let queue = queue.clone();
     let platform = || Platform::parse(call.params["platform"].as_str().unwrap_or(""));
-    if call.method == "openPlatformLogin" {
+    if call.method == "pickCaptureSource" {
+        let completion = queue.clone();
+        let id = call.id.clone();
+        if let Err(err) = crate::capture::enumerate::pick(HWND(queue.hwnd as _), move |result| {
+            completion.send(Event::Reply(reply(id, result)));
+        }) {
+            queue.send(Event::Reply(reply(call.id, Err(err))));
+        }
+        return;
+    }
+    if matches!(
+        call.method.as_str(),
+        "openPlatformLogin" | "clearPlatformCookie" | "savePlatformCookie"
+    ) {
+        use super::login::{Action, WriteGuard};
+        let executor = runtime.clone();
+        let client = app.client.clone();
         let completion = queue.clone();
         let id = call.id.clone();
         if let Err(error) = platform().and_then(|platform| {
+            let guard = WriteGuard::begin(platform)?;
+            if call.method == "savePlatformCookie" {
+                let value = call.params["cookie"].clone();
+                executor.spawn(async move {
+                    let result = cookies::save(&client, platform, &value).await;
+                    drop(guard);
+                    completion.send(Event::Reply(reply(id, result)));
+                });
+                return Ok(());
+            }
+            let action = if call.method == "clearPlatformCookie" {
+                Action::Clear
+            } else {
+                Action::SignIn
+            };
             super::login::open_platform_login(
                 HWND(queue.hwnd as _),
                 profile,
                 platform,
-                Box::new(move |result| completion.send(Event::Reply(reply(id, result)))),
+                action,
+                Box::new(move |entries| {
+                    executor.spawn(async move {
+                        let result = match entries {
+                            Ok(_) if action == Action::Clear => cookies::clear(platform),
+                            Ok(values) if values.is_empty() => Ok(json!({
+                                "ok": true, "platform": platform.key(), "saved": false,
+                                "loggedIn": false, "cookieCount": 0
+                            })),
+                            Ok(values) => {
+                                cookies::save_window(&client, platform, &Value::Array(values)).await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        drop(guard);
+                        completion.send(Event::Reply(reply(id, result)));
+                    });
+                }),
             )
         }) {
             queue.send(Event::Reply(reply(call.id, Err(error))));
@@ -135,6 +184,17 @@ pub(super) fn dispatch(
     }
     // The shell dialog belongs to the window's COM apartment. Network probes
     // and elevation waits must not run on that thread.
+    if call.method == "openDisplaySettings" {
+        let result = dialogs::open_display_settings().map(|_| Value::Null);
+        queue.send(Event::Reply(reply(call.id, result)));
+        return;
+    }
+    if call.method == "openVideoExtension" {
+        let result = dialogs::open_video_extension(call.params["codec"].as_str().unwrap_or(""))
+            .map(|_| Value::Null);
+        queue.send(Event::Reply(reply(call.id, result)));
+        return;
+    }
     if call.method == "openExternalUrl" {
         let result =
             dialogs::open_url(call.params["url"].as_str().unwrap_or("")).map(|_| Value::Null);
@@ -155,10 +215,15 @@ pub(super) fn dispatch(
             front != hwnd
                 && !front.is_invalid()
                 && IsWindowVisible(front).as_bool()
-                && GetWindowLongW(front, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) == 0
-                && GetWindowRect(hwnd, &mut a).is_ok() && GetWindowRect(front, &mut b).is_ok()
-                && b.left <= a.left + 8 && b.top <= a.top + 8
-                && b.right >= a.right - 8 && b.bottom >= a.bottom - 8
+                && GetWindowLongW(front, GWL_EXSTYLE) as u32
+                    & (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)
+                    == 0
+                && GetWindowRect(hwnd, &mut a).is_ok()
+                && GetWindowRect(front, &mut b).is_ok()
+                && b.left <= a.left + 8
+                && b.top <= a.top + 8
+                && b.right >= a.right - 8
+                && b.bottom >= a.bottom - 8
                 && covered_at(a.left + 18, a.top + 36)
                 && covered_at(a.right - 18, a.top + 36)
                 && covered_at((a.left + a.right) / 2, (a.top + a.bottom) / 2)
@@ -180,7 +245,7 @@ pub(super) fn dispatch(
         "probeHardwareCodecs" | "probeHevcEncoder"
     ) {
         std::thread::spawn(move || {
-            let codecs = crate::capture::probe_hardware_codecs().map(|v| {
+            let codecs = crate::capture::probe_hardware_codecs(&call.params).map(|v| {
                 if call.method == "probeHevcEncoder" {
                     v["hevc"].clone()
                 } else {
@@ -212,12 +277,43 @@ pub(super) fn dispatch(
     };
     let local = local.clone();
     runtime.spawn(async move {
-        let platform = || Platform::parse(call.params["platform"].as_str().unwrap_or(""));
         let result = match call.method.as_str() {
-            "listCaptureSources" => tokio::task::spawn_blocking(crate::capture::enumerate::list)
+            "viewerDisplay" => {
+                let hwnd = queue.hwnd;
+                Ok(tokio::task::spawn_blocking(move || super::display::current(hwnd))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Value::Null))
+            }
+            "decoderStatus" => crate::codec::status().await,
+            "installDecoder" => crate::codec::install(crate::codec::Component::Decoder).await,
+            "installRtx" => Err(anyhow::anyhow!("RTX 使用显卡驱动，无需下载组件")),
+            "removeRtx" => crate::codec::remove_rtx().await,
+            "videoExtensions" => Ok(super::display::video_extensions()),
+            "hdrExperiment" => Ok(Value::Bool(std::env::var("SYNCSTAGE_HDR_LAB").as_deref()==Ok("1"))),
+            "viewerGpu" => Ok(crate::capture::viewer_gpu()),
+            "capturePreview" => {
+                crate::capture::enumerate::preview(
+                    call.params["sourceId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
                 .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result),
+            }
+            "discardCaptureSource" => {
+                crate::capture::enumerate::discard(
+                    call.params["sourceId"].as_str().unwrap_or_default(),
+                );
+                Ok(Value::Null)
+            }
+            "listCaptureSources" | "captureCatalog" => tokio::task::spawn_blocking(move || {
+                crate::capture::enumerate::list(call.method == "captureCatalog")
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result),
             "ocrHudImage" => tokio::task::spawn_blocking(move || {
                 let image = call.params["imageBase64"]
                     .as_str()
@@ -228,11 +324,14 @@ pub(super) fn dispatch(
             .await
             .map_err(anyhow::Error::from)
             .and_then(|result| result),
-            "discoverLive" => stream_resolver::discovery::discover(
-                &client,
-                call.params["source"].as_str().unwrap_or(""),
-                call.params["query"].as_str().unwrap_or("").trim(),
-            ).await,
+            "discoverLive" => {
+                stream_resolver::discovery::discover(
+                    &client,
+                    call.params["source"].as_str().unwrap_or(""),
+                    call.params["query"].as_str().unwrap_or("").trim(),
+                )
+                .await
+            }
             "resolveStreamLocal" => {
                 stream_resolver::resolve_local(
                     &client,
@@ -241,11 +340,9 @@ pub(super) fn dispatch(
                 )
                 .await
             }
-            "getPlatformLoginStatus" => cookies::status(),
-            "savePlatformCookie" => {
-                platform().and_then(|platform| cookies::save(platform, &call.params["cookie"]))
+            "getPlatformLoginStatus" => {
+                cookies::status(&client, call.params["force"].as_bool().unwrap_or(false)).await
             }
-            "clearPlatformCookie" => platform().and_then(cookies::clear),
             "networkProfile" => Ok(crate::sys::upnp::network_profile().await),
             "detectPublicIp" => Ok(json!({"ip":local.detect_public_ip().await})),
             "roomInvitation" => crate::sys::invites::handle(&call.params),

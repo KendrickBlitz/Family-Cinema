@@ -66,7 +66,10 @@ export const DEFAULT_PIP: SecondaryPipConfig = {
 export interface CaptureSourceItem {
   id: string;
   name: string;
-  kind: 'screen' | 'window';
+  kind: 'screen' | 'window' | 'picked';
+  process?: string;
+  className?: string;
+  extra?: boolean;
   displayId: string;
   thumbnailDataUrl: string;
   appIconDataUrl: string;
@@ -84,6 +87,8 @@ export interface ScreenSharePublishConfig {
   maxBitrateKbps: number;
   contentHint: 'motion' | 'detail';
   videoCodec: ScreenShareVideoCodec;
+  h264Relay?: boolean;
+  lowUplink?: boolean;
   audioMode: ScreenShareAudioMode;
   audioGain: number;
   audioMuted: boolean;
@@ -145,7 +150,12 @@ export interface LiveDanmakuStatusEvent {
   message?: string | null;
 }
 
-export type PlatformLoginStatus = Record<PlatformKey, { loggedIn: boolean; updatedAt: number | null }>;
+export type PlatformLoginStatus = Record<PlatformKey, {
+  loggedIn: boolean;
+  updatedAt: number | null;
+  verification?: 'verified' | 'invalid' | 'unknown' | 'saved' | 'none';
+  checkedAt?: number | null;
+}>;
 export type PlatformCookieInput = string | Array<{
   name: string;
   value: string;
@@ -157,9 +167,25 @@ export interface PlatformLoginResult {
   platform: PlatformKey;
   loggedIn: boolean;
   cookieCount?: number;
+  saved?: boolean;
+  verification?: PlatformLoginStatus[PlatformKey]['verification'];
 }
 
-export interface FanAvatar {
+// A missing trait keeps the nickname-derived style of older rooms.
+export interface AvatarTraits {
+  faceShape?: number;
+  skinTone?: number;
+  hairColor?: number;
+  eyes?: number;
+  brows?: number;
+  mouth?: number;
+  eyeSpacing?: number;
+  eyeHeight?: number;
+  eyewear?: 'none' | 'round' | 'square' | 'sun';
+  headwear?: 'none' | 'band' | 'cap' | 'beanie';
+}
+
+export interface FanAvatar extends AvatarTraits {
   teamId?: string | null;
   jacketColor: string;
   hairStyle: number;
@@ -167,6 +193,11 @@ export interface FanAvatar {
   glowstickColor: string;
   badgeText: string;
 }
+
+// On the wire, omit a trait to keep it or send null to restore its default.
+export type FanAvatarPatch = Partial<Omit<FanAvatar, keyof AvatarTraits>> & {
+  [K in keyof AvatarTraits]: AvatarTraits[K] | null;
+};
 
 export interface AuthUser {
   userId: string;

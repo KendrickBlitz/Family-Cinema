@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ResolvedStreamResult, StreamIdentity } from '../types';
+import { accounts } from '../utils/platformAccounts';
 import { platformFromRoomUrl } from '../utils/streamSelection';
 
 export function useViewerStream(identity: StreamIdentity | undefined, sessionId?: string) {
@@ -15,6 +16,15 @@ export function useViewerStream(identity: StreamIdentity | undefined, sessionId?
   }>();
   const [retry, setRetry] = useState(0);
   const tried = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!source || !platform) return;
+    return accounts.onChange((key,action)=>{
+      if(key!==platform)return;
+      if(action==='clear')setSelection(undefined);
+      setRetry(value => value + 1);
+    });
+  }, [source, platform]);
 
   useEffect(() => {
     if (!source || !sessionId || !resolveLocal) return;

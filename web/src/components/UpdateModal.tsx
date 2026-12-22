@@ -93,6 +93,12 @@ export function UpdateModal({ update, transfer, onClose }: {
     <dialog
       ref={dialogRef}
       aria-labelledby="update-title"
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (closable) onClose();
+      }}
       onCancel={(event) => {
         event.preventDefault();
         if (closable) onClose();

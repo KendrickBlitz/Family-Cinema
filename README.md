@@ -1,6 +1,12 @@
-# SyncStage 3D (v5.0 零知识端到端加密全栖终版)
+# SyncStage 3D
 
-SyncStage 3D 是一款**开源（MIT）、技术中立、内置全链路零知识端到端加密（Zero-Knowledge E2EE）且支持三栖网络拓扑（家庭局域网 / 家庭公网 NAS 直连 / 云服务器大包间）**的多人 3D 虚拟放映厅、同步观赛/观影与 1080p60 带声投屏协作系统。
+**Windows 5.2.0**　[下载完整版](https://github.com/KendrickBlitz/Family-Cinema/releases/download/v5.2.0/SyncStage3D-Windows-x64-webview2.zip) · [更新日志](CHANGELOG.md) · [智能房音效和中场音乐](docs/room-sounds.md)
+
+[影院文档中心](docs/README.md) · [技术总览](docs/technical-guide.md) · [HDR 与漫反射](docs/hdr-pipeline.md) · [功能与验收](docs/features.md) · [智能开房](docs/device-host.md) · [连接排障](docs/media-recovery.md) · [发布与回滚](docs/release-runbook.md) · [版本记录](CHANGELOG.md)
+
+以下保留早期部署说明。Windows 5.1.5 起默认进入智能开房，常规房间在「高级网络设置」。各模式的加密和直连隐私边界请按实际设置判断。
+
+SyncStage 3D 是一款**开源（MIT）、技术中立、支持可选端到端加密（E2EE）且支持三栖网络拓扑（家庭局域网 / 家庭公网 NAS 直连 / 云服务器大包间）**的多人 3D 虚拟放映厅、同步观赛/观影与 1080p60 带声投屏协作系统。
 
 桌面端的游戏投屏设置和性能验证方法见 [CS2 投屏与帧时间验收](docs/cs2-screen-share.md)。
 

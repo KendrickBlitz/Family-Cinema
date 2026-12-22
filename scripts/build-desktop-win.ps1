@@ -5,6 +5,11 @@ param(
     [ValidateRange(1, [long]::MaxValue)]
     [long]$MaxUnpackedBytes = 105818059,
     [string]$RtxDirectory,
+    [string]$GamingDirectory,
+    [string]$CodecDirectory = $env:SYNCSTAGE_CODEC_DIR,
+    [switch]$OnDemandCodec,
+    [switch]$WithoutRtx,
+    [string]$WebDistDirectory,
     [switch]$SkipWebBuild,
     [switch]$SkipRustBuild,
     [switch]$ApplyLzx,
@@ -12,9 +17,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'assert-client-artifact.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
 $data = Join-Path $repo 'data'
 $bundleName = 'SyncStage3D'
+if ($RtxDirectory) { throw 'Production builds use the native driver worker. SDK files are for isolated tests only.' }
+if ($OnDemandCodec) { $CodecDirectory = $null }
+if (-not $OnDemandCodec -and -not $CodecDirectory -and -not $SlimOnDemandYtDlp -and
+    (Test-Path -LiteralPath (Join-Path $data 'codec38\codec\SyncStageDecode.exe') -PathType Leaf)) {
+    $CodecDirectory = Join-Path $data 'codec38\codec'
+}
+if (-not $PSBoundParameters.ContainsKey('MaxUnpackedBytes')) {
+    if ($GamingDirectory) { $MaxUnpackedBytes += 8MB }
+    if ($CodecDirectory) { $MaxUnpackedBytes += 3MB }
+}
 $baselineBytes = 423272239
 $baselineZipBytes = 184836798
 $clusterBytes = 4096
@@ -114,7 +130,8 @@ if ((Test-Path -LiteralPath $OutDir -PathType Leaf) -or
 . (Join-Path $PSScriptRoot 'workstation.ps1')
 Initialize-SyncStageRust
 $desktop = Join-Path $repo 'desktop'
-$webDist = Join-Path $repo 'web\dist'
+if ($WebDistDirectory -and -not $SkipWebBuild) { throw 'Custom web directory requires -SkipWebBuild' }
+$webDist = if ($WebDistDirectory) { Resolve-BuildPath $WebDistDirectory } else { Join-Path $repo 'web\dist' }
 
 if (-not $SkipWebBuild) {
     Push-Location -LiteralPath $repo
@@ -205,18 +222,17 @@ try {
     [void][IO.Directory]::CreateDirectory($soundDir)
     Copy-Item -LiteralPath $exe, $license -Destination $bundle
     Copy-Item -LiteralPath $livekit -Destination $bin
-    if ($RtxDirectory) {
-        $rtx = Join-Path $bin 'rtx'
-        New-Item -ItemType Directory -Path $rtx -Force | Out-Null
-        foreach ($file in 'SyncStageVsr.exe', 'nvngx_vsr.dll', 'NVIDIA_RTX_Video_SDK_License.pdf') {
-            $component = Join-Path $RtxDirectory $file
-            if ($file -eq 'nvngx_vsr.dll') {
-                $signature = Get-AuthenticodeSignature -LiteralPath $component
-                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=NVIDIA Corporation,') {
-                    throw 'Invalid NVIDIA RTX runtime signature'
-                }
+    & (Join-Path $PSScriptRoot 'copy-video-engines.ps1') -Bin $bin -RtxDirectory '' -GamingDirectory $GamingDirectory
+    if ($CodecDirectory) {
+        $decoderDir = Join-Path $bin 'codec'
+        $pin = Get-Content -LiteralPath (Join-Path $repo 'desktop\codec\codec-lock.json') -Raw | ConvertFrom-Json
+        [void][IO.Directory]::CreateDirectory($decoderDir)
+        foreach ($file in @('SyncStageDecode.exe','avcodec-63.dll','avutil-61.dll','COPYING.LGPLv2.1.txt','FFmpeg.txt','build-codec-libs.sh')) {
+            $src = Join-Path $CodecDirectory $file
+            if ((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -ne $pin.files.$file) {
+                throw "Decoder component differs from codec-lock.json: $file"
             }
-            Copy-Item -LiteralPath $component -Destination $rtx
+            Copy-Item -LiteralPath $src -Destination $decoderDir
         }
     }
     if (-not $SlimOnDemandYtDlp) {
@@ -227,6 +243,7 @@ try {
     Copy-Item -LiteralPath $webDist -Destination (Join-Path $resources 'web-dist') -Recurse -Force
 
     $items = @(Get-PackageItems $bundle)
+    foreach ($entry in $items) { if (-not $entry.PSIsContainer) { Assert-ClientArtifact $entry } }
     $expectedWebDist = Join-Path $resources 'web-dist'
     foreach ($item in $items) {
         if ($item.Name -match '(?i)(\.pdb|\.map|\.d\.ts)$|^(node_modules|app\.asar)$') {

@@ -1,3 +1,4 @@
+import {createStandby} from './standby';
 import type { ScreenLight } from './screenLight';
 import * as THREE from 'three';
 import { seatLevels, seatLod } from './theaterSeats';
@@ -7,7 +8,7 @@ import { architecture, type HallLamp } from './theaterArchitecture';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { getSeatPosition3D, seatBend } from '../types';
 import {
-  idleSurface, numberSurface, seatSurface, velvetSurface,
+  numberSurface, seatSurface, velvetSurface,
 } from './theaterSurfaces';
 
 const HALF_WIDTH = 7.4;
@@ -149,34 +150,6 @@ function velvet(direction: 1|-1) {
   return cloth;
 }
 
-function standbyMaterial() {
-  // Only the idle screen runs this shader. No canvas updates, video sampling or extra render pass.
-  return new THREE.ShaderMaterial({
-    uniforms: { poster: { value: idleSurface() }, seconds: { value: 0 } },
-    vertexShader: `
-      varying vec2 tex;
-      void main() {
-        tex = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
-      }`,
-    fragmentShader: `
-      varying vec2 tex;
-      uniform sampler2D poster;
-      uniform float seconds;
-      void main() {
-        vec2 p = (tex - vec2(.519, .484)) * vec2(1.77778, 1.);
-        float edge = smoothstep(.24, .43, length(p));
-        float a = edge * .057 * sin(seconds * .37);
-        vec2 rotated = mat2(cos(a), sin(a), -sin(a), cos(a)) * p;
-        float fade = 1. - smoothstep(.45, .5, max(abs(tex.x - .5), abs(tex.y - .5)));
-        vec2 uv = tex + fade * (rotated - p) / vec2(1.77778, 1.);
-        vec3 rgb = texture2D(poster, uv).rgb;
-        gl_FragColor = vec4(rgb * (1. + edge * .23 * sin(seconds * 1.4 + 14. * p.x)), 1.);
-        #include <colorspace_fragment>
-      }`,
-  });
-}
-
 export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLight, multisample = false, lamps?: HallLamp[]) {
   const root = new THREE.Group();
   scene.add(root);
@@ -221,7 +194,7 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
   const surfaces = [...hall.maps,numbers.map!,fabric.map!,drape.map!];
   const originalLevels = surfaces.map(map=>map.anisotropy);
   let currentLevel = 0;
-  const idle = standbyMaterial();
+  const standbyScreen = createStandby();
   let opening=.45, speed=0, rest=false;
   function moveCurtain(open:boolean,dt:number){
     const end=Number(open);
@@ -246,7 +219,7 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
   }
 
   return {
-    pickSeat: seating.pickSeat, updateLod: seating.updateLod, idle,
+    pickSeat: seating.pickSeat, updateLod: seating.updateLod, standbyScreen,
     setMaterials: finishes.setMaterials,
     get materialRevision(){return finishes.revision;},
     get curtainStable(){return rest},
@@ -274,7 +247,6 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
       for (const { color, lit, dim } of trim) {
         color.copy(lit).multiplyScalar(THREE.MathUtils.lerp(dim * standby, 1, light));
       }
-      idle.uniforms.seconds.value = now * 0.001;
     },
     dispose() {
       scene.remove(root);
@@ -290,8 +262,7 @@ export function createTheaterInterior(scene: THREE.Scene, lightField: ScreenLigh
       seating.levels.forEach(g=>geometries.add(g));
       geometries.forEach(geo => geo.dispose());
       materials.forEach(mat => { if ('map' in mat) mat.map?.dispose(); mat.dispose(); });
-      idle.uniforms.poster.value.dispose();
-      idle.dispose();
+      standbyScreen.dispose();
     },
   };
 }

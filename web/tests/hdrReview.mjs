@@ -1,0 +1,51 @@
+import {strict as assert} from 'node:assert';
+import fs from 'node:fs';
+import {setTimeout as wait} from 'node:timers/promises';
+
+export async function reviewTest(js,root){
+  const stats={};
+  const display=await js('prepare("",[],true)');
+  assert.equal(display.display.white,480);
+  await js('feedPq()');
+  for(let i=0;i<40&&!await js('!!document.querySelector(".hdr-look-mount[aria-hidden=false] .hdr-look--overlay")');i++)await wait(120);
+  assert.equal(await js('!!document.querySelector(".hdr-look-mount[aria-hidden=false] .hdr-look--overlay")'),true);
+  stats.before=await js('reviewState()');
+  assert.ok(stats.before.active&&stats.before.label.includes('HDR'));
+  await js('document.querySelector(".hdr-look--overlay .hdr-look-buttons button:last-child").click()');
+  await wait(380);
+  stats.gray=await js('reviewState()');
+  assert.equal(stats.gray.choice,'gray');
+  assert.match(stats.gray.label,/SDR/);
+  await js('feedPq()');
+  await wait(450);
+  assert.match((await js('reviewState()')).label,/SDR/);
+  await js('managementPanel()');
+  await wait(500);
+  await js('[...document.querySelectorAll("button")].find(el=>el.textContent==="重新尝试 HDR").click()');
+  await wait(420);
+  stats.retry=await js('reviewState()');
+  assert.match(stats.retry.label,/HDR/);
+  assert.equal(stats.retry.choice,'pending');
+  await js('document.querySelector(".hdr-look-buttons button").click()');
+  await js('dismiss()');
+  await wait(250);
+  stats.confirmed=await js('reviewState()');
+  assert.equal(stats.confirmed.choice,'good');
+  // Simulate a compositor which lost extended output during playback.
+  await js('testRange(false)');
+  await wait(5400);
+  stats.mismatch=await js('reviewState()');
+  assert.match(stats.mismatch.label,/SDR/);
+  await js('testRange(true)');
+  await wait(600);
+  assert.match((await js('reviewState()')).label,/SDR/);
+  await js('managementPanel()');
+  await wait(500);
+  await js('[...document.querySelectorAll("button")].find(el=>el.textContent==="重新尝试 HDR").click()');
+  await wait(600);
+  stats.recovered=await js('reviewState()');
+  assert.ok(stats.recovered.active);
+  await js('dismiss()');
+  console.log(Object.fromEntries(Object.entries(stats).map(([k,s])=>[k,[s.choice,s.label]])));
+  fs.writeFileSync(root+'/review313.json',JSON.stringify(stats,null,2));
+}

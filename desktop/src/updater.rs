@@ -858,6 +858,103 @@ mod tests {
         Ok(writer.finish()?)
     }
 
+    // Run in a child process so neither the real Windows profile nor other
+    // parallel tests can be affected by the temporary component directories.
+    #[test]
+    fn regular_patch_preserves_components_and_device_grant() -> Result<()> {
+        const CHILD: &str = "SYNCSTAGE_COMPONENT_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let root = tempdir()?;
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "updater::tests::regular_patch_preserves_components_and_device_grant",
+                ])
+                .env(CHILD, "1")
+                .env("LOCALAPPDATA", root.path())
+                .status()?;
+            ensure!(status.success(), "component preservation test failed");
+            return Ok(());
+        }
+        let root = tempdir()?;
+        let _isolated = EnvOverride::new("LOCALAPPDATA", root.path().to_str().unwrap());
+        let base = root.path().join("app");
+        let staged = root.path().join("stage");
+        let local = updates_dir()?.parent().unwrap().to_owned();
+        let pin: Value = serde_json::from_str(include_str!("../codec/codec-lock.json"))?;
+        let cache = local
+            .join("components")
+            .join(&pin["sha256"].as_str().unwrap()[..16]);
+        fs::create_dir_all(&cache)?;
+        let mut files = vec![
+            local.join("components/rtx/previous/SyncStageVsr.exe"),
+            local.join("components/rtx/current/nvngx_vsr.dll"),
+            local.join("host-device.dat"),
+            local.join("host-device.pending"),
+            local.join("bin/yt-dlp.exe"),
+            base.join("resources/bin/rtx/nvngx_vsr.dll"),
+            base.join("resources/bin/gaming/component.json"),
+            base.join("resources/bin/codec/SyncStageDecode.exe"),
+        ];
+        for path in &files {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"retained")?;
+        }
+        let mut real = false;
+        if let Some(dir) = env::var_os("SYNCSTAGE_TEST_CODEC_DIR") {
+            let dir = PathBuf::from(dir);
+            for name in pin["files"].as_object().unwrap().keys() {
+                let target = cache.join(name);
+                fs::copy(dir.join(name), &target)?;
+                files.push(target);
+            }
+            real = true;
+        } else {
+            let path = cache.join("SyncStageDecode.exe");
+            fs::write(&path, b"downloaded")?;
+            files.push(path);
+        }
+        let snapshot = || -> Result<Vec<_>> {
+            files
+                .iter()
+                .map(|path| {
+                    Ok((
+                        fs::metadata(path)?.modified()?,
+                        sha2::Sha256::digest(fs::read(path)?),
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot()?;
+        let verify = || -> Result<()> {
+            assert_eq!(snapshot()?, before);
+            if real {
+                assert_eq!(crate::codec::locate(&base), Some(cache.clone()));
+            }
+            Ok(())
+        };
+        fs::create_dir_all(base.join(WEB_DIST))?;
+        fs::write(base.join(EXE), b"old")?;
+        fs::write(base.join(WEB_DIST).join("index.html"), b"old")?;
+        let patch = match env::var_os("SYNCSTAGE_TEST_PATCH_ZIP") {
+            Some(path) => File::open(path)?,
+            None => zip_file(&[(EXE, b"new"), ("resources/web-dist/index.html", b"new")])?,
+        };
+        extract_archive(patch, &staged)?;
+        verify()?;
+        assert!(atomic_swap(&base, &staged, || bail!("relaunch failed")).is_err());
+        verify()?;
+        atomic_swap(&base, &staged, || Ok(()))?;
+        fs::write(base.join(TRIAL), [])?;
+        restore_trial(&base)?;
+        verify()?;
+        atomic_swap(&base, &staged, || Ok(()))?;
+        clean_backups(&base);
+        assert!(!base.join(format!("{EXE}.old")).exists());
+        assert_ne!(fs::read(base.join(EXE))?, b"old");
+        verify()
+    }
+
     #[test]
     fn failed_first_launch_restores_only_updated_components() -> Result<()> {
         for binary in [true, false] {
@@ -917,6 +1014,10 @@ mod tests {
             "resources/web-dist/NUL.txt",
             "resources/web-dist/.. /escaped",
             "resources/bin/other.exe",
+            "resources/bin/codec/SyncStageDecode.exe",
+            "components/decoder/avcodec-63.dll",
+            "host-device.dat",
+            "scripts/manage-room-devices.py",
         ];
         for (index, name) in names.into_iter().enumerate() {
             let staged = root.path().join(format!("staged-{index}"));

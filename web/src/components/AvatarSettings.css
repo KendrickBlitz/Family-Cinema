@@ -1,0 +1,66 @@
+.ss-avatar{container-type:inline-size;min-width:0;grid-template-columns:minmax(0,1fr)}
+.av-nav,.av-choices,.av-studio,.av-tools,.av-preview{display:grid;min-width:0}
+.av-nav{grid-template-columns:repeat(5,minmax(0,1fr));padding:4px;gap:3px;border:1px solid var(--rp-line);border-radius:12px;background:#101318}
+.av-nav button,.av-choices button,.av-restore,.av-team span,.av-cheer,.av-angles,.av-crop{display:flex;align-items:center;justify-content:center;gap:6px}
+.av-nav button,.av-preview button,.av-choices button{color:#bdc6d3;line-height:1.35;border-radius:8px;min-height:34px;font-size:13px}
+.av-nav button:hover,.av-preview button:hover,.av-choices button:hover{color:var(--rp-ink);background:#ffffff10}
+.av-nav [aria-pressed=true],.av-preview [aria-pressed=true],.av-choices [aria-pressed=true]{background:color-mix(in srgb,var(--ss-accent) 12%,#222933);color:var(--ss-accent);font-weight:600}
+.av-studio{grid-template-columns:minmax(190px,41%) minmax(0,1fr);gap:20px;align-items:start}
+.av-preview{height:306px;grid-template-rows:minmax(0,1fr) auto;border:1px solid var(--rp-line);border-radius:14px;
+  background:radial-gradient(ellipse at 48% 43%,#3f4b5d,#242d3b 55%,#161b23);overflow:hidden;user-select:none}
+.av-stage{position:relative}
+.av-stage [role=img]{position:absolute;inset:36px 0 0;touch-action:pan-y;cursor:grab}
+.av-fallback{padding:15px;position:absolute;inset:0;display:grid;place-items:center;color:var(--rp-sub);font-size:13px}
+.av-crop,.av-preview .av-cheer{position:absolute;top:8px;border-radius:9px;background:#10172094;gap:2px;padding:2px}
+.av-crop{left:9px}
+.av-preview .av-cheer{right:9px;gap:4px;min-height:30px;padding:3px 9px;color:var(--ss-accent)}
+.av-crop button,.av-angles button{min-height:26px;padding:4px 8px}
+.av-preview button{font-size:12px}
+.av-angles{color:var(--rp-sub);padding:5px 8px;background:#11161ca8;border-top:1px solid var(--rp-line)}
+.av-angles button{flex:1;min-height:30px}
+.av-angles svg{margin:0 5px}
+.av-tools{min-height:306px;gap:16px;align-content:start;grid-template-columns:minmax(0,1fr);font-size:13px}
+.av-set{min-width:0}
+.av-set legend{display:flex;align-items:center;justify-content:space-between;width:100%;margin:0 0 9px}
+.av-set legend span,.av-tools p,.av-adjust output,.av-restore{font-size:12px;color:var(--rp-sub)}
+.av-choices{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.av-choices button{background:#242830;border:1px solid var(--rp-line);padding:5px 2px;min-height:36px;font-size:12px}
+.av-choices button[aria-pressed=true]{border-color:color-mix(in srgb,var(--ss-accent) 35%,transparent)}
+.av-faces button{flex-direction:column;min-height:70px}
+.av-swatches{display:flex;gap:6px;justify-content:space-between;max-width:304px;padding:3px}
+.av-swatches button{width:min(32px,12cqw);max-width:13%;aspect-ratio:1;border:2px solid #191c22;border-radius:50%;box-shadow:inset 0 0 0 1px #fff3;outline:1px solid #ffffff1a}
+.av-swatches button:hover{outline-color:#ffffff80}
+.av-swatches button[aria-pressed=true]{outline:2px solid var(--ss-accent)}
+.av-adjust{display:grid;grid-template-columns:58px 1fr 30px;gap:12px;align-items:center;min-height:34px}
+.av-adjust input{width:100%}
+.av-adjust output{text-align:right;font-variant-numeric:tabular-nums}
+.av-restore{justify-self:end;min-height:24px}
+.av-restore:hover{color:var(--ss-accent)}
+.av-team{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+.av-team span{min-width:0;gap:9px;font-size:14px}
+.av-team strong{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.av-team svg{color:var(--rp-sub)}
+.av-team :is(button,img,svg){flex-shrink:0}
+.av-team img{object-fit:contain;width:22px;height:22px}
+@container (min-width:392px) and (max-width:485px){
+  .av-studio{grid-template-columns:166px minmax(0,1fr);gap:12px}
+  .av-preview{height:268px}
+  .av-angles,.av-angles button{gap:2px;padding-inline:4px}
+  .av-tools{min-height:auto;gap:10px}
+  .av-choices{gap:3px}
+  .av-choices button{padding:4px 1px}
+  .av-adjust{gap:6px}
+  .av-swatches{gap:4px}
+}
+@container (max-width:391px){
+  .av-studio{grid-template-columns:minmax(0,1fr);gap:16px}
+  .av-nav button{gap:4px;font-size:12px}
+  .av-preview{height:clamp(170px,40dvh,234px)}
+  .av-angles{gap:4px}
+  .av-tools{min-height:auto;gap:13px}
+}
+@container (max-width:340px){
+  .av-nav svg{display:none}
+  .av-choices{gap:3px}
+  .av-choices button{padding:5px 1px}
+}

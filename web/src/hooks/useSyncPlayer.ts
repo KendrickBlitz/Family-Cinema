@@ -114,6 +114,7 @@ export function useSyncPlayer({
   }, []);
 
   const clockOffsetRef = useRef<number>(0);
+  const soundOffset = useRef<number>();
   // 当 NAS 走 FFmpeg 管道实时转封装/限流 (?start=X) 时，记录当前流起点偏移秒数
   const nasPipeBaseSecRef = useRef<number>(0);
   const lastPipeReloadAtRef = useRef<number>(0);
@@ -196,6 +197,7 @@ export function useSyncPlayer({
   // 1. NTP 5 轮最小 RTT 时钟校准
   useEffect(() => {
     if (!socket) return;
+    soundOffset.current=undefined;
     const samples: Array<{ rtt: number; offset: number }> = [];
 
     const onPong = (data: { clientTime: number; serverTime: number }) => {
@@ -203,9 +205,12 @@ export function useSyncPlayer({
       const rtt = now - data.clientTime;
       const offset = data.serverTime - (data.clientTime + rtt / 2);
       samples.push({ rtt, offset });
+      // Short effects may arrive before video finishes its five-sample calibration.
+      if (samples.length === 1) soundOffset.current = offset;
       if (samples.length >= 5) {
         samples.sort((a, b) => a.rtt - b.rtt);
         clockOffsetRef.current = samples[0].offset;
+        soundOffset.current = samples[0].offset;
       }
     };
 
@@ -1282,6 +1287,7 @@ export function useSyncPlayer({
   }, [getLiveWindow, videoRef, secondaryAudioRef, primaryDelay, secondaryDelay, primaryNativeDelay, secondaryNativeDelay, background, lowLoad]);
 
   return {
+    roomTime: () => soundOffset.current == null ? undefined : Date.now()+soundOffset.current,
     driftMs,
     currentMediaTime,
     mediaDuration,

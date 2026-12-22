@@ -25,10 +25,11 @@ export class ScreenHistory {
     if (stream !== this.stream) return;
     this.frames.clear();
     this.usage.clear();
+    this.rescued.clear();
     this.bytes = 0;
     this.stream = -1;
   }
-  forget(sid:string) { this.usage.delete(sid); }
+  forget(sid:string) { this.usage.delete(sid);this.rescued.delete(sid); }
 
   remember(stream:number, id:number, size:number, packets:Packet[], audience:ReadonlySet<string>) {
     if (this.stream !== stream) {
@@ -44,6 +45,24 @@ export class ScreenHistory {
     }
     this.frames.set(id,{at,size,packets,audience});
     this.bytes += size;
+  }
+
+  // One bounded rescue burst on a failed branch, using the very same sealed
+  // fragments and audience snapshot as normal NACK repair. No new frame cache.
+  private rescued=new Map<string,number>();
+  rescue(stream:number,sid:string,send:(packet:Packet)=>boolean){
+    const now=performance.now();
+    if(stream!==this.stream || now-(this.rescued.get(sid)??-Infinity)<1200)return;
+    const tail:History[]=[];
+    let bytes=0;
+    for(const frame of [...this.frames.values()].reverse()){
+      if(tail.length===5 || now-frame.at>100 || !frame.audience.has(sid) ||
+        (bytes+=frame.size)>100*1024)break;
+      tail.push(frame);
+    }
+    if(!tail.length)return;
+    this.rescued.set(sid,now);
+    for(const frame of tail.reverse())for(const packet of frame.packets)if(!send(packet))return;
   }
 
   // The first 8 bytes identify the stream and picture. Each remaining byte

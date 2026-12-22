@@ -13,6 +13,19 @@ export function savePicture(next:PicturePrefs){
   try {localStorage.setItem(storageKey,JSON.stringify(prefs))}catch{/* session only */}
   listeners.forEach(fn=>fn());
 }
+let strategy='';
+const statusListeners=new Set<()=>void>();
+function subscribeStrategy(fn:()=>void){
+  statusListeners.add(fn);
+  return ()=>{statusListeners.delete(fn)};
+}
+export function reportStrategy(value:string){
+  if(strategy===value)return;
+  strategy=value;
+  statusListeners.forEach(fn=>fn());
+}
+export function useStrategy(){return useSyncExternalStore(subscribeStrategy,()=>strategy)}
+
 // Temporary comparison state must never persist across a panel close or reload.
 let comparing=false;
 export function comparePicture(held:boolean){comparing=held}

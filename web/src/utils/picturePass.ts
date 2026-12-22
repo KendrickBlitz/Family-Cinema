@@ -12,6 +12,7 @@ uniform vec2 pixel;
 uniform vec4 bounds;
 uniform vec2 footprint;
 uniform vec3 amount;
+uniform bool reconstruct;
 varying vec2 coord;
 const vec3 Y = vec3(.2126,.7152,.0722);
 vec3 readAt(vec2 uv){ return texture2D(map, clamp(uv,bounds.xy,bounds.zw)).rgb; }
@@ -65,6 +66,29 @@ void main(){
   }
 
   float contrast=dot(hi-lo,Y);
+  if(reconstruct){
+    // Work in the source neighbourhood. Estimate orientation from opposing
+    // pairs, smooth along edges, and retain the stronger across-edge detail.
+    vec4 l=vec4(dot(left,Y),dot(right,Y),dot(top,Y),dot(bottom,Y));
+    float y=dot(center,Y);
+    vec2 slope=abs(l.xz-l.yw);
+    vec2 curvature=vec2(y)-.5*(l.xz+l.yw);
+    vec2 cost=slope+abs(curvature);
+    vec2 across=(cost+.02)/(cost.x+cost.y+.04);
+    float detail=dot(curvature,across);
+    float noise=dot(curvature,across.yx);
+    float edge=smoothstep(.025,.13,contrast);
+    float gain=amount.x*mix(.6,1.,1.-smoothstep(.55,.95,contrast));
+    // Isolated impulses and high-contrast HUD strokes need little sharpening.
+    float line=abs(curvature.x-curvature.y);
+    gain*=1.-.7*smoothstep(.16,.42,line);
+    float correction=mix(-noise*amount.y,detail*gain,edge);
+    float limit=min(.068,contrast*.22);
+    float yy=dot(color,Y);
+    float bounded=clamp(yy+clamp(correction,-limit,limit),dot(lo,Y),dot(hi,Y));
+    gl_FragColor=vec4(clamp(color+vec3(bounded-yy),0.,1.),1.);
+    return;
+  }
   // Bilateral smoothing in flat areas. Protect text, outlines and colour edges.
   if(amount.y>0. && contrast<.19){
     vec4 w=vec4(rangeGate(left-center,.095),rangeGate(right-center,.095),
@@ -141,7 +165,7 @@ export function createPicturePass(renderer:WebGLRenderer){
   const camera=new OrthographicCamera(-1,1,1,-1,0,1);
   const uniforms={
     map:{value:null as Texture|null},pixel:{value:new Vector2()},bounds:{value:new Vector4()},
-    footprint:{value:new Vector2()},amount:{value:new Vector3()}
+    reconstruct:{value:false},footprint:{value:new Vector2()},amount:{value:new Vector3()}
   };
   const filter=new ShaderMaterial({uniforms,depthWrite:false,depthTest:false,
     vertexShader:'varying vec2 coord; void main(){coord=uv;gl_Position=vec4(position.xy,0.,1.);}',
@@ -160,6 +184,29 @@ export function createPicturePass(renderer:WebGLRenderer){
   let target:WebGLRenderTarget|undefined;
   let lastVersion=-1, lastOptions:PictureOptions|undefined;
   let sourceW=0,sourceH=0,viewW=0,viewH=0;
+  // Compile against the offscreen colour space, without blocking the first
+  // compressed frame on shader linking. Keep the input visible until ready.
+  let warming=false, ready=false, disposed=false, compileFailed=false;
+  function prepare(){
+    if(compileFailed)throw new Error('Picture filter unavailable');
+    if(ready || warming || disposed)return ready;
+    if(!renderer.compileAsync)return true;
+    const prior=renderer.getRenderTarget();
+    const scratch=new WebGLRenderTarget(1,1,{depthBuffer:false,stencilBuffer:false});
+    try{
+      renderer.setRenderTarget(scratch);
+      const task=renderer.compileAsync(scene,camera);
+      warming=true;
+      task.then(()=>{ready=true},()=>{compileFailed=true}).finally(()=>{
+        warming=false;
+        if(disposed)filter.dispose();
+      });
+    }finally{
+      renderer.setRenderTarget(prior);
+      scratch.dispose();
+    }
+    return false;
+  }
   function release(){
     if(!target)return;
     target.dispose();target=undefined;
@@ -168,6 +215,7 @@ export function createPicturePass(renderer:WebGLRenderer){
   }
   return {
     release,
+    prepare,
     held:()=>target?current:null,
     draw(input:Texture,w:number,h:number,prefs:PictureOptions,area:{width:number;height:number}=renderer.domElement){
       const {width,height}=area;
@@ -196,6 +244,7 @@ export function createPicturePass(renderer:WebGLRenderer){
         const x=Math.min(.5/w,repeat.x*.5), y=Math.min(.5/h,repeat.y*.5);
         uniforms.bounds.value.set(offset.x+x,offset.y+y,offset.x+repeat.x-x,offset.y+repeat.y-y);
         uniforms.map.value=input;
+        uniforms.reconstruct.value=!!prefs.reconstruct;
         uniforms.amount.value.set(prefs.sharpness*.01,prefs.noise*.01,prefs.deband*.01);
         const prior=renderer.getRenderTarget();
         try{
@@ -210,6 +259,6 @@ export function createPicturePass(renderer:WebGLRenderer){
       target.texture.offset.copy(input.offset);
       return current;
     },
-    dispose(){release();geometry.dispose();filter.dispose();filtered.dispose();material.dispose()}
+    dispose(){disposed=true;release();geometry.dispose();if(!warming)filter.dispose();filtered.dispose();material.dispose()}
   };
 }

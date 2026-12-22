@@ -15,6 +15,10 @@ test('picture defaults, invalid storage, custom values and preset isolation', ()
   for (const mode of [undefined, 'toString', '__proto__', ['custom'], 'bad']) {
     assert.equal(options(readPicture({mode})), presets.original);
   }
+  const smart=readPicture({mode:'smart',smartRtx:false});
+  assert.equal(smart.smartRtx,false);
+  assert.equal(options(smart),presets.smart);
+  assert.equal(readPicture(null).mode,'original');
   const manual = readPicture({mode:'custom', custom:{sharpness:198, noise:-1, deband:NaN, scale:false}});
   assert.deepEqual(options(manual), {sharpness:100, noise:0, deband:22, scale:false});
   assert.equal(options({...manual, mode:'detail'}), presets.detail);
@@ -25,7 +29,7 @@ test('original, sharing, low load, hidden and standby bypass processing', () => 
   const can = (p, ...flags) => pictureAllowed(readPicture(p), ...flags);
   assert.equal(can(null), false);
   assert.equal(can({mode:'custom', custom:presets.original}), false);
-  for (const mode of ['detail','balanced','custom']) {
+  for (const mode of ['quality','gaming','rtx','smart','detail','balanced','custom']) {
     assert.equal(can({mode}), true);
     for (let i=0; i<4; i++) assert.equal(can({mode}, ...[0,1,2,3].map(x=>x===i)), false);
   }
@@ -37,6 +41,36 @@ test('scale uses aspect fit, at most 2x and a bounded render target', () => {
   assert.deepEqual(pictureSize(1920,1080,1280,800,false,8192), [1920,1080]);
   assert.deepEqual(pictureSize(3840,2160,7680,4320,true,8192), [2560,1440]);
   assert.deepEqual(pictureSize(540,960,1920,1080,true,1024), [576,1024]);
+});
+
+test('smart filter starts only one compile, keeps the previous target and waits for readiness', async()=>{
+  const prior={};
+  let bound=prior, calls=0, complete;
+  const renderer={
+    getRenderTarget:()=>bound, setRenderTarget:target=>{bound=target},
+    compileAsync(){
+      assert.equal(bound.width,1);
+      calls++;
+      return new Promise(resolve=>{complete=resolve});
+    }
+  };
+  const pass=createPicturePass(renderer);
+  assert.equal(pass.prepare(),false);
+  assert.equal(bound,prior);
+  assert.equal(pass.prepare(),false);
+  assert.equal(calls,1);
+  assert.equal(pass.held(),null);
+  complete();
+  await Promise.resolve();
+  assert.equal(pass.prepare(),true);
+  pass.dispose();
+  renderer.compileAsync=async()=>{throw Error('lost')};
+  const failed=createPicturePass(renderer);
+  assert.equal(failed.prepare(),false);
+  await Promise.resolve();
+  assert.throws(()=>failed.prepare(),/unavailable/);
+  assert.equal(bound,prior);
+  failed.dispose();
 });
 
 test('filter runs once per frame and invalidates on crop, resize, preset or source change', () => {

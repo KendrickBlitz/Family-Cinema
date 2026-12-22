@@ -1,9 +1,8 @@
-import type { FanAvatar } from '../types';
+import type { FanAvatar, FanAvatarPatch } from '../types';
 
 export interface FavoriteTeam {
   id: string;
   name: string;
-  rank?: number;
   jacketColor: string;
   accentColor: string;
   logoUrl: string;
@@ -40,9 +39,8 @@ const kits: ReadonlyArray<readonly [id: string, name: string, jacket: string, ac
   ['lynn-vision', 'Lynn Vision', '#453220', '#e1a942'],
 ];
 
-export const favoriteTeams: readonly FavoriteTeam[] = kits.map(([id, name, jacketColor, accentColor], index) => ({
+export const favoriteTeams: readonly FavoriteTeam[] = kits.map(([id, name, jacketColor, accentColor]) => ({
   id, name, jacketColor, accentColor,
-  rank: index < 25 ? index + 1 : undefined,
   logoUrl: `./team-logos/${id}.png`,
 }));
 
@@ -76,5 +74,21 @@ export function rememberFavoriteTeam(team?: FavoriteTeam) {
 
 export function applyFavoriteTeam(avatar: FanAvatar, team?: FavoriteTeam): FanAvatar {
   if (!team) return avatar;
-  return { ...avatar, teamId: team.id, jacketColor: team.jacketColor, glowstickColor: team.accentColor, accessory: 'cap' };
+  const glasses=avatar.eyewear?avatar.eyewear!=='none':avatar.accessory==='glasses';
+  return { ...avatar, teamId: team.id, jacketColor: team.jacketColor, glowstickColor: team.accentColor,
+    headwear:'cap',accessory:glasses?'glasses':'cap' };
+}
+
+// Send the visible appearance as one update. Clearing an optional trait
+// needs an explicit null on the wire. The nickname badge is managed separately.
+export function roomAppearance(casual:FanAvatar,team?:FavoriteTeam):FanAvatarPatch{
+  const a=applyFavoriteTeam(casual,team);
+  return {
+    teamId:a.teamId??null, jacketColor:a.jacketColor, glowstickColor:a.glowstickColor,
+    accessory:a.accessory,hairStyle:a.hairStyle,
+    faceShape:a.faceShape??null,skinTone:a.skinTone??null,hairColor:a.hairColor??null,
+    eyes:a.eyes??null,brows:a.brows??null,mouth:a.mouth??null,
+    eyeSpacing:a.eyeSpacing??null,eyeHeight:a.eyeHeight??null,
+    eyewear:a.eyewear??null,headwear:a.headwear??null,
+  };
 }

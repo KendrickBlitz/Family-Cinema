@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import * as THREE from 'three';
-import { seatEye } from '../src/utils/cinemaView.ts';
+import { seatEye,frameSeat,seatNearPlane } from '../src/utils/cinemaView.ts';
+import { settleCamera } from '../src/utils/environmentCache.ts';
 import { rearZ, portal, port, vault, vaultScale, vaultSection, bearingZ, screenFrame } from '../src/utils/screenTransport.ts';
 import { getSeatPosition3D, seatBend } from '../src/types.ts';
 import { seatTransfer, seatSamples, width, cols, rows, fieldRows, atlasRows, reflectionRow } from '../src/utils/screenTransport.ts';
 
 const hooks = registerHooks({resolve(id, ctx, next) {
-  return next(/^(\.\.\/types|\.\/(cinemaVideoTexture|screenTransport|theater(Seats|Upholstery|Surfaces|Architecture|Materials|Probes)))$/.test(id) ? id+'.ts' : id, ctx);
+  return next(/^(\.\.\/types|\.\/(cinemaVideoTexture|screenTransport|standby|kinetic|resonance|asciiLight|resonanceRoom|resonanceLight|resonanceMotion|favoriteTeams|theater(Seats|Upholstery|Surfaces|Architecture|Materials|Probes)))$/.test(id) ? id+'.ts' : id, ctx);
 }});
 const {seatLevels,seatLod}=await import('../src/utils/theaterSeats.ts');
 const {createTheaterInterior,createHouseFade,overviewEye,overviewFov,overviewTarget} = await import('../src/utils/theaterInterior.ts');
@@ -401,6 +402,12 @@ test('upholstery stays inside the seat pitch and uses bounded, finite geometry',
     if(lod>0)assert.ok(finishes.has(-100));
     for(let i=0;i<g.index.count;i+=3){
       const arm=g.attributes.armSide;
+      const back=arm.getY(g.index.getX(i));
+      assert.equal(back,arm.getY(g.index.getX(i+1)));
+      assert.equal(back,arm.getY(g.index.getX(i+2)));
+      if(position.getY(g.index.getX(i))>.25)assert.equal(back,1,'headrest was not culled');
+      if(arm.getX(g.index.getX(i)) || position.getZ(g.index.getX(i))<-.1)
+        assert.equal(back,0,'seat pad and arms stay visible');
       assert.equal(arm.getX(g.index.getX(i)),arm.getX(g.index.getX(i+1)));
       assert.equal(arm.getX(g.index.getX(i)),arm.getX(g.index.getX(i+2)));
       const value=finish.getX(g.index.getX(i));
@@ -443,6 +450,97 @@ test('upholstery stays inside the seat pitch and uses bounded, finite geometry',
     assert.ok(g.index.array.every(i=>i<g.attributes.position.count));
     g.dispose();
   }
+});
+
+test('seat turns keep the complete backrest outside the near plane without moving the eye',()=>{
+  const field=createScreenLight({capabilities:{maxTextureSize:8192}});
+  const fabric=new THREE.MeshLambertMaterial();
+  field.bind(fabric,'seat');
+  const shader={uniforms:{},vertexShader:'#include <defaultnormal_vertex>\n#include <project_vertex>',fragmentShader:'#include <opaque_fragment>'};
+  fabric.onBeforeCompile(shader);
+  assert.match(shader.vertexShader,/armSide\.y>\.5.*occupiedSeat/);
+  assert.match(shader.vertexShader,/if\(ownBack\)transformed=backPivot\+backTilt/);
+  assert.match(shader.vertexShader,/if\(ownBack\)objectNormal=backTilt/);
+  assert.doesNotMatch(shader.vertexShader,/gl_Position\s*=\s*vec4\(2\./);
+  const pivot=shader.uniforms.backPivot.value, tilt=shader.uniforms.backTilt.value;
+  const models=seatLevels();
+  const tri=new THREE.Triangle(),nearest=new THREE.Vector3();
+  const localEye=new THREE.Vector3(),up=new THREE.Vector3(0,1,0);
+  let minGap=Infinity,cornerRadius=0;
+  const occupied=shader.uniforms.occupiedSeat.value;
+  const seats=Array.from({length:21},(_,i)=>getSeatPosition3D(i+1));
+  const reclined=()=>seats.filter(([x,y,z])=>Math.abs(x-occupied.x)<.001 && Math.abs(y-occupied.y)<.001 && Math.abs(z-occupied.z)<.001);
+  const cam=new THREE.PerspectiveCamera(56,16/9,.1,60);
+  const turn=new THREE.Euler(0,0,0,'YXZ');
+  for(const seat of seats){
+    const [x,y,z]=seat;
+    const eye=new THREE.Vector3(x,y+seatEye.height,z+seatEye.depth);
+    const before=field.revision;
+    cam.position.copy(eye);
+    assert.equal(field.setSeatEye(cam.position,seatEye.height,seat),true);
+    assert.equal(field.revision,before+1);
+    // All three rows share the seat profile and yaw. Test triangles, not
+    // only their vertices, since broad spans may pass closer to the eye.
+    if(seats.indexOf(seat)<7){
+      localEye.set(0,seatEye.height,seatEye.depth).applyAxisAngle(up,-Math.atan(2*seatBend*x));
+      assert.ok(tilt.elements[5]>0 && Math.abs(tilt.determinant()-1)<1e-6);
+      for(const g of models){
+        const index=g.index, {position,armSide}=g.attributes;
+        let count=0;
+        for(let i=0;i<index.count;i+=3){
+          const back=armSide.getY(index.getX(i));
+          assert.equal(back,armSide.getY(index.getX(i+1)));
+          assert.equal(back,armSide.getY(index.getX(i+2)));
+          if(!back)continue;
+          count++;
+          tri.setFromAttributeAndIndices(position,index.getX(i),index.getX(i+1),index.getX(i+2));
+          for(const v of [tri.a,tri.b,tri.c])v.sub(pivot).applyMatrix3(tilt).add(pivot);
+          tri.closestPointToPoint(localEye,nearest);
+          minGap=Math.min(minGap,nearest.distanceTo(localEye));
+        }
+        assert.ok(count>0);
+      }
+    }
+    for(const aspect of [.7,16/9,21/9,32/9]){
+      cam.clearViewOffset();cam.aspect=aspect;cam.updateProjectionMatrix();
+      const {fov,shift}=frameSeat(eye.x,eye.y,eye.z,aspect,screenFrame);
+      for(const yaw of [-1.3,0,1.3])for(const pitch of [-.55,0,.6]){
+        const dir=new THREE.Vector3(-x,0,screenFrame.z-eye.z).normalize().applyEuler(turn.set(pitch,yaw,0));
+        const goal=new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(eye,dir.add(eye),cam.up));
+        for(let frame=0;frame<5;frame++){
+          settleCamera(cam,eye,goal,fov,1/60,1080,shift);
+          assert.equal(field.setSeatEye(cam.position,seatEye.height,seat),true);
+          assert.deepEqual(reclined(),[seat]);
+          assert.equal(field.revision,before+1);
+          const near=seatNearPlane(cam.projectionMatrix.elements);
+          const framing=cam.projectionMatrix.elements.slice(0,10);
+          cam.near=near;cam.updateProjectionMatrix();
+          assert.ok(cam.position.equals(eye) && near>0 && near<=.1);
+          assert.ok(framing.every((n,i)=>Math.abs(cam.projectionMatrix.elements[i]-n)<1e-9));
+          for(const cx of [-1,1])for(const cy of [-1,1]){
+            const corner=new THREE.Vector3(cx,cy,-1).applyMatrix4(cam.projectionMatrixInverse);
+            cornerRadius=Math.max(cornerRadius,corner.length());
+          }
+        }
+      }
+    }
+    // Keep the hinge on the departing seat until the camera clears it.
+    const next=seats[(seats.indexOf(seat)+1)%seats.length];
+    assert.equal(field.setSeatEye(eye,seatEye.height,next),true);
+    assert.deepEqual(reclined(),[seat]);
+    assert.equal(field.setSeatEye(eye,seatEye.height),true);
+    for(const pos of [overviewEye,[0,2.32,-8.32],[0,3.55,-3.25],[0,3.55,-3.1]]){
+      assert.equal(field.setSeatEye(cam.position.set(...pos),seatEye.height),false);
+      assert.deepEqual(reclined(),[]);
+      assert.ok(tilt.equals(new THREE.Matrix3()));
+      assert.equal(field.revision,before+2);
+    }
+  }
+  assert.ok(cornerRadius<=.170001 && minGap>cornerRadius+.02,
+    `closest backrest ${minGap}, farthest near corner ${cornerRadius}`);
+  models.forEach(g=>g.dispose());
+  field.dispose();
+  fabric.dispose();
 });
 
 test('detail switches have hysteresis and bypass immediately for a publisher', () => {

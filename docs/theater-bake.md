@@ -19,7 +19,7 @@
 
 ## 4.2C.8 放映光束与微尘
 
-在「画面与影院 → 银幕光照」中可单独开关。本机默认开启。21 个座位正常朝向银幕时跳过绘制，侧视和回看时渐显。开灯、闭幕、停止播放、节能、减弱闪光、性能档、低负载、发布投屏和后台保护期间隐藏。
+在「个人设置 → 影院场景 → 环境光照」中可单独开关。本机默认开启。21 个座位正常朝向银幕时跳过绘制，侧视和回看时渐显。开灯、闭幕、停止播放、节能、减弱闪光、性能档、低负载、发布投屏和后台保护期间隐藏。
 
 光束用放映窗到有效画幅之间的四棱台近似，按视线穿过的长度计算散射。微尘用同一批 72 个空间点，按距离、光强和光束边缘降低亮度。两者共享现有银幕分区，保留深度测试和环境缓存的透明通道，并遮掉指向整个银幕开口的视线。放映光束和微尘独立于静态建筑，不参加烘焙。
 
@@ -47,7 +47,7 @@ Cycles 使用中性漫反射代理，最多三次漫反射反弹。直接光和�
 
 ```powershell
 node web/tools/exportHall.mjs
-& 'I:\SteamLibrary\steamapps\common\Blender\blender.exe' --background --factory-startup --python-exit-code 1 --python web/tools/bakeHall.py -- --check
+blender --background --factory-startup --python-exit-code 1 --python web/tools/bakeHall.py -- --check
 node --test web/tests/theaterInterior.test.mjs web/tests/screenLight.test.mjs web/tests/sceneQuality.test.mjs web/tests/scenePlayback.test.mjs
 ```
 

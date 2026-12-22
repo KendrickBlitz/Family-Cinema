@@ -1,5 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { hdrTransition } from '../utils/hdrManager';
 import './RoomEntryTransition.css';
+import {lobbyFlights} from '../utils/lobbyLight';
 
 export type RoomEntryPhase =
   | 'idle'
@@ -34,6 +36,7 @@ export interface WordmarkRect {
 
 interface RoomEntryTransitionProps {
   phase: RoomEntryPhase;
+  animationEnabled?: boolean;
   wordmarkRect: WordmarkRect | null;
   wakeProgressRef: React.MutableRefObject<number>;
   onPhaseChange: (next: RoomEntryPhase) => void;
@@ -314,6 +317,7 @@ function smoothstep(t: number) {
 
 export function RoomEntryTransition({
   phase,
+  animationEnabled = true,
   wordmarkRect,
   wakeProgressRef,
   onPhaseChange,
@@ -321,6 +325,7 @@ export function RoomEntryTransition({
   onAudioGain,
   onComplete,
 }: RoomEntryTransitionProps) {
+  const displayStep = useSyncExternalStore(hdrTransition.subscribe, hdrTransition.snapshot);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const darknessRef = useRef<HTMLDivElement | null>(null);
   const wakeVeilRef = useRef<HTMLDivElement | null>(null);
@@ -336,14 +341,20 @@ export function RoomEntryTransition({
     const vw0 = window.innerWidth;
     const vh0 = window.innerHeight;
 
+    // Keep the exact particles, camera and light positions on the GPU.
+    // The old atlas remains available for installations without WebGL2.
+    const canvas=document.querySelector<HTMLCanvasElement>('.lobby-ascii-wordmark');
+    const flight=canvas && lobbyFlights.get(canvas);
+    const backdrop=canvas?.parentElement?.querySelector<HTMLElement>('.lobby-team-theme');
+    if(flight && canvas)canvas.dataset.flight='true';
     // Pre-build glyphs & GPU sprite atlases upfront during 'exiting' so 'falling' has ZERO first-frame spike!
-    const emblem = wordmarkRect?.emblems?.length
+    const emblem = !flight && wordmarkRect?.emblems?.length
       ? buildEmblemGlyphs(wordmarkRect.emblems, vw0, vh0)
       : undefined;
-    const built = emblem?.glyphs.length ? emblem : buildWordmarkGlyphs(wordmarkRect, vw0, vh0);
+    const built = flight ? {glyphs:[],color:""} : emblem?.glyphs.length ? emblem : buildWordmarkGlyphs(wordmarkRect, vw0, vh0);
     const glyphs = built.glyphs;
-    const tintedAtlas = createGlyphAtlas(built.color);
-    const brightAtlas = createGlyphAtlas('#f2f4f8');
+    const tintedAtlas = flight ? null : createGlyphAtlas(built.color);
+    const brightAtlas = flight ? null : createGlyphAtlas('#f2f4f8');
 
     const t0 = performance.now();
     let lastFrame = t0;
@@ -351,6 +362,7 @@ export function RoomEntryTransition({
     let currentPhase: RoomEntryPhase = 'exiting';
     let mountedTheater = false;
     let blackoutSettleFrames = 0;
+    let wakeRamp: ((progress: number) => number) | undefined;
     let phaseElapsed = 0;
     let visualStarted = false;
     let lastAudioStep = -1;
@@ -404,8 +416,8 @@ export function RoomEntryTransition({
           blackoutSettleFrames = 0;
         } else {
           blackoutSettleFrames++;
-          // Wait 4 settled frames (~66ms after WebGL first-frame compile completes) before starting wake clock!
-          if (blackoutSettleFrames >= 4 && phaseElapsed >= 180) {
+          if (hdrTransition.canWake(blackoutSettleFrames, phaseElapsed)) {
+            wakeRamp = hdrTransition.wakeRamp();
             nextPhase = 'waking';
           }
         }
@@ -434,12 +446,17 @@ export function RoomEntryTransition({
         const shatterP = Math.min(1, phaseElapsed / SHATTER_DURATION);
         const diveP = Math.max(0, Math.min(1, (phaseElapsed - SHATTER_DURATION) / DIVE_DURATION));
 
-        if (darknessRef.current) {
+        if(flight){
+          const travel=Math.min(1,phaseElapsed/(SHATTER_DURATION+DIVE_DURATION));
+          flight(travel);
+          if(backdrop)backdrop.style.opacity=String(1-smoothstep(travel/.43));
+          if(darknessRef.current)darknessRef.current.style.opacity=String(smoothstep((travel-.82)/.18));
+        }else if (darknessRef.current) {
           const dark = isShattering ? 0 : easeInCubic(diveP) * 0.85;
           darknessRef.current.style.opacity = dark.toFixed(3);
         }
 
-        if (canvas) {
+        if (!flight && canvas && tintedAtlas && brightAtlas) {
           const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
           const vw = window.innerWidth;
           const vh = window.innerHeight;
@@ -565,11 +582,11 @@ export function RoomEntryTransition({
         }
         wakeProgressRef.current = 0;
       } else if (currentPhase === 'waking') {
-        const wakeP = Math.min(1, phaseElapsed / WAKE_DURATION);
-        // Subtle organic blink/refocus dip around 36%
-        const blinkDip = Math.exp(-Math.pow((wakeP - 0.36) / 0.075, 2)) * 0.14;
-        const visualWake = Math.max(0, Math.min(1, easeOutCubic(wakeP) - blinkDip));
-        const lidOpen = Math.max(0, Math.min(1, smoothstep(wakeP * 1.15) - blinkDip * 0.6));
+        const progress = Math.min(1, phaseElapsed / WAKE_DURATION);
+        const wakeP = wakeRamp ? wakeRamp(progress) : progress;
+        // Keep camera motion monotonic, including on a delayed HDR wake.
+        const visualWake = smoothstep(wakeP);
+        const lidOpen = smoothstep(Math.min(1,wakeP*1.12));
         const veilAlpha = Math.max(0, 1 - smoothstep(wakeP * 1.2));
 
         // Update Three.js camera wake ref directly (zero React re-renders!)
@@ -607,13 +624,22 @@ export function RoomEntryTransition({
 
     rafId = requestAnimationFrame(tick);
     return () => {
+      if(canvas)delete canvas.dataset.flight;
+      if(backdrop)backdrop.style.removeProperty('opacity');
       cancelAnimationFrame(rafId);
       window.removeEventListener('keydown', onKeyDown);
       stopAudio();
     };
   }, [phase === 'idle', wordmarkRect, wakeProgressRef]);
 
-  if (phase === 'idle' || phase === 'ui_reveal') return null;
+  const displayHint = displayStep === 'switching' ? '正在开启 HDR…'
+    : displayStep === 'settling' ? '正在同步 HDR 画面…'
+    : displayStep === 'restoring' ? '正在恢复显示设置…' : '';
+  if (phase === 'idle' || phase === 'ui_reveal') {
+    return animationEnabled && displayHint
+      ? <span className="room-display-status" role="status">{displayHint}</span>
+      : null;
+  }
 
   const isWaking = phase === 'waking';
   const isBlackout = phase === 'blackout';
@@ -642,7 +668,7 @@ export function RoomEntryTransition({
           <div ref={lidBottomRef} className="room-entry-veil__eyelid-bottom" />
         </div>
       )}
-      {isBlackout && <span className="room-entry-veil__status">正在进入影院…</span>}
+      {isBlackout && <span className="room-entry-veil__status">{displayHint || '正在进入影院…'}</span>}
 
       {!isWaking && <span className="room-entry-veil__skip">Esc / 双击跳过</span>}
     </div>

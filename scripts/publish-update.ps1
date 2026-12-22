@@ -13,6 +13,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'workstation.ps1')
+. (Join-Path $PSScriptRoot 'assert-client-artifact.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $repo 'desktop'
 $cargoToml = Join-Path $desktop 'Cargo.toml'
@@ -103,6 +104,7 @@ try {
                 throw "Web build contains a linked file or directory: $($file.FullName)"
             }
             if ($file.PSIsContainer) { continue }
+            Assert-ClientArtifact $file
             $relative = $file.FullName.Substring($webDist.Length + 1).Replace('\', '/')
             $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "resources/web-dist/$relative", $level)
         }

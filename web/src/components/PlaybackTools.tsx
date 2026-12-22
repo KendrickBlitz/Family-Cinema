@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, X } from 'lucide-react';
 import { useLowLoad, setLowLoad } from '../hooks/usePlaybackBudget';
+import { hdrTrace } from '../utils/hdrTrace';
 import { playbackReport, sessionLog } from '../utils/playbackReport';
 
 export function LoadOption() {
@@ -30,7 +31,7 @@ export function PlaybackTools({ source, drift, error, connected, label = '播放
       return { width: video.videoWidth, height: video.videoHeight, ready: video.readyState,
         total: q?.totalVideoFrames ?? 0, dropped: q?.droppedVideoFrames ?? 0 };
     });
-    setReport(playbackReport({ version: window.syncstageDesktop?.appVersion, source, drift, lowLoad, error, videos, connected }));
+    setReport([playbackReport({ version: window.syncstageDesktop?.appVersion, source, drift, lowLoad, error, videos, connected }),hdrTrace.report()].filter(Boolean).join('\n'));
     setStatus('');
   }
   async function copy() {
@@ -56,7 +57,13 @@ export function PlaybackTools({ source, drift, error, connected, label = '播放
       className="inline-flex items-center gap-1 rounded-full border border-current/20 px-2.5 py-1 text-xs opacity-80 hover:opacity-100">
       <Activity size={13}/>{label === '播放统计与反馈' ? '诊断' : label}
     </button>
-    <dialog ref={dialog} aria-label="脱敏诊断与反馈" onClick={e => e.stopPropagation()}
+    <dialog ref={dialog} aria-label="脱敏诊断与反馈"
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.close();
+      }} onClick={e => e.stopPropagation()}
       className="m-auto max-h-[90dvh] w-[min(94vw,30rem)] overflow-auto rounded-2xl border border-zinc-700 bg-zinc-950 p-5 text-left text-sm font-normal text-zinc-100 backdrop:bg-black/70">
       <div className="flex items-center justify-between"><strong>播放统计与问题反馈</strong>
         <button type="button" aria-label="关闭诊断" onClick={() => dialog.current?.close()}><X size={18}/></button></div>

@@ -25,6 +25,7 @@ fn probe() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let codec = match args[1].as_str() {
         "av1" => MFVideoFormat_AV1,
+        "h264" => MFVideoFormat_H264,
         "h265" => MFVideoFormat_HEVC,
         _ => anyhow::bail!("codec"),
     };
@@ -96,8 +97,13 @@ fn probe() -> Result<()> {
         textures.push(surface.context("NV12")?);
     }
     drop(raw);
-    let mut rate = 8_000_000;
-    let mut enc = HardwareEncoder::open_codec(&device, codec, 1920, 1080, 60, rate)?;
+    let mut rate = args
+        .get(4)
+        .map(|s| s.parse::<u32>())
+        .transpose()?
+        .unwrap_or(8_000_000);
+    let quality = args.get(5).map(|s| s.parse::<u32>()).transpose()?;
+    let mut enc = HardwareEncoder::open_tuned(&device, codec, 1920, 1080, 60, rate, quality)?;
     eprintln!("{}", enc.name());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

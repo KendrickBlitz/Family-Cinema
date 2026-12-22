@@ -9,10 +9,19 @@ electron/web-dist/
 electron/server-bundle/
 electron/.eb-cache/
 web/.vite-tmp/
+__pycache__/
+*.py[cod]
 
 # Secrets & rendered local configs
 .env
 .env.local
+.env.*.local
+*.pem
+*.pfx
+*.ppk
+*.key
+!*.example.pem
+!*.example.key
 config/livekit.yaml
 config/livekit-local.yaml
 config/Caddyfile

@@ -1,6 +1,7 @@
-export const pictureModes = {original:'原画', balanced:'均衡', detail:'超清', custom:'自定义', rtx:'RTX 视频超分'} as const;
+export const pictureModes = {original:'原画', smart:'智能', quality:'高画质', balanced:'均衡', detail:'超清', custom:'自定义', rtx:'RTX 视频超分', gaming:'Gaming SR'} as const;
 export type PictureMode = keyof typeof pictureModes;
 export type PictureOptions = {
+  reconstruct?:boolean;
   sharpness:number;
   noise:number;
   deband:number;
@@ -8,11 +9,14 @@ export type PictureOptions = {
 };
 export const presets:Record<Exclude<PictureMode,'custom'>,PictureOptions> = {
   original:{sharpness:0,noise:0,deband:0,scale:false},
+  smart:{sharpness:46,noise:18,deband:0,scale:true},
+  quality:{sharpness:58,noise:38,deband:42,scale:true},
   balanced:{sharpness:34,noise:28,deband:22,scale:true},
+  gaming:{sharpness:34,noise:28,deband:22,scale:true},
   rtx:{sharpness:34,noise:28,deband:22,scale:true},
   detail:{sharpness:58,noise:38,deband:42,scale:true}
 };
-export type PicturePrefs = { mode:PictureMode; custom:PictureOptions; protect?:boolean };
+export type PicturePrefs = { mode:PictureMode; custom:PictureOptions; protect?:boolean; smartRtx?:boolean };
 export function readPicture(value:unknown):PicturePrefs {
   const p=value as Partial<PicturePrefs>|null;
   const mode=p?.mode;
@@ -22,6 +26,7 @@ export function readPicture(value:unknown):PicturePrefs {
   };
   return {
     protect:p?.protect!==false,
+    smartRtx:p?.smartRtx!==false,
     mode:typeof mode==='string' && Object.hasOwn(pictureModes,mode)?mode:'original',
     custom:{sharpness:clamp('sharpness'),noise:clamp('noise'),deband:clamp('deband'),scale:p?.custom?.scale!==false}
   };

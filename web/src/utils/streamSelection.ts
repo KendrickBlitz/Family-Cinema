@@ -62,7 +62,10 @@ export function streamIdentity(result: ResolvedStreamResult, option: ResolvedStr
 
 export function platformFromRoomUrl(raw: string): PlatformKey | undefined {
   try {
-    const host = new URL(raw).hostname;
+    const url = new URL(raw);
+    const host = url.hostname;
+    if (['www.bilibili.com','m.bilibili.com','bilibili.com'].includes(host) &&
+        /^https?:$/.test(url.protocol) && /^\/video\/(BV[a-zA-Z0-9]+|av[0-9]+)(?:\/|$)/.test(url.pathname)) return 'bilibili';
     return (Object.keys(ROOM_BASE) as PlatformKey[]).find((platform) =>
       host === new URL(ROOM_BASE[platform]).hostname ||
       (platform === 'youtube' && host === 'youtu.be') ||

@@ -13,6 +13,20 @@ test('clock handles different time origins and rejects slower, asymmetric outlie
   c.accept(14200,15457,15457,14210);
   assert.equal(c.offset,1252);
 });
+test('startup deltas arriving together retain separate deadlines before clock lock',t=>{
+  let now=100;
+  t.mock.method(performance,'now',()=>now);
+  const p=new ScreenPlayout({send(){},audio(){},receiver:()=>undefined});
+  const first=p.stamp(1);
+  now+=17;
+  const second=p.stamp(1);
+  now+=60;
+  const a=p.deadline('A',1,first);
+  now+=6;
+  const b=p.deadline('A',1,second);
+  assert.equal(b-a,8);
+  assert(b<=now+105);
+});
 test('targets are bounded and slew gradually, stale / other stream reports are ignored',t=>{
   let now=1000;
   t.mock.method(performance,'now',()=>now);
@@ -86,6 +100,31 @@ test('compressed queue reorders and de-duplicates frames and cancels on source s
   assert.deepEqual(ids,[0,1,2]);
   add(3);q.reset();n=800;t.mock.timers.tick(100);
   assert.deepEqual(ids,[0,1,2]);
+});
+test('a late delta waits briefly for its missing predecessor, never for a key',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let n=500;
+  t.mock.method(performance,'now',()=>n);
+  const q=new FrameQueue(),ids=[];
+  const add=(id,key=false)=>q.push(id,key,100,470,()=>ids.push(id),assert.fail);
+  add(61,true);add(63);t.mock.timers.tick(0);
+  assert.deepEqual(ids,[61]);
+  n+=4;add(62);t.mock.timers.tick(0);
+  assert.deepEqual(ids,[61,62,63]);
+  add(65);t.mock.timers.tick(0);
+  n+=13;t.mock.timers.tick(13);
+  add(70,true);t.mock.timers.tick(0);
+  assert.deepEqual(ids,[61,62,63,65,70]);
+});
+test('a late key retains newer reordered frames within the bounded queue',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let n=500;
+  t.mock.method(performance,'now',()=>n);
+  const q=new FrameQueue(),ids=[];
+  const add=(id,key,due)=>q.push(id,key,100,due,()=>ids.push(id),assert.fail);
+  add(124,false,540);add(121,true,300);add(122,false,380);add(123,false,460);
+  n=550;t.mock.timers.tick(50);
+  assert.deepEqual(ids,[121,122,123,124]);
 });
 test('a blocked relay cannot grow indefinitely and resumes on the next keyframe',async()=>{
   const q=new RelayQueue();

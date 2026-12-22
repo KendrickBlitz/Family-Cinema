@@ -1,14 +1,14 @@
 // Lab-only two-hop video distribution. No RTP track or microphone routing here.
 export type TreeRole = 'off' | 'branch' | 'viewer' | 'auto';
 type Role = Exclude<TreeRole, 'off'>;
-type Cap = {role: Role; neighbors: string[]; modern?:boolean; relay?:boolean; watching?:boolean};
+type Cap = {role: Role; neighbors: string[]; modern?:boolean; relay?:boolean; videoServer?:boolean; warm?:boolean; wide?:boolean; watching?:boolean};
 export interface TreePeer {
   sid: string;
   queued?:()=>number;
   note: (text: string) => boolean;
   forward: (packet: Uint8Array<ArrayBuffer>) => boolean;
 }
-type Route = {source:string; stream:number; upstream:string; children:string[]; rev:number; server:boolean; dynamic:boolean};
+type Route = {first?:number; source:string; stream:number; upstream:string; children:string[]; rev:number; server:boolean; dynamic:boolean};
 const prefix = 'tree1:';
 const validId = (x:unknown):x is string => typeof x==='string' && x.length>0 && x.length<=128;
 const validNumber = (x:unknown):x is number => typeof x==='number' && x===(x>>>0);
@@ -36,18 +36,47 @@ export function fixedTree(ready:Map<string,Cap>) {
 }
 
 // Each participant advertises only direct session IDs. A viewer never uploads.
-// The source chooses a shallow tree, with at most two volunteers and two leaves each.
+// Normal plans allow two volunteers with two leaves each. Compressed
+// sessions may instead choose a single capable volunteer with five leaves.
 export type AutoHealth = {
   at:number;
   lag:number;
   budget:number;
   links:Map<string,{rtt:number; queue:number}>;
 };
+export type RoomPolicy = {
+  // Usable source upload (bits/s), after reserving headroom. A LAN copy
+  // consumes local bandwidth but does not use a WAN upload slot.
+  upload:number;
+  lowUplink?:boolean;
+  local:ReadonlySet<string>;
+  reachable:ReadonlySet<string>;
+  serverActive:boolean;
+  sharedExit?:boolean;
+  unknownCapacity?:boolean;
+  serverViewers?:number;
+  serverRtt?:number;
+  rtt:ReadonlyMap<string,number>;
+  existing:ReadonlySet<string>;
+};
+type Distribution = {parents:Map<string,string>; server:Set<string>; copies:number};
+
 export function chooseTree(caps:Map<string,Cap>, metrics:Map<string,AutoHealth>,
     current:Map<string,string>, source:string, bitrate:number, now:number, blocked:Map<string,number>) {
+  return planDistribution(caps,metrics,current,source,bitrate,now,blocked).parents;
+}
+
+// Evaluate each feasible two-hop assignment alongside the direct and one-copy
+// SFU alternatives. The control plane invokes this, never the fragment loop.
+export function planDistribution(caps:Map<string,Cap>, metrics:Map<string,AutoHealth>,
+    current:Map<string,string>, source:string, bitrate:number, now:number, blocked:Map<string,number>,
+    policy?:RoomPolicy):Distribution {
   const members=[...caps.keys()].sort();
-  const eligible=members.filter(id=>caps.get(id)!.role==='auto' && (blocked.get(id)??0)<=now);
+  const eligible=members.filter(id=>caps.get(id)!.role==='auto' && caps.get(id)?.relay!==false && (blocked.get(id)??0)<=now);
+  const single=!!(policy?.lowUplink && !policy.unknownCapacity);
   const candidates=eligible.flatMap(id=>{
+    // A local helper uploading to outsiders uses the same WAN budget.
+    if(policy?.local.has(id))return [];
     const h=metrics.get(id);
     const incoming=h?.links.get(source);
     if(!h || !incoming || now-h.at>3200 || incoming.rtt>210 || h.lag>180) return [];
@@ -63,10 +92,64 @@ export function chooseTree(caps:Map<string,Cap>, metrics:Map<string,AutoHealth>,
     // Retain a healthy path when another candidate is only marginally faster.
     return b.cost+link.rtt+link.queue*8000/bitrate-(current.get(id)===b.id?90:0);
   };
-  let best=new Map<string,string>(),score=Infinity;
+  const slots=policy ? Math.floor(policy.upload/(1.3*bitrate)) : Infinity;
+  const demand=members.filter(id=>caps.get(id)!.watching!==false && !policy?.local.has(id));
+  // When the SFU shares the uplink, moving N direct peers to it still
+  // costs N external copies. Keep it available for real connectivity faults.
+  const canOffload=policy?.sharedExit ? [] : demand.filter(id=>policy?.reachable.has(id) && caps.get(id)?.modern &&
+    caps.get(id)?.role!=='branch').sort((a,b)=>{
+      const priority=(id:string)=>(policy?.rtt.get(id)??0)+(policy?.existing.has(id)?90:0);
+      return priority(b)-priority(a);
+    });
+  let best:Distribution={parents:new Map(),server:new Set(),copies:Infinity},score=Infinity;
+  const consider=(parents:Map<string,string>,latency:number)=>{
+    if(!Number.isFinite(latency))return;
+    const roots=new Set(parents.values());
+    const active=policy?.sharedExit ? policy.serverViewers??Number(!!policy.serverActive) : Number(!!policy?.serverActive);
+    const wan=demand.length-parents.size+[...roots].filter(id=>caps.get(id)?.watching===false && !policy?.local.has(id)).length;
+    const direct=wan+active;
+    const server=new Set<string>();
+    // Without upload evidence keep the voluntary tree's legacy ranking.
+    if(!policy){
+      if(parents.size>best.parents.size || (parents.size===best.parents.size && latency<score)){
+        best={parents,server,copies:direct};score=latency;
+      }
+      return;
+    }
+    // Prefer direct paths when all copies fit. Avoid sending a root through
+    // the SFU, as it needs the original direct feed to forward ciphertext.
+    const evaluate=(copies:number)=>{
+      const excess=Math.max(0,copies-slots);
+      const cost=excess*1e6 + server.size*(450+Math.min(500,policy.serverRtt??80)) +
+        (server.size && !active ? 200:0) + parents.size*110 + latency;
+      if(cost<score){best={parents,server:new Set(server),copies};score=cost}
+    };
+    evaluate(direct);
+    if(direct<=slots)return;
+    for(const id of canOffload){
+      if(roots.has(id)||parents.has(id))continue;
+      server.add(id);
+      const copies=wan-server.size+1;
+      evaluate(copies);
+      if(copies<=slots)break;
+    }
+  };
+  consider(new Map(),0);
+  if(policy && best.copies<=slots && !best.server.size)return best;
+  // A single independent volunteer can take up to five children. Require
+  // mutual connectivity, a fresh budget for every copy and explicit new
+  // receiver support. The normal two-by-two planner remains the fallback.
+  if(single && slots<demand.length && demand.length<=6){
+    for(const b of candidates){
+      if(!caps.get(b.id)?.wide || (!demand.includes(b.id) && ![...current.values()].includes(b.id)))continue;
+      const leaves=demand.filter(id=>id!==b.id);
+      if(leaves.length>5 || leaves.length*1.3*bitrate>b.h.budget)continue;
+      consider(new Map(leaves.map(id=>[id,b.id])),leaves.reduce((sum,id)=>sum+cost(b,id),0));
+    }
+  }
   for(let i=0;i<candidates.length;i++) for(let j=i;j<candidates.length;j++){
     const roots=i===j?[candidates[i]]:[candidates[i],candidates[j]];
-    const leaves=members.filter(id=>caps.get(id)!.watching!==false && !roots.some(b=>b.id===id));
+    const leaves=demand.filter(id=>!roots.some(b=>b.id===id));
     // Keep the cheapest assignment for each occupancy of the two branches.
     let states=new Map([[0,{v:0,plan:new Map<string,string>()}]]);
     for(const leaf of leaves){
@@ -80,9 +163,7 @@ export function chooseTree(caps:Map<string,Cap>, metrics:Map<string,AutoHealth>,
       }
       states=next;
     }
-    for(const {v,plan} of states.values()){
-      if(plan.size>best.size || (plan.size===best.size && v<score)){best=plan;score=v}
-    }
+    for(const {v,plan} of states.values())if(plan.size)consider(plan,v);
   }
   return best;
 }
@@ -111,7 +192,7 @@ export class VideoTree {
   private readonly changed:()=>void;
   private budget:number;
   setBudget(mbps:number) {
-    if (this.role==='auto' && Number.isFinite(mbps)) this.budget=Math.round(Math.max(1,Math.min(100,mbps))*1e6);
+    if (this.role==='auto' && Number.isFinite(mbps)) this.budget=Math.round(Math.max(0,Math.min(100,mbps))*1e6);
   }
   private self='';
   private timer?:ReturnType<typeof setInterval>;
@@ -121,6 +202,58 @@ export class VideoTree {
   private metrics=new Map<string,AutoHealth>();
   private blocked=new Map<string,number>();
   private videoRelay=new Set<string>();
+  private policy?:Omit<RoomPolicy,'existing'>;
+  private planned=new Set<string>();
+  private unavailableUntil=new Map<string,number>();
+  // Aggregate ceiling is only used by the opt-in adaptive hardware encoder.
+  sharedRate?:number;
+  private growth=0;
+  private pendingUpload=0;
+  // Extra direct copies are allowed only during a confirmed increase in
+  // capacity. Never prolong a bad route for departures or congestion.
+  private warm?:{pending:Set<string>;until:number;left:number;bytes:number;token:number};
+  private warmToken=0;
+  private receipt?:{token:number;rev:number};
+  private lastProof=0;
+  private liveProofs=0;
+  private steady=0;
+  private proofDebt=0;
+  rescue?:(stream:number,peer:TreePeer)=>void;
+  private spacing=17;
+  warming(sid:string){return this.warm?.pending.has(sid)??false}
+  private finishWarm(){
+    this.warm=undefined;
+    this.replan();
+  }
+
+  // Only the publisher spends this budget. Failovers take effect immediately,
+  // but demand three healthy samples before buying more direct copies.
+  setDistribution(policy?:Omit<RoomPolicy,'existing'>,knownExit?:boolean){
+    if(!policy){
+      this.growth=0;
+      // A data-only path may stop reporting BWE after offload. Never interpret
+      // that as new capacity. Membership updates still revoke unavailable paths.
+      if(this.stream!==undefined && (knownExit===undefined || !this.policy?.sharedExit))return;
+    }else{
+      const old=this.policy?.unknownCapacity?undefined:this.policy?.upload;
+      if(old!==undefined && policy.upload>old && this.stream!==undefined){
+        this.pendingUpload=this.growth?Math.min(this.pendingUpload,policy.upload):policy.upload;
+        policy={...policy,upload:++this.growth>=3?this.pendingUpload:old};
+        if(this.growth>=3)this.growth=0;
+      }else this.growth=0;
+    }
+    const growing=!!(policy && this.policy && policy.upload>this.policy.upload);
+    this.policy=policy;
+    if(this.stream!==undefined)this.replan(growing);
+  }
+
+  // Membership and SFU availability change independently of diagnostics.
+  setServerState(reachable:Set<string>,serverActive:boolean,serverViewers=Number(serverActive)){
+    if(!this.policy)return;
+    this.policy={...this.policy,reachable,serverActive,serverViewers};
+    if(this.stream!==undefined)this.replan();
+  }
+
   private cooldown=new Map<string,{until:number;strikes:number;good:number;restored:number}>();
   private backoff(sid:string){
     const prior=this.cooldown.get(sid),now=performance.now();
@@ -205,7 +338,7 @@ export class VideoTree {
   }
 
   private ready() {
-    return ['ready',this.role,[...this.peers.keys()],2,this.volunteer];
+    return ['ready',this.role,[...this.peers.keys()],2,this.volunteer,true,true,this.role==='auto'];
   }
   private monitor() {
     const needed=this.peers.size>0 && (this.role==='auto'||[...this.caps.values()].some(c=>c.role==='auto'));
@@ -254,13 +387,20 @@ export class VideoTree {
       if(!Array.isArray(row) || !validId(row[0]) || !validNumber(row[1]) || !validNumber(row[2]))return;
       links.set(row[0],{rtt:row[1],queue:row[2]});
     }
+    const previous=this.metrics.get(from);
     this.metrics.set(from,{at:performance.now(),links,lag:b,budget:c});
+    // React to an actual capacity cut without waiting for another sample.
+    if(this.stream!==undefined && previous && this.roots.has(from) && c<previous.budget)this.replan();
   }
-  start(stream:number,bitrate:number) {
+  get warmingActive(){return !!this.warm}
+  get currentStream(){return this.stream}
+  private lowUplink=false;
+  start(stream:number,bitrate:number,lowUplink=false) {
     if(this.stream===stream)return;
     if(this.stream!==undefined)this.stop(this.stream);
     this.stream=stream;
     this.seq=0;
+    this.lowUplink=lowUplink;
     this.bitrate=bitrate;
     this.lastPlan=this.lastPulse=0;
     this.replan();
@@ -275,9 +415,9 @@ export class VideoTree {
       if(to&&via)parents.push([to,via]);
     }
     return {from:r && identity(r.source),via:r?.upstream ? identity(r.upstream):undefined,
-      children:ids(r?.children||[]),parents,relayed:ids(r?.server?[r.source]:this.videoRelay)};
+      children:ids(r?.children||[]),parents,relayed:ids(r?.server?[r.source]:new Set([...this.videoRelay,...this.planned]))};
   }
-  usesServer(sid:string) { return this.videoRelay.has(sid); }
+  usesServer(sid:string) { return this.videoRelay.has(sid)||this.planned.has(sid); }
   acceptsServer(sid:string,stream:number) {
     return this.incoming?.source===sid && this.incoming.stream===stream && this.incoming.server;
   }
@@ -298,20 +438,40 @@ export class VideoTree {
     }
     return true;
   }
-  received(source:string,stream:number) {
+  received(source:string,stream:number,direct=false) {
     if(this.incoming?.source!==source || this.incoming.stream!==stream)return;
-    this.progress.last=performance.now();
+    const now=performance.now(),gap=now-this.progress.last;
+    if(this.incoming.upstream){
+      this.proofDebt=Math.max(-1,this.proofDebt-1);
+      if(gap>0 && gap<65){
+        this.spacing=.85*this.spacing+.15*gap;
+        this.steady=Math.min(30,this.steady+1);
+      }else if(gap>140)this.steady=0;
+    }
+    this.liveProofs=0;
+    if(direct && this.receipt && this.receipt.rev===this.incoming.rev){
+      const peer=this.peers.get(source);
+      if(peer && note(peer,['warmOK',stream,this.receipt.token,this.receipt.rev]))this.receipt=undefined;
+    }
+    this.progress.last=now;
     this.progress.received++;
   }
   // Count actual encrypted access units instead of assuming sequential frame IDs.
   // Pulses are emitted only during video delivery. A paused source is not a failure.
   private pulse(r:Route,seq:number) {
     const p=this.progress,now=performance.now();
-    if(p.failed||r.server)return;
+    if(p.failed)return;
     const pause=now-p.pulseAt>600;
     p.pulseAt=now;
     if(!p.sent || pause || now-p.since>2200){
       p.sent=seq;p.since=p.last=now;p.received=p.bad=0;return;
+    }
+    if(r.server){
+      // Only the source's live pulses can establish a silent server path.
+      // A paused desktop or a voluntary audio-only viewer cannot trip this.
+      if(now-p.last>=1350 && seq-p.sent>=8)
+        p.failed=note(this.peers.get(r.source)!,['serverFault',r.stream,'',r.rev]);
+      return;
     }
     const sent=seq-p.sent;
     if(now-p.since>=450 && sent>=8){
@@ -329,7 +489,7 @@ export class VideoTree {
   }
 
   constructor(role:Role,status:(text:string)=>void,changed:()=>void,budget=24) {
-    this.budget=Math.round(Math.max(1,Math.min(100,budget))*1e6);
+    this.budget=Math.round(Math.max(0,Math.min(100,budget))*1e6);
     this.role=role;
     this.status=status;
     this.changed=changed;
@@ -344,7 +504,7 @@ export class VideoTree {
     for (const sid of this.caps.keys()) if (!this.peers.has(sid)) this.caps.delete(sid);
     const r=this.incoming;
     if (r && (!this.peers.has(r.source) || (r.upstream && !this.peers.has(r.upstream)))) this.clearInput();
-    for(const map of [this.probes,this.samples,this.metrics,this.videoRelay,this.notWatching,this.cooldown,this.suspended])
+    for(const map of [this.probes,this.samples,this.metrics,this.videoRelay,this.unavailableUntil,this.notWatching,this.cooldown,this.suspended])
       for(const sid of map.keys())if(!this.peers.has(sid))map.delete(sid);
     // A watch message can arrive before ICE has promoted the peer to direct.
     if (mutedVideo) this.notWatching = new Set(mutedVideo);
@@ -352,7 +512,12 @@ export class VideoTree {
     this.monitor();
     this.replan();
   }
-  private replan() {
+  preview(rate:number){
+    const result=this.replan(false,rate);
+    return result??{copies:this.peers.size,viaServer:false};
+  }
+  private replan(growing=false,preview?:number) {
+    if(preview===undefined)this.warm=undefined;
     const caps = new Map<string,Cap>();
     for (const [id, cap] of this.caps) {
       if (this.suspended.has(id) || this.videoRelay.has(id) || cap.relay === false) continue;
@@ -360,11 +525,71 @@ export class VideoTree {
       if (this.notWatching.has(id) && !this.roots.has(id)) continue;
       caps.set(id, this.notWatching.has(id) ? {...cap, watching:false} : cap);
     }
-    const auto=(this.automatic && this.stream!==undefined) || this.role==='auto'||[...this.caps.values()].some(c=>c.role==='auto');
-    if(this.automatic!==auto){this.lastPlan=0;this.automatic=auto}
-    const next=auto ? chooseTree(caps,this.metrics,this.parent,this.self,this.bitrate,performance.now(),this.blocked)
-      : fixedTree(caps);
-    if (next.size===this.parent.size && [...next].every(([id,b])=>this.parent.get(id)===b)) return;
+    const policy=(this.stream!==undefined || preview!==undefined) && this.policy;
+    const demand=preview??this.bitrate;
+    const compressed=preview!==undefined||this.lowUplink;
+    const automaticRoom=this.role!=='branch' && ![...this.caps.values()].some(c=>c.role==='branch');
+    const auto=(this.automatic && this.stream!==undefined) || this.role==='auto'||[...this.caps.values()].some(c=>c.role==='auto') ||
+      (!!policy && automaticRoom);
+    if(preview===undefined && this.automatic!==auto){this.lastPlan=0;this.automatic=auto}
+    let constraints:RoomPolicy|undefined;
+    let reserved=0;
+    if(policy && automaticRoom){
+      const reachable=new Set<string>();
+      let serverActive=policy.serverActive,serverViewers=policy.serverViewers??Number(serverActive);
+      for(const sid of this.peers.keys()){
+        if(this.videoRelay.has(sid) && !this.notWatching.has(sid)){
+          serverActive=true;
+          if(!policy.local.has(sid))serverViewers++;
+        }
+        else if(!caps.has(sid) && !this.notWatching.has(sid) && !policy.local.has(sid))reserved++;
+        if(policy.reachable.has(sid) && caps.get(sid)?.videoServer &&
+           (this.unavailableUntil.get(sid)??0)<=performance.now())reachable.add(sid);
+      }
+      constraints={...policy,lowUplink:compressed,serverActive,serverViewers,reachable,existing:this.planned,
+        upload:Math.max(0,policy.upload-reserved*demand*1.3)};
+    }
+    const planRate=compressed && constraints && !constraints.unknownCapacity
+      ? Math.min(demand,Math.max(1.2e6,Math.ceil(constraints.upload/1.15))) : demand;
+    const {parents:next,server,copies}=auto
+      ? planDistribution(caps,this.metrics,this.parent,this.self,planRate,performance.now(),this.blocked,constraints)
+      : {parents:fixedTree(caps),server:new Set<string>(),copies:0};
+    const total=copies+reserved;
+    if(preview!==undefined)return {copies:total,viaServer:!!server.size || !!constraints?.serverActive};
+    this.sharedRate=policy && constraints && (constraints.sharedExit || this.lowUplink) && !constraints.unknownCapacity && total>0
+      ? Math.floor(policy.upload/((this.lowUplink?1.15:1.3)*total)/50000)*50000 : undefined;
+    if (next.size===this.parent.size && [...next].every(([id,b])=>this.parent.get(id)===b) &&
+        server.size===this.planned.size && [...server].every(id=>this.planned.has(id)))return;
+    // Keep the old tree/SFU running until a complete authenticated direct
+    // picture arrives. Only try this for a healthy, already running stream.
+    if(growing && this.seq && constraints && this.stream!==undefined && this.automatic){
+      const pending=new Set<string>();
+      for(const sid of [...this.parent.keys(),...this.planned]){
+        if(!next.has(sid) && !server.has(sid) && caps.get(sid)?.warm && !this.notWatching.has(sid) &&
+           (this.peers.get(sid)?.queued?.()??0)<32768)pending.add(sid);
+      }
+      const oldCopies=[...caps].filter(([id,c])=>!constraints!.local.has(id) && !this.parent.has(id) &&
+        !this.planned.has(id) && (c.watching!==false||this.roots.has(id))).length +
+        Number(this.planned.size>0||constraints.serverActive);
+      if(pending.size && (oldCopies+pending.size)*this.bitrate<=constraints.upload){
+        const token=++this.warmToken;
+        for(const sid of pending)if(!note(this.peers.get(sid)!,['warm',this.stream,token,this.revision]))pending.delete(sid);
+        if(pending.size){
+          this.warm={pending,until:performance.now()+110,left:5,bytes:384*1024,token};
+          return;
+        }
+      }
+    }
+    if(this.rescue && this.stream!==undefined && this.automatic &&
+       (!constraints || constraints.upload>=this.bitrate*2.6)){
+      for(const [sid,old] of this.parent){
+        const link=this.peers.get(sid);
+        if(link && caps.get(sid)?.warm && !this.notWatching.has(sid) && !server.has(sid) &&
+           next.get(sid)!==old && (this.blocked.has(old)||!this.peers.has(old)) &&
+           (link.queued?.()??0)<16384)this.rescue(this.stream,link);
+      }
+    }
+    this.planned=server;
     this.parent=next;
     this.roots=new Set(next.values());
     this.revision++;
@@ -386,11 +611,11 @@ export class VideoTree {
     let m;
     try {m=JSON.parse(text.slice(prefix.length))} catch {return}
     if (!Array.isArray(m)) return;
-    const [op,a,b,c,rev,server]=m;
+    const [op,a,b,c,rev,server,extension]=m;
     if(op==='ping'||op==='pong'||op==='quality')return this.health(from,op,a,b,c);
     if (op==='ready' && (a==='branch'||a==='viewer'||(a==='auto'&&c===2)) && Array.isArray(b) && b.length<=24 && b.every(validId)) {
       const first=!this.caps.has(from);
-      this.caps.set(from,{role:a,neighbors:b,modern:c===2,relay:rev!==false});
+      this.caps.set(from,{role:a,neighbors:b,modern:c===2,relay:rev!==false,videoServer:server===true,warm:extension===true,wide:m[7]===true});
       // A peer's hello can arrive just before local connection activation.
       if (first) note(this.peers.get(from)!,this.ready());
       this.monitor();
@@ -398,6 +623,15 @@ export class VideoTree {
       return;
     }
     if(this.automatic && this.stream!==undefined && this.stream===a && validNumber(c)){
+      if(op==='warmOK' && this.warm && this.revision===c && this.warm.token===b){
+        this.warm.pending.delete(from);
+        return;
+      }
+      if(op==='serverFault' && this.planned.has(from) && c===this.revision){
+        this.unavailableUntil.set(from,performance.now()+20000);
+        this.replan();
+        return;
+      }
       if(op==='fault' && this.caps.get(from)?.modern){
         if(b && this.parent.get(from)===b && c===this.revision)this.avoidBranch(b);
         else if(b==='' && !this.parent.has(from) && c===this.revision)this.relayVideo(from);
@@ -416,7 +650,12 @@ export class VideoTree {
       return;
     }
     if (!authorized || !validNumber(a)) return;
-    if (op==='route' && Array.isArray(b) && b.length<=2 && b.every(validId)) {
+    if(op==='warm' && this.watching && this.incoming?.source===from && this.incoming.stream===a &&
+       this.incoming.rev===c && validNumber(b) && (this.incoming.upstream||this.incoming.server)){
+      this.receipt={token:b,rev:c};
+      return;
+    }
+    if (op==='route' && Array.isArray(b) && b.length<=(this.role==='auto' && c==='root' && validNumber(rev)?5:2) && b.every(validId)) {
       const dynamic=(c==='leaf'||c==='root') && validNumber(rev);
       const leaf=dynamic ? c==='leaf' : this.role==='viewer';
       if(!dynamic && this.role==='auto')return;
@@ -425,6 +664,7 @@ export class VideoTree {
       if (b.includes(from) || new Set(b).size!==b.length ||
           (leaf && b.length>1) || b.some(id=>!this.peers.has(id))) return;
       const prev=this.incoming;
+      if(dynamic && prev?.source===from && prev.stream===a && prev.rev>Number(rev))return;
       if (!this.volunteer && !leaf && b.length &&
           (prev?.source!==from || prev.stream!==a || b.some(id=>!prev.children.includes(id)))) {
         note(this.peers.get(from)!,['drop',a]);
@@ -435,10 +675,15 @@ export class VideoTree {
       const viaServer=dynamic && server===true;
       if(!prev || prev.source!==from || prev.stream!==a || prev.upstream!==upstream || prev.server!==viaServer){
         this.progress=progress(performance.now());
+        this.proofDebt=this.steady=this.liveProofs=this.lastProof=0;
+        this.spacing=17;
+        this.receipt=undefined;
         this.rateWindow=this.rateBytes=0;
       }
       if(prev?.rev!==rev)this.progress.failed=false;
-      this.incoming={source:from,stream:a,upstream,children:leaf?[]:b,rev:dynamic?rev:0,server:viaServer,dynamic};
+      const first=prev?.stream===a && prev.source===from && prev.rev===rev ? prev.first :
+        dynamic && validNumber(extension) ? extension : undefined;
+      this.incoming={first,source:from,stream:a,upstream,children:leaf?[]:b,rev:dynamic?rev:0,server:viaServer,dynamic};
       this.checkRetirement();
       this.describeInput();
     }
@@ -446,6 +691,26 @@ export class VideoTree {
        this.incoming.dynamic && this.incoming.rev===c && validNumber(b))this.pulse(this.incoming,b);
     if (op==='hash' && this.incoming?.source===from && this.incoming.stream===a && this.incoming.upstream &&
         validNumber(b) && typeof c==='string' && c.length===44) {
+      // The source already sends per-picture integrity proofs directly.
+      // Continuous proofs with no completed frames imply a stalled branch.
+      // Avoid false alarms on pauses, startup, low cadence and jitter.
+      if(this.incoming.dynamic && this.watching && !this.progress.failed){
+        const now=performance.now();
+        if(now-this.lastProof>60)this.proofDebt=this.liveProofs=0;
+        // Count actual proofs, not frame-ID deltas. Slow trickle can keep
+        // the silence timer alive while the playout buffer runs dry.
+        this.proofDebt=this.steady>=12 ? this.proofDebt*.96+1 : 0;
+        this.lastProof=now;
+        this.liveProofs++;
+        // A source-side rate cut temporarily puts the reliable control
+        // channel ahead of every forwarded frame. Keep a bounded watchdog.
+        const draining=rev===true;
+        if(this.steady>=12 && ((this.liveProofs>=4 &&
+           now-this.progress.last>=Math.max(draining?160:58,this.spacing*3.5)) ||
+           (this.spacing<30 && this.proofDebt>=(draining?10:4.6)))){
+          this.progress.failed=note(this.peers.get(from)!,['fault',a,this.incoming.upstream,this.incoming.rev]);
+        }
+      }
       const waiter=this.pending.get(b);
       if (waiter) waiter(c);
       else {
@@ -456,6 +721,7 @@ export class VideoTree {
   }
   private clearInput() {
     this.incoming=undefined;
+    this.receipt=undefined;
     this.checkRetirement();
     this.failure=false;
     this.proofs.clear();
@@ -469,9 +735,13 @@ export class VideoTree {
   stop(stream:number) {
     if (this.stream===stream) {
       this.stream=undefined;
+      this.warm=undefined;
       this.suspended.clear();
       this.cooldown.clear();
       this.videoRelay.clear();
+      this.planned.clear();
+      this.unavailableUntil.clear();
+      this.growth=0;
       this.blocked.clear();
       this.replan();
       this.show('');
@@ -479,8 +749,13 @@ export class VideoTree {
   }
   // The source authenticates the ciphertext directly to each leaf over the
   // existing DTLS control path. The room key alone cannot identify a sender.
-  async prepare(stream:number,id:number,ciphertext:Uint8Array<ArrayBuffer>) {
+  async prepare(stream:number,id:number,ciphertext:Uint8Array<ArrayBuffer>,draining=false) {
     if (this.stream!==stream)this.start(stream,8e6);
+    if(this.warm){
+      const w=this.warm;
+      w.bytes-=ciphertext.byteLength*w.pending.size;
+      if(!w.pending.size || performance.now()>=w.until || w.left--<=0 || w.bytes<0)this.finishWarm();
+    }
     this.seq++;
     const plan=this.parent;
     const hash=plan.size ? await digest(ciphertext) : '';
@@ -491,7 +766,9 @@ export class VideoTree {
       for (const [sid,cap] of this.caps) {
         const targets=plan.has(sid)?[plan.get(sid)!]:[...plan].filter(([,p])=>p===sid).map(([v])=>v);
         const mode=this.automatic && cap.modern ? (plan.has(sid)?'leaf':'root') : '';
-        if (!note(this.peers.get(sid)!,['route',stream,targets,mode,this.revision,this.usesServer(sid)])) {
+        const route=['route',stream,targets,mode,this.revision,this.usesServer(sid)];
+        if(mode==='root' && targets.length && cap.warm)route.push(id);
+        if (!note(this.peers.get(sid)!,route)) {
           this.caps.delete(sid);
           this.replan();
           return;
@@ -501,11 +778,11 @@ export class VideoTree {
     }
     if(this.automatic && (!this.lastPulse || now-this.lastPulse>=225)){
       this.lastPulse=now;
-      for(const [sid,cap] of this.caps)if(cap.modern && !this.notWatching.has(sid) && !this.usesServer(sid))
+      for(const [sid,cap] of this.caps)if(cap.modern && !this.notWatching.has(sid) && !this.videoRelay.has(sid))
         note(this.peers.get(sid)!,['pulse',stream,this.seq,this.revision]);
     }
     for (const leaf of plan.keys()) {
-      if (!note(this.peers.get(leaf)!,['hash',stream,id,hash])) {
+      if (!note(this.peers.get(leaf)!,draining?['hash',stream,id,hash,true]:['hash',stream,id,hash])) {
         this.caps.delete(leaf);
         this.replan();
       }
@@ -518,6 +795,9 @@ export class VideoTree {
     const r=this.incoming;
     if (!r || r.source!==source || !r.children.length || this.failure ||
         packet.length<=28 || new DataView(packet.buffer,packet.byteOffset).getUint32(24)!==r.stream) return;
+    // A promoted viewer may still receive source repair packets for its
+    // previous role. Never fan them out as new, unannounced branch frames.
+    if(r.first!==undefined && new DataView(packet.buffer,packet.byteOffset).getUint32(4)<r.first)return;
     if(r.dynamic) {
       const now=performance.now();
       if(!this.rateWindow || now-this.rateWindow>=1000){this.rateWindow=now;this.rateBytes=0}

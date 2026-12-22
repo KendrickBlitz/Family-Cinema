@@ -1,13 +1,26 @@
 import { CanvasTexture, LinearFilter, SRGBColorSpace, Texture, type MeshBasicMaterial } from 'three';
 
+export const textureUploads=new WeakMap<HTMLCanvasElement,number>();
 export let cinemaUploads = 0;
+// The light sampler may upload a source before SR presents the same picture.
+// Count a revision once even when both the source and the enhanced texture upload.
+const uploadedVersion=new WeakMap<Texture,number>();
+export function recordUpload(source:Texture,version=source.version) {
+  if(version<0 || version<=(uploadedVersion.get(source)??-1))return;
+  uploadedVersion.set(source,version);
+  cinemaUploads++;
+  if(source instanceof CinemaCanvasTexture) {
+    const canvas=source.image;
+    textureUploads.set(canvas,(textureUploads.get(canvas)??0)+1);
+  }
+}
 
 // WebView2 uploads the decoded 2D canvas much faster to RGBA8 than SRGB8_ALPHA8.
 // Keep the sRGB source metadata and decode the sampled pixels in both shaders.
 export class CinemaCanvasTexture extends CanvasTexture {
   constructor(canvas: HTMLCanvasElement) {
     super(canvas);
-    this.onUpdate = () => { cinemaUploads++; };
+    this.onUpdate = () => recordUpload(this);
     this.colorSpace = SRGBColorSpace;
     this.internalFormat = 'RGBA8';
     this.generateMipmaps = false;
@@ -59,7 +72,7 @@ export class CinemaVideoTexture extends Texture {
     this.generateMipmaps = false;
     // Only hold a frame that Three actually uploaded, not just a decoded frame.
     this.onUpdate = () => {
-      cinemaUploads++;
+      recordUpload(this);
       if (!this.uploadedSrc && !video.srcObject) this.uploadedSrc = video.currentSrc;
       this.uploadedTicket = this.nasTicket;
     };

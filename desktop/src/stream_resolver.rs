@@ -317,6 +317,36 @@ pub(crate) async fn api(
     Ok(v["data"].clone())
 }
 
+fn bili_login_response(status: reqwest::StatusCode, data: &Value) -> Option<bool> {
+    // A redirect, network sign-in page or rate limit cannot prove sign-out.
+    if status != reqwest::StatusCode::OK {
+        return None;
+    }
+    match data["code"].as_i64()? {
+        0 => data["data"]["isLogin"].as_bool(),
+        -101 => Some(false),
+        _ => None,
+    }
+}
+
+// Only an explicit response from the platform confirms a session. A network
+// error is not a logout. Never return account metadata or a request URL.
+pub(crate) async fn bili_session(client: &Client, cookie: &str) -> Option<bool> {
+    if !cookie.split(';').any(|pair| {
+        pair.trim().strip_prefix("SESSDATA=").is_some_and(|v| !v.trim().is_empty())
+    }) {
+        return Some(false);
+    }
+    let response = client
+        .get("https://api.bilibili.com/x/web-interface/nav")
+        .header(REFERER, "https://www.bilibili.com/")
+        .header("User-Agent", BILI_USER_AGENT)
+        .header(COOKIE, cookie)
+        .timeout(Duration::from_secs(5))
+        .send().await.ok()?;
+    bili_login_response(response.status(), &response.json().await.ok()?)
+}
+
 async fn bilibili(client: &Client, original: &Url, cookie: &str) -> Result<Value> {
     let mut url = original.clone();
     for _ in 0..4 {
@@ -405,7 +435,7 @@ async fn bilibili(client: &Client, original: &Url, cookie: &str) -> Result<Value
             &referer,
             cookie
         ),
-        api(client, format!("{base}&fnval=16&qn=112"), &referer, cookie)
+        api(client, format!("{base}&fnval=144&fourk=1&qn=120"), &referer, cookie)
     );
     let mut options = Vec::new();
     if let Ok(mux) = mux
@@ -886,6 +916,31 @@ fn header_referer(v: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_only_confirmed_bili_login() {
+        use reqwest::StatusCode;
+        let yes = json!({"code":0,"data":{"isLogin":true}});
+        let no = json!({"code":-101});
+        assert_eq!(bili_login_response(StatusCode::OK, &yes), Some(true));
+        assert_eq!(bili_login_response(StatusCode::OK, &no), Some(false));
+        assert_eq!(bili_login_response(StatusCode::OK, &json!({"code":0,"data":{"isLogin":false}})), Some(false));
+        for status in [StatusCode::FOUND, StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            assert_eq!(bili_login_response(status, &no), None);
+            assert_eq!(bili_login_response(status, &yes), None);
+        }
+        for data in [json!({"code":0}), json!({"code":-412}), Value::Null] {
+            assert_eq!(bili_login_response(StatusCode::OK, &data), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_cookies_do_not_make_a_login() {
+        let client = Client::new();
+        for cookie in ["", "guest=1", "notSESSDATA=1", "guest=1; SESSDATA="] {
+            assert_eq!(bili_session(&client, cookie).await, Some(false));
+        }
+    }
+
     #[test]
     fn expands_live_room_shortcuts_and_rejects_path_injection() {
         for (input, url) in [

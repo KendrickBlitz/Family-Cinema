@@ -31,9 +31,36 @@ test('stats use selected transports, sum deltas and discard stale links',()=>{
 });
 
 test('assistance grows gradually, reserves capacity and backs off under pressure',()=>{
-  assert.equal(estimateBudget(12,{bandwidth:0}),12);
+  assert.equal(estimateBudget(12,{bandwidth:0}),0);
   assert.equal(estimateBudget(12,{bandwidth:1e8}),14);
+  assert.equal(estimateBudget(12,{bandwidth:1e6,probe:100}),0);
+  assert.equal(estimateBudget(12,{bandwidth:1.9e6}),1);
+  assert.equal(estimateBudget(0,{probe:40}),2);
+  assert.equal(estimateBudget(12,{probe:NaN}),0);
+  assert.equal(estimateBudget(12,{bandwidth:0,probe:40}),0);
+  assert.equal(estimateBudget(12,{}),0);
   assert.equal(estimateBudget(24,{bandwidth:1e7}),7);
   assert(estimateBudget(24,{bandwidth:1e8,loss:8})<20);
   assert(estimateBudget(12,{bandwidth:0,rtt:270})<10);
+});
+
+test('co-located probes cannot inflate a shared uplink or erase an observed low rate',async()=>{
+ const {usableUpload}=await import('../src/utils/roomNetwork.ts');
+ const shared={sharedExit:true,probe:500};
+ assert.equal(usableUpload(shared),undefined);
+ assert.equal(usableUpload({...shared,uplink:30}),21);
+ assert.equal(usableUpload({...shared,uplink:30,bandwidth:1e6}),0);
+ assert.equal(usableUpload({...shared,uplink:30,bandwidth:0}),0);
+ assert.equal(usableUpload({...shared,sharedExit:false,uplink:30}),100);
+});
+
+test('only low uplink uses fractional budgets and requires healthy measured paths for extra capacity',async()=>{
+ const {usableUpload}=await import('../src/utils/roomNetwork.ts');
+ const s={sharedExit:true,uplink:5,probe:1000};
+ assert.equal(usableUpload(s),3);
+ assert.equal(usableUpload(s,true),3.5);
+ assert.equal(usableUpload({...s,rtt:40,loss:0},true),3.9);
+ assert.equal(usableUpload({...s,rtt:220,loss:0},true),3);
+ assert.equal(usableUpload({...s,rtt:40,loss:8},true),3);
+ assert.equal(usableUpload({...s,uplink:undefined},true),undefined);
 });

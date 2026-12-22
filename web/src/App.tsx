@@ -1,3 +1,4 @@
+import { RoomSounds, soundInfo } from './utils/roomSounds';
 import { observeRoomExit } from './utils/roomExit';
 import { useRoomPanels } from './components/RoomPanels';
 import { readCinemaView, saveCinemaView } from './utils/cinemaView';
@@ -14,7 +15,8 @@ import { useCinemaControls } from './hooks/useCinemaControls';
 import './components/CinemaView.css';
 import { recordEvent } from './utils/playbackReport';
 import { SideInteractionDock } from './components/SideInteractionDock';
-import { VoiceSettingsDialog } from './components/VoiceSettingsDialog';
+import { PersonalSettings, type SettingsPage } from './components/PersonalSettings';
+import { readCasualAvatar,saveAvatarPatch } from './utils/avatarPreferences';
 import { virtualKey } from './utils/voiceInput';
 import { ObsScreenShareModal } from './components/ObsScreenShareModal';
 import { SecondaryPipOverlay, SecondaryVideoCanvas, type PipPlacement } from './components/SecondaryPipOverlay';
@@ -26,7 +28,7 @@ import { useRoomStreamSelection } from './hooks/useRoomStreamSelection';
 import { useSyncPlayer } from './hooks/useSyncPlayer';
 import { useVoiceAndScreen } from './hooks/useVoiceAndScreen';
 import { measureFineVisualResidual, runVisualAutoAlign } from './utils/autoAlign';
-import { applyFavoriteTeam, findFavoriteTeam, loadFavoriteTeam, rememberFavoriteTeam } from './utils/favoriteTeams';
+import { roomAppearance, findFavoriteTeam, loadFavoriteTeam, rememberFavoriteTeam } from './utils/favoriteTeams';
 import {
   base64ToArrayBuffer,
   decryptBinaryBuffer,
@@ -70,6 +72,7 @@ export default function App() {
 
   const [exitNotice, setExitNotice] = useState('');
   const handleStartRoomEntry = useCallback((bundle: AuthSessionBundle) => {
+    setSettingsPage(undefined);
     setExitNotice('');
     if (!roomEntryAnimation) {
       setAuth(bundle);
@@ -168,8 +171,15 @@ export default function App() {
   };
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [view, setView] = useState(readCinemaView);
-  const panels = useRoomPanels();
-  const roomShell = useCinemaControls(Boolean(auth && !panels.page &&
+  const [casualAvatar,setCasualAvatar] = useState(readCasualAvatar);
+  const [settingsPage,setSettingsPage] = useState<SettingsPage>();
+  const lastPage = useRef<SettingsPage>('picture');
+  const openSettings = (next:SettingsPage = lastPage.current) => {
+    lastPage.current=next;
+    setSettingsPage(next);
+  };
+  const panels = useRoomPanels(openSettings);
+  const roomShell = useCinemaControls(Boolean(auth && !settingsPage && !panels.page &&
     (roomState?.streamUrl || roomState?.nasMovie || roomState?.sourceMode === 'webrtc_screenshare' || roomState?.encryptedMediaEnvelope)), knocks.length);
   const [danmakuEnabled, setDanmakuEnabled] = useState(true);
   const [spatialAudioEnabled, setSpatialAudioEnabled] = useState(() => {
@@ -245,9 +255,7 @@ export default function App() {
   const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const screenShareVideoRef = useRef<HTMLVideoElement | null>(null);
   const secondaryAudioRef = useRef<HTMLVideoElement | null>(null);
-  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
-  const bgmBlobUrlRef = useRef<string | null>(null);
-
+  const soundPlayer = useRef<RoomSounds | null>(null);
   const sfxVolRef = useRef(sfxVolume);
   sfxVolRef.current = sfxVolume;
   const reactionAudioPoolRef = useRef<Map<string, HTMLAudioElement>>(new Map());
@@ -371,34 +379,6 @@ export default function App() {
       cancelled = true;
     };
   }, [rawRoomState, e2eePassphrase]);
-
-  // 解密音效目录中加密上传的道具名称与 Emoji
-  const hydrateEncryptedSoundList = useCallback(
-    async (rawList: SoundItem[]) => {
-      if (!e2eePassphrase) {
-        setSounds(rawList);
-        return;
-      }
-      const hydrated = await Promise.all(
-        rawList.map(async (item) => {
-          if (!item.encrypted || !item.encryptedMeta) return item;
-          const meta = await decryptJsonPayload<{ name: string; emoji: string; mimeType?: string }>(
-            e2eePassphrase,
-            item.encryptedMeta
-          );
-          if (!meta) return item;
-          return {
-            ...item,
-            name: meta.name,
-            emoji: meta.emoji || '🔊',
-            mimeType: meta.mimeType || item.mimeType,
-          };
-        })
-      );
-      setSounds(hydrated);
-    },
-    [e2eePassphrase]
-  );
 
   const voice = useVoiceAndScreen({
     preferDirect: auth?.preferDirect,
@@ -527,7 +507,7 @@ export default function App() {
     liveDanmaku.setEnabled(false);
   }, [auth?.token, liveDanmaku.setEnabled]);
 
-  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+  const showVoiceSettings = settingsPage === 'microphone';
   const returnToLobby = useCallback((notice = '') => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
     autoAlignAbortRef.current?.abort();
@@ -535,7 +515,7 @@ export default function App() {
     setEntryPhase('idle');
     entryWakeRef.current = 1;
     setEntryAudioGain(1);
-    setShowVoiceSettings(false);
+    setSettingsPage(undefined);
     setShowObsModal(false);
     setShowFavoriteTeam(false);
     setToastBanner(null);
@@ -566,16 +546,29 @@ export default function App() {
     });
     setSocket(sock);
 
-    fetch(`${auth.serverUrl}/api/sounds`, {
-      headers: { Authorization: `Bearer ${auth.token}` },
-    })
-      .then((r) => r.json())
-      .then((d) => {
-        if (Array.isArray(d?.sounds)) hydrateEncryptedSoundList(d.sounds);
-      })
-      .catch(() => {});
+    let active = true;
+    const player = new RoomSounds({serverUrl:auth.serverUrl,token:auth.token,key:e2eePassphrase,
+      lab:!!auth.roomCode,clock:()=>syncPlayerRef.current.roomTime(),notice:showToast});
+    soundPlayer.current=player;
+    player.volume(sfxVolRef.current);
+    let revision=0;
+    const catalog=async (items:SoundItem[])=>{
+      const current=++revision;
+      player.catalog(items);
+      const rows=await Promise.all(items.map(async item=>({...item,...await soundInfo(e2eePassphrase,item)})));
+      if(active&&current===revision)setSounds(rows);
+    };
+    // Smart rooms push the current catalog on every accepted socket, including reconnects.
+    if(!auth.roomCode)sock.on('connect',()=>{
+      const before=revision;
+      void fetch(auth.serverUrl+'/api/sounds',{headers:{Authorization:'Bearer '+auth.token}})
+        .then(r=>r.json()).then(d=>{
+          if(active&&before===revision&&Array.isArray(d?.sounds))void catalog(d.sounds);
+        }).catch(()=>{});
+    });
 
     sock.on('room:state', (snap: RoomStateSnapshot) => {
+      player.state(snap.bgmTrack,snap.serverNow);
       setRawRoomState(snap);
       setWanEgressMbps(snap.wanEgressMbps || 0);
     });
@@ -610,7 +603,6 @@ export default function App() {
       }
     );
 
-    let active = true;
     sock.on('chat:message', async (msg: ChatMessageItem) => {
       let resolvedMsg = msg;
       if (msg.encryptedChatEnvelope) {
@@ -632,7 +624,7 @@ export default function App() {
     });
 
     sock.on('sound:catalog_updated', (d: { sounds: SoundItem[] }) => {
-      if (Array.isArray(d?.sounds)) hydrateEncryptedSoundList(d.sounds);
+      if (Array.isArray(d?.sounds)) void catalog(d.sounds);
     });
 
     sock.on('player:force_live_edge', (d: { triggeredBy?: string }) => {
@@ -640,45 +632,7 @@ export default function App() {
       showToast(`🔄 ${d?.triggeredBy || '成员'} 已刷新全员画面至最新实时进度`);
     });
 
-    // 播放音效（若是客户端 E2EE 加密上传的 .enc 密文文件，拉取到内存解密后通过临时 Blob 播放）
-    sock.on('sound:play', async (ev: SoundPlayEvent) => {
-      const fullUrl = ev.url.startsWith('http') ? ev.url : `${auth.serverUrl}${ev.url}`;
-      let displayName = ev.name;
-      let displayEmoji = ev.emoji;
-      let mime = ev.mimeType || 'audio/mpeg';
-
-      if (ev.encrypted && e2eePassphrase) {
-        if (ev.encryptedMeta) {
-          const meta = await decryptJsonPayload<{ name: string; emoji: string; mimeType?: string }>(
-            e2eePassphrase,
-            ev.encryptedMeta
-          );
-          if (meta) {
-            displayName = meta.name;
-            displayEmoji = meta.emoji;
-            mime = meta.mimeType || mime;
-          }
-        }
-        try {
-          if (sfxVolRef.current > 0) {
-            const resp = await fetch(fullUrl);
-            const cipherBuf = await resp.arrayBuffer();
-            const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
-            if (!plainBuf) return;
-            const blobUrl = URL.createObjectURL(new Blob([plainBuf], { type: mime }));
-            const audio = new Audio(blobUrl);
-            audio.volume = sfxVolRef.current;
-            audio.onended = () => URL.revokeObjectURL(blobUrl);
-            audio.play().catch(() => URL.revokeObjectURL(blobUrl));
-          }
-        } catch {}
-      } else if (!ev.encrypted && sfxVolRef.current > 0) {
-        const audio = new Audio(fullUrl);
-        audio.volume = sfxVolRef.current;
-        audio.play().catch(() => {});
-      }
-      showToast(`${displayEmoji} ${ev.triggeredBy} 播放了「${displayName}」`);
-    });
+    sock.on('sound:play',(ev:SoundPlayEvent)=>player.effect(ev));
 
     sock.on('theater:reaction', (ev: TheaterReactionEvent) => {
       setLatestReaction(ev);
@@ -695,7 +649,7 @@ export default function App() {
         throw_popcorn: { file: '/uploads/sounds/sfx_throw_popcorn.mp3', label: '🍿 撒出了爆米花' },
         throw_slipper: { file: '/uploads/sounds/sfx_throw_slipper.mp3', label: '🩴 甩出了拖鞋' },
         throw_confetti: { file: '/uploads/sounds/sfx_throw_confetti.mp3', label: '🎊 喷出了彩纸礼花' },
-        throw_house: { file: '/uploads/sounds/sfx_throw_slipper.mp3', label: '🏠 发送了小房子' },
+        throw_house: { file: new URL('./assets/throw-house.mp3',import.meta.url).href, label: '🏠 发送了小房子' },
       };
       const meta = sfxMap[ev.type];
       if (meta && sfxVolRef.current > 0) {
@@ -704,7 +658,7 @@ export default function App() {
           prevAudio.pause();
           prevAudio.currentTime = 0;
         }
-        const audio = prevAudio || new Audio(`${auth.serverUrl}${meta.file}`);
+        const audio = prevAudio || new Audio(ev.type==='throw_house'?meta.file:auth.serverUrl+meta.file);
         if (!prevAudio) {
           reactionAudioPoolRef.current.set(ev.type, audio);
         }
@@ -754,66 +708,16 @@ export default function App() {
         a.pause();
       }
       reactionAudioPoolRef.current.clear();
+      player.close();soundPlayer.current=null;
       sock.disconnect();
       setSocket(null);
     };
-  }, [auth?.serverUrl, auth?.token, auth?.roomCode, e2eePassphrase, hydrateEncryptedSoundList, showToast, returnToLobby]);
-
-  // 中场 BGM 同步（同样支持 .enc 密文音频在本地内存解密循环播放）
-  useEffect(() => {
-    const bgmEl = bgmAudioRef.current;
-    if (!bgmEl || !auth) return;
-    const track = roomState?.bgmTrack;
-
-    if (!track || !track.isPlaying) {
-      bgmEl.pause();
-      bgmEl.removeAttribute('src');
-      if (bgmBlobUrlRef.current) {
-        URL.revokeObjectURL(bgmBlobUrlRef.current);
-        bgmBlobUrlRef.current = null;
-      }
-      return;
-    }
-
-    let cancelled = false;
-    const fullUrl = track.url.startsWith('http') ? track.url : `${auth.serverUrl}${track.url}`;
-
-    (async () => {
-      if (track.encrypted && e2eePassphrase) {
-        const resp = await fetch(fullUrl);
-        const cipherBuf = await resp.arrayBuffer();
-        const plainBuf = await decryptBinaryBuffer(e2eePassphrase, cipherBuf);
-        if (!plainBuf || cancelled) return;
-        if (bgmBlobUrlRef.current) URL.revokeObjectURL(bgmBlobUrlRef.current);
-        const blobUrl = URL.createObjectURL(
-          new Blob([plainBuf], { type: track.mimeType || 'audio/mpeg' })
-        );
-        bgmBlobUrlRef.current = blobUrl;
-        bgmEl.src = blobUrl;
-      } else if (!track.encrypted) {
-        bgmEl.src = fullUrl;
-      }
-      bgmEl.loop = true;
-      bgmEl.volume = sfxVolume * 0.6;
-      bgmEl.play().catch(() => {});
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    auth?.serverUrl,
-    auth?.token,
-    e2eePassphrase,
-    roomState?.bgmTrack?.soundId,
-    roomState?.bgmTrack?.isPlaying,
-  ]);
+  }, [auth?.serverUrl, auth?.token, auth?.roomCode, e2eePassphrase, showToast, returnToLobby]);
 
   useEffect(() => {
-    if (bgmAudioRef.current) {
-      bgmAudioRef.current.volume = sfxVolume * 0.6;
-    }
-  }, [sfxVolume]);
+    soundPlayer.current?.volume(sfxVolume);
+    for(const audio of reactionAudioPoolRef.current.values())audio.volume=sfxVolume;
+  },[sfxVolume]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -892,6 +796,10 @@ export default function App() {
       if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
       const shortcut = THEATER_REACTION_SHORTCUTS.find(({ key }) => key === e.key);
       if (shortcut) {
+        if (roomState?.propsMuted && auth?.user.role !== 'host') {
+          showToast('房主已暂停来宾使用道具与动作');
+          return;
+        }
         socket.emit('theater:react', { type: shortcut.type });
       } else if (e.key.toLowerCase() === 'f' && e.shiftKey) {
         toggleFullscreen();
@@ -902,7 +810,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [auth?.token, socket, toggleFullscreen]);
+  }, [auth?.token, auth?.user.role, roomState?.propsMuted, showToast, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
     socket?.emit('room:leave_explicit');
@@ -1068,10 +976,7 @@ export default function App() {
   const updateDialog = showUpdate && update && (
     <UpdateModal update={update} transfer={transfer} onClose={() => setShowUpdate(false)} />
   );
-  const voiceSettingsDialog = showVoiceSettings && (
-    <VoiceSettingsDialog voice={voice} sharing={voice.isScreenSharing} onClose={() => setShowVoiceSettings(false)} />
-  );
-  const myRoomAvatar = roomState?.members.find(member => member.userId === auth?.user.userId)?.avatar ?? auth?.user.avatar;
+  const myRoomAvatar = meInRoom?.avatar ?? auth?.user.avatar;
   const currentTeam = auth ? findFavoriteTeam(myRoomAvatar?.teamId) : favoriteTeam;
   const favoriteTeamDialog = showFavoriteTeam && (
     <FavoriteTeamDialog selected={currentTeam} fromLobby={!auth} onClose={() => setShowFavoriteTeam(false)} onSelect={(team) => {
@@ -1081,17 +986,49 @@ export default function App() {
           showToast('房间连接已断开，请重连后更换主队');
           return;
         }
-        const { teamId, jacketColor, glowstickColor, accessory } = applyFavoriteTeam(auth.casualAvatar, team);
-        socket.emit('theater:update_avatar', { teamId: teamId ?? null, jacketColor, glowstickColor, accessory });
+        socket.emit('theater:update_avatar',roomAppearance(auth.casualAvatar,team));
       }
       setFavoriteTeam(team);
       rememberFavoriteTeam(team);
     }} />
   );
 
+  const personalSettings = settingsPage && (
+    <PersonalSettings page={settingsPage} onPage={openSettings} close={()=>setSettingsPage(undefined)}
+      inRoom={!!auth} message={toastBanner} voice={voice} sharing={voice.isScreenSharing}
+      update={updateButton} live={liveDanmaku}
+      knocks={auth?.user.role==='host'?knocks.length:0}
+      onReview={()=>{setSettingsPage(undefined);panels.close();panels.push('knocks')}}
+      onDiagnostics={auth?()=>{setSettingsPage(undefined);panels.close();panels.push('advanced')}:undefined}
+      animation={{value:roomEntryAnimation,change:handleRoomEntryAnimationChange}}
+      names={{value:showAvatarNames,change:toggleAvatarNames}}
+      comments={{value:danmakuEnabled,change:setDanmakuEnabled}}
+      avatar={{team:currentTeam,avatar:auth?.casualAvatar??casualAvatar,onSelectTeam:()=>setShowFavoriteTeam(true),
+        identity:auth?.user.nickname,seat:meInRoom?.seatId??undefined,printName:showAvatarNames?auth?.user.nickname:undefined,
+        onAvatar:patch=>{
+          saveAvatarPatch(patch);
+          setCasualAvatar(previous=>({...previous,...patch}));
+          if(auth){
+            const next={...auth.casualAvatar,...patch};
+            setAuth(previous=>previous?{...previous,casualAvatar:{...previous.casualAvatar,...patch}}:previous);
+            if(socket?.connected)socket.emit('theater:update_avatar',roomAppearance(next,currentTeam));
+          }
+        }}}
+      sound={{
+        movie:{value:primaryVolume,change:handleChangePrimaryVolume},
+        second:roomState?.secondaryStream?{value:secondaryVolume,change:setSecondaryVolume}:undefined,
+        friends:{value:masterVoiceVolume,change:setMasterVoiceVolume},
+        sfx:{value:sfxVolume,change:handleChangeSfxVolume},
+        spatial:{value:spatialAudioEnabled,change:handleToggleSpatialAudio},
+        surround:{value:cinemaAudioEnabled,change:handleToggleCinemaAudio},
+        duck:{value:autoDucking,change:setAutoDucking}
+      }}/>
+  );
+
   const entryOverlay = (
     <RoomEntryTransition
       phase={entryPhase}
+      animationEnabled={roomEntryAnimation}
       wordmarkRect={entryWordmarkRect}
       wakeProgressRef={entryWakeRef}
       onPhaseChange={setEntryPhase}
@@ -1108,17 +1045,22 @@ export default function App() {
   const captureTools = useFrameCapture(screenIdle ? undefined : captureKey, () => sharingScreen
     ? voice.localPreviewSuspended || screenIdle ? null : voice.decodedScreenRef.current?.canvas ?? screenShareVideoRef.current
     : directVideoRef.current, showToast);
+  useEffect(()=>{
+    if(auth||!window.syncstageDesktop?.videoIdle)return;
+    const timer=window.setTimeout(()=>void import('./utils/hdrCapabilities').then(m=>m.checkEquipment()),2600);
+    return ()=>clearTimeout(timer);
+  },[auth]);
   if (!auth) {
     const appVersion = window.syncstageDesktop?.appVersion;
     return (
       <>
         {updateDialog}
-        {voiceSettingsDialog}
+        {personalSettings}
         {favoriteTeamDialog}
         <div>
           <JoinLobbyModal onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
-            entryPhase={entryPhase} roomEntryAnimation={roomEntryAnimation} onRoomEntryAnimationChange={handleRoomEntryAnimationChange}
-            onOpenVoice={() => setShowVoiceSettings(true)} onOpenTeam={() => setShowFavoriteTeam(true)} />
+            entryPhase={entryPhase} avatar={casualAvatar} onOpenSettings={()=>openSettings()}
+            onOpenTeam={() => setShowFavoriteTeam(true)} />
           {exitNotice && (
             <div role="alert" data-room-exit className="fixed top-5 left-1/2 z-[100] flex max-w-[92vw] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/20 bg-zinc-900/95 px-4 py-3 text-sm text-white shadow-xl">
               <span>{exitNotice}</span>
@@ -1160,7 +1102,6 @@ export default function App() {
       data-entry-stage={entryPhase}
       className="room-shell flex flex-col h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden"
     >
-      <audio ref={bgmAudioRef} className="hidden" />
 
       <div className="room-ui-top">
       <HostApprovalBar
@@ -1216,8 +1157,6 @@ export default function App() {
           friends: { value: masterVoiceVolume, change: setMasterVoiceVolume },
           mic: { active: voice.micEnabled, armed: voice.manual, deafened: voice.deafened,
             ptt: voice.settings.mode === 'ptt', key: voice.settings.key.replace(/^(Key|Digit)/, ''), toggle: voice.toggleMic, resume: voice.toggleDeafen },
-          onVoiceSettings: () => setShowVoiceSettings(true),
-          animation: roomEntryAnimation, onAnimation: handleRoomEntryAnimationChange,
           comments: danmakuEnabled, onComments: setDanmakuEnabled,
           view, onView: next => { setView(next); saveCinemaView(next); },
         }}
@@ -1239,8 +1178,6 @@ export default function App() {
           lab={Boolean(auth.roomCode)}
           noMedia={!!auth.roomCode && !auth.livekitUrl}
           nav={panels}
-          currentTeam={currentTeam}
-          onOpenTeamPicker={() => setShowFavoriteTeam(true)}
           showAvatarNames={showAvatarNames}
           onToggleAvatarNames={toggleAvatarNames}
           serverUrl={auth.serverUrl}
@@ -1252,7 +1189,6 @@ export default function App() {
           messages={messages}
           sounds={sounds}
           danmakuEnabled={danmakuEnabled}
-          nativeDanmaku={liveDanmaku}
           onToggleDanmaku={setDanmakuEnabled}
           voiceConnected={voice.connected}
           voiceConnectionError={voice.connectionError}
@@ -1264,7 +1200,7 @@ export default function App() {
           pttKey={voice.settings.key.replace(/^(Key|Digit)/, '')}
           deafened={voice.deafened}
           onToggleDeafen={voice.toggleDeafen}
-          onVoiceSettings={() => setShowVoiceSettings(true)}
+          onVoiceSettings={() => openSettings('microphone')}
           denoiseStatus={voice.denoiseStatus}
           activeSpeakers={voice.activeSpeakers}
           mediaParticipants={voice.mediaParticipants}
@@ -1272,20 +1208,8 @@ export default function App() {
           memberPaths={voice.memberPaths}
           routeLabels={voice.routeLabels}
           treeStatus={voice.treeStatus}
-          spatialAudioEnabled={spatialAudioEnabled}
-          onToggleSpatialAudio={handleToggleSpatialAudio}
-          cinemaAudioEnabled={cinemaAudioEnabled}
-          onToggleCinemaAudio={handleToggleCinemaAudio}
-          autoDucking={autoDucking}
-          onToggleAutoDucking={setAutoDucking}
           memberVolumes={voice.memberVolumes}
           onChangeMemberVolume={voice.setIndividualVolume}
-          primaryVolume={primaryVolume}
-          onChangePrimaryVolume={handleChangePrimaryVolume}
-          secondaryVolume={secondaryVolume}
-          onChangeSecondaryVolume={setSecondaryVolume}
-          masterVoiceVolume={masterVoiceVolume}
-          onChangeMasterVoiceVolume={setMasterVoiceVolume}
           sfxVolume={sfxVolume}
           onChangeSfxVolume={handleChangeSfxVolume}
         />
@@ -1293,6 +1217,8 @@ export default function App() {
       </div>
 
       <ObsScreenShareModal
+        allowLowUplink={!!auth?.adaptiveRate && !!auth.syncPlayout && !!auth.preferDirect && !!auth.treeRole && auth.treeRole!=='off'}
+        allowAvcRelay={!!auth?.preferDirect && !!auth.treeRole && auth.treeRole!=='off'}
         open={showObsModal}
         onClose={() => setShowObsModal(false)}
         isScreenSharing={voice.isScreenSharing}
@@ -1403,5 +1329,5 @@ export default function App() {
       </div>
     </div>
   );
-  return <>{updateDialog}{voiceSettingsDialog}{favoriteTeamDialog}{room}{entryOverlay}</>;
+  return <>{updateDialog}{personalSettings}{favoriteTeamDialog}{room}{entryOverlay}</>;
 }

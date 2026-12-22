@@ -9,7 +9,7 @@ use windows::{
     core::Interface,
 };
 
-fn output(monitor: usize) -> Result<(Device, IDXGIOutputDuplication)> {
+fn monitor_device(monitor: usize) -> Result<(Device, IDXGIOutput)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut i = 0;
@@ -22,14 +22,7 @@ fn output(monitor: usize) -> Result<(Device, IDXGIOutputDuplication)> {
                 if desc.AttachedToDesktop.as_bool() && desc.Monitor.0 as usize == monitor {
                     let gpu = Device::new(Some(&adapter.cast()?))
                         .context("Create D3D11 device on selected display adapter")?;
-                    let dup = match output.cast::<IDXGIOutput5>() {
-                        Ok(output5) => {
-                            output5.DuplicateOutput1(&gpu.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
-                        }
-                        Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&gpu.device),
-                    }
-                    .context("Duplicate selected output")?;
-                    return Ok((gpu, dup));
+                    return Ok((gpu, output));
                 }
             }
         }
@@ -37,10 +30,37 @@ fn output(monitor: usize) -> Result<(Device, IDXGIOutputDuplication)> {
     bail!("Selected monitor disconnected")
 }
 
+pub(super) fn probe_device(monitor: usize) -> Result<Device> {
+    Ok(monitor_device(monitor)?.0)
+}
+
+fn output(monitor: usize) -> Result<(Device, IDXGIOutputDuplication)> {
+    let (gpu, output) = monitor_device(monitor)?;
+    unsafe {
+        let dup = match output.cast::<IDXGIOutput5>() {
+            Ok(output5) if super::hdr::desktop_white(None, Some(monitor)).is_some() => output5
+                .DuplicateOutput1(
+                    &gpu.device,
+                    0,
+                    &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM],
+                )
+                .or_else(|_| {
+                    output5.DuplicateOutput1(&gpu.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
+                }),
+            Ok(output5) => output5.DuplicateOutput1(&gpu.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]),
+            Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&gpu.device),
+        }
+        .context("Duplicate selected output")?;
+        Ok((gpu, dup))
+    }
+}
+
 pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()> {
     let (mut gpu, mut dup) = output(handle)?;
     let mut processor = None;
     let mut hdr = None;
+    let mut white = None;
+    let mut check = Instant::now();
     let start = Instant::now();
     let mut deadline = start;
     while !sink.stopped() {
@@ -56,7 +76,28 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
                     let result = (|| -> Result<()> {
                         let texture: ID3D11Texture2D =
                             resource.context("Missing desktop surface")?.cast()?;
-                        let texture = super::hdr::Hdr::normalize(&gpu, &mut hdr, texture)?;
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        texture.GetDesc(&mut desc);
+                        let texture = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                            if check <= Instant::now() {
+                                white = super::hdr::desktop_white(None, Some(handle));
+                                check = Instant::now() + Duration::from_secs(2);
+                            }
+                            if let Some(w) = white
+                                && dup.GetDesc().Rotation == DXGI_MODE_ROTATION_IDENTITY
+                                && sink.fp16(&gpu, &texture, config, start, w)?
+                            {
+                                return Ok(());
+                            }
+                            super::hdr::Hdr::normalize(
+                                &gpu,
+                                &mut hdr,
+                                texture,
+                                white.unwrap_or(80.),
+                            )?
+                        } else {
+                            texture
+                        };
                         let rotation = match dup.GetDesc().Rotation {
                             DXGI_MODE_ROTATION_ROTATE90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
                             DXGI_MODE_ROTATION_ROTATE180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
@@ -72,13 +113,14 @@ pub fn run(handle: usize, config: Video, sink: &mut impl VideoSink) -> Result<()
                     {
                         return Err(err.into());
                     }
-                    config.pace(&mut deadline);
+                    sink.pacing(config).pace(&mut deadline);
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => sink.idle(start)?,
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     drop(dup);
                     processor = None;
                     hdr = None;
+                    check = Instant::now();
                     let mut tries = 0;
                     loop {
                         if sink.stopped() {

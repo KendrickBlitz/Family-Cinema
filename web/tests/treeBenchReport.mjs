@@ -5,7 +5,7 @@ const quantiles=a=>{
 };
 export function summarize({mode,data}){
  const {A}=data;
- const duration=(A.tx.at(-1)-A.tx[0]+1000/60)/1000;
+ const duration=(A.tx.at(-1)-A.tx.find(Number.isFinite)+1000/60)/1000;
  const rate=(p,i)=>{
   const counters=Object.values(p.counters);
   // Chromium may nominate multiple ICE pairs during a run. A snapshot of a
@@ -28,5 +28,7 @@ export function summarize({mode,data}){
   edges[id]=[parent,p.rx.filter(Boolean).length,p.draw.filter(Boolean).length,p.forwarded,p.pli,p.errors.length];
  }
  return {duration:round(duration),mbps:Object.values(data).map(p=>rate(p,0)),video:Object.values(data).map(p=>rate(p,2)),
+  encodeMs:quantiles((A.live||[]).map(row=>row[3]/1000)),
+  decodeMs:quantiles(Object.values(data).slice(1).flatMap(v=>v.decodeMs||[])),
   edges,extraHop:quantiles(extra),drawDelta:quantiles(arrival),senderMs:quantiles(A.done.map((t,i)=>t-A.ready[i])),latency:quantiles(latency)};
 }

@@ -23,6 +23,7 @@ import { resolveStreamUrl } from './streamResolver.js';
 import type {
   ApprovedSession,
   FanAvatar,
+  FanAvatarPatch,
   NasWanProfile,
   RoomStateSnapshot,
   ScreenTransformConfig,
@@ -915,7 +916,7 @@ async function main() {
       }
     });
 
-    socket.on('theater:update_avatar', (patch: Partial<FanAvatar>) => {
+    socket.on('theater:update_avatar', (patch: FanAvatarPatch) => {
       if (roomStore.updateAvatar(session.userId, patch)) {
         io.emit('room:members', snapshotNow().members);
       }

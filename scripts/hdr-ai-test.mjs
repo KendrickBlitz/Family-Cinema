@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { HdrAiAnalyzer } from '../web/src/utils/hdrAi.ts';
+
+const a=new HdrAiAnalyzer();
+const scene=Float32Array.from({length:576},(_,i)=>i%7===0?.92:.12);
+const flat=new Float32Array(576).fill(.99);
+const gain=a.update(scene,32,18,0);
+assert.equal(a.mode,'model');
+assert.ok(Math.abs(gain-1)>.001 && gain>=.92 && gain<=1.08);
+assert.equal(a.update(flat,32,18,65),gain);
+assert.ok(a.update(flat,32,18,100)<.4);
+assert.equal(a.mode,'stats');
+assert.equal(a.update(scene,32,18,200),gain);
+a.reset();
+assert.equal(a.mode,'idle');
+assert.equal(a.update([.5,NaN],2,1,0),1);
+assert.equal(a.mode,'idle');
+assert.equal(a.update(scene,32,18,1),gain);
+assert.equal(a.update(scene,32,18,1300),gain);
+assert.equal(a.update(scene,32,18,0),gain);
+assert.equal(a.update(scene,99999,1,50),1);
+assert.equal(a.mode,'idle');
+console.log('HDR gain regression, bright-scene cap, rate limit, cuts and reset passed');

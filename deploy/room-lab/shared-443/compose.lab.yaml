@@ -1,0 +1,66 @@
+# Isolated project only. Do not overlay on the production Compose stack.
+name: syncstage-shared443-lab
+x-lab: &lab
+  image: docker.m.daocloud.io/library/node:22-bookworm-slim
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  user: "1000:1000"
+  pids_limit: 128
+  mem_limit: 384m
+  cpus: 1
+  restart: "no"
+  logging:
+    driver: local
+    options: {max-size: 1m, max-file: "2"}
+
+services:
+  gateway:
+    <<: *lab
+    user: "0:0"
+    cap_add: [SETUID, SETGID]
+    command: ["timeout","900","node","/app/gateway.mjs"]
+    volumes:
+      - ./gateway.mjs:/app/gateway.mjs:ro
+      - ${TURN_CERT_DIR:?missing cert dir}/fullchain.pem:/tls/fullchain.pem:ro
+      - ${TURN_CERT_DIR:?missing cert dir}/privkey.pem:/tls/privkey.pem:ro
+    ports: ["${LAB_BIND_IP:?missing lab IP}:443:8443/tcp"]
+    environment: {LAB_COUNTERS: "1"}
+    depends_on: [http,media]
+  http:
+    <<: *lab
+    # The official executable has the NET_BIND_SERVICE file capability.
+    cap_add: [NET_BIND_SERVICE]
+    image: docker.m.daocloud.io/library/caddy:2.10.2-alpine
+    command: ["timeout","900","caddy","run","--config","/etc/caddy/Caddyfile","--adapter","caddyfile"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.inc:/etc/caddy/Caddyfile.inc:ro
+    tmpfs: ["/config:uid=1000,gid=1000","/data:uid=1000,gid=1000"]
+    depends_on: [cinema-lab]
+  cinema-lab:
+    <<: *lab
+    command: ["timeout","900","node","/app/dist/coordinator.js"]
+    volumes: ["${LAB_APP_DIR:?missing coordinator}:/app:ro"]
+    environment:
+      LAB_HOST: 0.0.0.0
+      LAB_ACCESS: ${LAB_ACCESS:?temporary code required}
+      LAB_LIVEKIT_URL: wss://cinema.superbingbing.cn/lab/livekit
+      LIVEKIT_INTERNAL_HOST: http://media:7880
+      LIVEKIT_API_KEY: labkey
+      LIVEKIT_API_SECRET: ${LAB_MEDIA_SECRET:?temporary key required}
+  media:
+    <<: *lab
+    cpus: 2
+    mem_limit: 768m
+    networks:
+      default:
+        aliases: [cinema-lab-livekit]
+    command: ["timeout","900","sh","/lab/media.sh"]
+    environment:
+      LIVEKIT_KEYS: "labkey: ${LAB_MEDIA_SECRET:?temporary key required}"
+    volumes:
+      - ${LAB_MEDIA_BIN:?missing LiveKit}:/lab/livekit-server:ro
+      - ./media.sh:/lab/media.sh:ro
+    tmpfs: ["/run/lab:uid=1000,gid=1000,mode=0700,noexec,nosuid,nodev,size=1m"]
