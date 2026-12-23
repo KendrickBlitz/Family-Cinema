@@ -101,6 +101,22 @@ fn object<T: Interface>(create: impl FnOnce(*mut Ptr) -> HRESULT) -> Result<T> {
     ensure!(!raw.is_null(), "Missing COM resource");
     Ok(unsafe { T::from_raw(raw) })
 }
+fn close_remote_handle(process: HANDLE, remote: HANDLE) {
+    if !remote.is_invalid() && !remote.0.is_null() {
+        unsafe {
+            let _ = DuplicateHandle(
+                process,
+                remote,
+                HANDLE::default(),
+                std::ptr::null_mut(),
+                0,
+                false,
+                DUPLICATE_CLOSE_SOURCE,
+            );
+        }
+    }
+}
+
 struct State {
     stream: Stream,
     started: bool,
@@ -127,20 +143,21 @@ impl State {
             return Ok(());
         }
         let [_, _, x, y] = self.size;
-        unsafe {
+        let result = unsafe {
             let out: Output = match object(|p| self.stream.available(p)) {
                 Ok(t) => t,
                 Err(_) => {
                     ensure!(self.allocated < 5, "no free GPU textures");
+                    let created = object(|p| self.stream.create(x, y, p))?;
                     self.allocated += 1;
-                    object(|p| self.stream.create(x, y, p))?
+                    created
                 }
             };
             let mut src = HANDLE::default();
             let mut dst = HANDLE::default();
             input.handle(&mut src).ok()?;
             out.handle(&mut dst).ok()?;
-            let transfer = |h: HANDLE| -> Result<u64> {
+            let transfer = |h: HANDLE| -> Result<HANDLE> {
                 ensure!(!h.is_invalid(), "invalid shared handle");
                 let mut remote = HANDLE::default();
                 DuplicateHandle(
@@ -152,18 +169,36 @@ impl State {
                     false,
                     DUPLICATE_SAME_ACCESS,
                 )?;
-                Ok(remote.0 as u64)
+                Ok(remote)
             };
             out.set_time(self.epoch.elapsed().as_micros() as u64).ok()?;
-            self.output = Some(out);
-            self.tx
+            let remote_src = transfer(src)?;
+            let remote_dst = match transfer(dst) {
+                Ok(h) => h,
+                Err(e) => {
+                    close_remote_handle(self.process, remote_src);
+                    return Err(e);
+                }
+            };
+            if self
+                .tx
                 .try_send(super::vsr::Job::Gpu(
                     self.level,
-                    [transfer(src)?, transfer(dst)?],
+                    [remote_src.0 as u64, remote_dst.0 as u64],
                 ))
-                .map_err(|_| anyhow::anyhow!("GPU worker busy"))?;
+                .is_err()
+            {
+                close_remote_handle(self.process, remote_src);
+                close_remote_handle(self.process, remote_dst);
+                anyhow::bail!("GPU worker busy");
+            }
+            self.output = Some(out);
+            Ok(())
+        };
+        if result.is_err() {
+            self.input = None;
         }
-        Ok(())
+        result
     }
 }
 fn renderer(env: &Environment) -> Result<IDXGIAdapter> {
@@ -193,7 +228,7 @@ pub(super) fn rtx_adapter(view: &ICoreWebView2) -> Result<bool> {
         .ok();
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut hardware = 0;
-        let mut first_nvidia = None;
+        let mut rtx_adapters = Vec::new();
         for n in 0..32 {
             let Ok(adapter) = factory.EnumAdapters1(n) else {
                 break;
@@ -205,26 +240,25 @@ pub(super) fn rtx_adapter(view: &ICoreWebView2) -> Result<bool> {
                 continue;
             }
             hardware += 1;
-            if a.VendorId == 0x10de && first_nvidia.is_none() {
-                first_nvidia = Some(a)
+            if a.VendorId == 0x10de {
+                let name = String::from_utf16_lossy(&a.Description).to_ascii_uppercase();
+                if name.split_whitespace().any(|s| s == "RTX") {
+                    rtx_adapters.push(a.AdapterLuid);
+                }
             }
         }
-        if let Some(a) = first_nvidia {
-            let name = String::from_utf16_lossy(&a.Description).to_ascii_uppercase();
-            if !name.split_whitespace().any(|s| s == "RTX") {
-                return Ok(false);
-            }
-            // Some WebView versions don't expose the experimental LUID.
-            // Only infer the GPU in that case if there is no ambiguity.
-            if let Some(id) = active {
-                return Ok(
-                    id.LowPart == a.AdapterLuid.LowPart && id.HighPart == a.AdapterLuid.HighPart
-                );
-            }
-            anyhow::ensure!(hardware == 1, "ambiguous renderer");
-            return Ok(true);
+        if rtx_adapters.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        // Some WebView versions don't expose the experimental LUID.
+        // Only infer the GPU in that case if there is no ambiguity.
+        if let Some(id) = active {
+            return Ok(rtx_adapters
+                .iter()
+                .any(|luid| id.LowPart == luid.LowPart && id.HighPart == luid.HighPart));
+        }
+        anyhow::ensure!(hardware == 1, "ambiguous renderer");
+        Ok(true)
     }
 }
 
@@ -317,6 +351,10 @@ impl Bridge {
             )?;
             Ok(remote.0 as u64)
         }
+    }
+    pub(super) fn close_remote(&self, handle: u64) {
+        let process = self.0.borrow().process;
+        close_remote_handle(process, HANDLE(handle as _));
     }
     pub(super) fn level(&self, level: u8) {
         self.0.borrow_mut().level = level

@@ -34,11 +34,13 @@ use socketioxide::SocketIo;
 use soundboard::{SoundboardStore, Upload};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tower_http::{
@@ -343,11 +345,13 @@ fn param<'a>(query: &'a Params, field: &str) -> &'a str {
 }
 
 fn raw_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let peer_ip = peer.map(|p| p.ip().to_string()).unwrap_or_default();
     let forwarded = header_text(headers, "x-forwarded-for");
-    if forwarded.is_empty() {
-        peer.map(|p| p.ip().to_string()).unwrap_or_default()
-    } else {
+    // Only trust X-Forwarded-For when the direct peer is loopback/LAN so WAN clients cannot spoof LAN status.
+    if !forwarded.is_empty() && (peer_ip.is_empty() || is_lan_address(&peer_ip)) {
         forwarded.into()
+    } else {
+        peer_ip
     }
 }
 
@@ -357,7 +361,8 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
     let local_port =
         |value: Option<u16>| value.is_some_and(|p| p == 3001 || p == 5173 || p == port);
     let parsed_host = Url::parse(&format!("http://{host}")).ok();
-    let https = header_text(headers, "x-forwarded-proto") == "https"
+    let forwarded_https = header_text(headers, "x-forwarded-proto").eq_ignore_ascii_case("https");
+    let https = forwarded_https
         || (origin.starts_with("https:") && !local_port(parsed_host.as_ref().and_then(Url::port)));
     let basis = if host.is_empty() {
         Url::parse(origin).ok()
@@ -371,7 +376,7 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
             .unwrap_or_else(|| format!("ws://localhost:{port}/livekit"));
     };
     let hostname = url.host_str().unwrap_or("localhost");
-    let scheme = if https && !local_port(url.port()) {
+    let scheme = if forwarded_https || (https && !local_port(url.port())) {
         "wss"
     } else {
         "ws"
@@ -564,7 +569,7 @@ async fn nas_select(
         let movie = app.nas.issue(
             probe,
             nonempty(&body["wanProfile"], "wan_4m"),
-            number(&body["audioTrackIndex"], 0.) as i64,
+            number(&body["audioTrackIndex"], 0.).max(0.) as i64,
         );
         room.movie(movie.clone());
         movie
@@ -635,18 +640,54 @@ async fn resolve(
     ))
 }
 
-fn forbidden_target(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    host.is_empty()
-        || url.path().starts_with("/api/stream/proxy")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(is_metadata)
+fn is_private_or_loopback(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn forbidden_target(url: &Url, allow_lan: bool) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if host.is_empty() || url.path().starts_with("/api/stream/proxy") {
+        return true;
+    }
+    if !allow_lan && host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_metadata(ip) {
+            return true;
+        }
+        if !allow_lan && is_private_or_loopback(ip) {
+            return true;
+        }
+        // Always block proxying the local LiveKit internal API.
+        if ip.to_canonical().is_loopback() && url.port_or_known_default() == Some(7880) {
+            return true;
+        }
+    } else if host.eq_ignore_ascii_case("localhost") && url.port_or_known_default() == Some(7880) {
+        return true;
+    }
+    false
 }
 
 fn is_metadata(ip: IpAddr) -> bool {
-    ip.to_canonical() == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
 }
 
 struct ProxyDns;
@@ -671,6 +712,7 @@ impl reqwest::dns::Resolve for ProxyDns {
 
 async fn proxy(
     State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<Params>,
 ) -> ApiResult<Response> {
@@ -691,13 +733,14 @@ async fn proxy(
     {
         return Err(bad("缺少有效代理目标地址"));
     }
+    let allow_lan = is_lan_address(&raw_ip(&headers, Some(peer)));
     let url = crate::relay::http_url(raw).map_err(|_| bad("无效的代理目标 URL"))?;
-    if forbidden_target(&url) {
-        return Err(bad("禁止代理递归或元数据地址"));
+    if forbidden_target(&url, allow_lan) {
+        return Err(bad("禁止代理递归、元数据或内网地址"));
     }
     let referer = param(&query, "referer").trim();
     let token = request_token(&headers, &query);
-    proxy_upstream(&app.proxy_client, url, referer, token, &headers)
+    proxy_upstream(&app.proxy_client, url, referer, token, &headers, allow_lan)
         .await
         .map_err(|err| ApiError(StatusCode::BAD_GATEWAY, err.to_string()))
 }
@@ -708,10 +751,32 @@ async fn proxy_upstream(
     referer: &str,
     token: &str,
     headers: &HeaderMap,
+    allow_lan: bool,
 ) -> Result<Response> {
-    let playlist_url = url.as_str().to_ascii_lowercase().contains(".m3u8");
     for _ in 0..=20 {
-        ensure!(!forbidden_target(&url), "禁止代理递归或元数据地址");
+        ensure!(
+            !forbidden_target(&url, allow_lan),
+            "禁止代理递归、元数据或内网地址"
+        );
+        if (!allow_lan || url.port_or_known_default() == Some(7880))
+            && let Some(host) = url.host_str()
+            && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
+        {
+            let resolved =
+                tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(80))).await?;
+            for addr in resolved {
+                if !allow_lan {
+                    ensure!(
+                        !is_private_or_loopback(addr.ip()),
+                        "禁止外网观众代理内网主机"
+                    );
+                } else if addr.ip().to_canonical().is_loopback()
+                    && url.port_or_known_default() == Some(7880)
+                {
+                    bail!("禁止代理 LiveKit 内部接口");
+                }
+            }
+        }
         let mut request = client.get(url.clone()).header(header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         if !referer.is_empty() {
@@ -735,6 +800,7 @@ async fn proxy_upstream(
             .get(header::CONTENT_TYPE)
             .and_then(|s| s.to_str().ok())
             .unwrap_or("application/octet-stream");
+        let playlist_url = url.path().to_ascii_lowercase().ends_with(".m3u8");
         let mut response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::CACHE_CONTROL, "no-cache");
@@ -923,4 +989,69 @@ fn bad(err: impl ToString) -> ApiError {
 }
 fn internal(err: impl ToString) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_ip_trusts_xff_only_from_lan_peers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        let wan: SocketAddr = "203.0.113.10:54321".parse().unwrap();
+        let lan: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(raw_ip(&headers, Some(wan)), "203.0.113.10");
+        assert_eq!(raw_ip(&headers, Some(lan)), "127.0.0.1");
+        assert_eq!(raw_ip(&headers, None), "127.0.0.1");
+    }
+
+    #[test]
+    fn livekit_url_honors_case_insensitive_forwarded_https_on_local_port() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "cinema.example:3001".parse().unwrap());
+        headers.insert("x-forwarded-proto", "HTTPS".parse().unwrap());
+        assert_eq!(
+            livekit_url(3001, &headers),
+            "wss://cinema.example:3001/livekit"
+        );
+    }
+
+    #[test]
+    fn forbidden_target_blocks_ssrf_and_livekit_internal_api() {
+        let ok_public = Url::parse("https://cdn.example.com/live.m3u8").unwrap();
+        let loopback = Url::parse("http://127.0.0.1:9000/seg.ts").unwrap();
+        let localhost = Url::parse("http://localhost:9000/seg.ts").unwrap();
+        let private = Url::parse("http://192.168.1.20:8080/video.mp4").unwrap();
+        let cgnat = Url::parse("http://100.64.0.1:8080/video.mp4").unwrap();
+        let meta_v4 = Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
+        let link_local_v4 = Url::parse("http://169.254.10.1/status").unwrap();
+        let link_local_v6 = Url::parse("http://[fe80::1]/status").unwrap();
+        let ula_v6 = Url::parse("http://[fd00::1]/status").unwrap();
+        let livekit_ip = Url::parse("http://127.0.0.1:7880/twirp/").unwrap();
+        let livekit_host = Url::parse("http://localhost:7880/twirp/").unwrap();
+
+        assert!(!forbidden_target(&ok_public, false));
+        assert!(forbidden_target(&loopback, false));
+        assert!(!forbidden_target(&loopback, true));
+        assert!(forbidden_target(&localhost, false));
+        assert!(!forbidden_target(&localhost, true));
+        assert!(forbidden_target(&private, false));
+        assert!(!forbidden_target(&private, true));
+        assert!(forbidden_target(&cgnat, false));
+        assert!(forbidden_target(&ula_v6, false));
+        assert!(forbidden_target(&meta_v4, true));
+        assert!(forbidden_target(&link_local_v4, true));
+        assert!(forbidden_target(&link_local_v6, true));
+        assert!(forbidden_target(&livekit_ip, true));
+        assert!(forbidden_target(&livekit_host, true));
+    }
+
+    #[test]
+    fn m3u8_detection_uses_path_suffix_not_query() {
+        let playlist = Url::parse("https://cdn.example.com/live/master.M3U8?token=1").unwrap();
+        let segment = Url::parse("https://cdn.example.com/live/seg.ts?ref=master.m3u8").unwrap();
+        assert!(playlist.path().to_ascii_lowercase().ends_with(".m3u8"));
+        assert!(!segment.path().to_ascii_lowercase().ends_with(".m3u8"));
+    }
 }

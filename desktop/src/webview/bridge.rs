@@ -62,7 +62,7 @@ impl Queue {
     }
 }
 
-fn reply(id: String, result: Result<Value>) -> Value {
+pub(super) fn reply(id: String, result: Result<Value>) -> Value {
     match result {
         Ok(value) => json!({"id":id,"result":value}),
         Err(err) => json!({"id":id,"error":err.to_string()}),
@@ -376,8 +376,9 @@ pub(super) fn dispatch(
                             true,
                         )
                         .await
+                        .map_err(|error| anyhow::anyhow!("{error:#}"))
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
                 }
             }
             "pickMoviesFolder" => local.pick_movies(folder.as_deref()).await,

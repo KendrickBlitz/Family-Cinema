@@ -74,17 +74,18 @@ fn edit_json(data: &str, turn_url: &str) -> Option<String> {
         "reconnect"
     };
     let ice = signal.get_mut(key)?.get_mut("iceServers")?.as_array_mut()?;
+    let mut changed = false;
     for server in ice {
         if let Some(urls) = server.get_mut("urls").and_then(Value::as_array_mut) {
             for url in urls {
                 if url.as_str().is_some_and(embedded_url) {
                     *url = Value::String(turn_url.into());
-                    return Some(signal.to_string());
+                    changed = true;
                 }
             }
         }
     }
-    None
+    changed.then(|| signal.to_string())
 }
 
 fn edit_proto(input: &[u8], turn_url: &str) -> Option<Vec<u8>> {
@@ -114,6 +115,8 @@ fn edit_length_field(
     edit: impl Fn(u64, &[u8]) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     let mut rest = input;
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
     while !rest.is_empty() {
         let key = take_varint(&mut rest)?;
         let field = key >> 3;
@@ -128,18 +131,23 @@ fn edit_length_field(
                 let len = usize::try_from(take_varint(&mut rest)?).ok()?;
                 let (payload, suffix) = rest.split_at_checked(len)?;
                 if let Some(changed) = edit(field, payload) {
-                    let mut result = input[..start].to_vec();
-                    put_varint(changed.len() as u64, &mut result);
+                    let result = out.get_or_insert_with(Vec::new);
+                    result.extend_from_slice(&input[copied..start]);
+                    put_varint(changed.len() as u64, result);
                     result.extend_from_slice(&changed);
-                    result.extend_from_slice(suffix);
-                    return Some(result);
+                    copied = input.len() - suffix.len();
                 }
                 rest = suffix;
             }
             _ => return None,
         }
     }
-    None
+    if let Some(mut result) = out {
+        result.extend_from_slice(&input[copied..]);
+        Some(result)
+    } else {
+        None
+    }
 }
 
 fn take_varint(input: &mut &[u8]) -> Option<u64> {
@@ -204,5 +212,43 @@ mod tests {
         assert_eq!(result["join"]["iceServers"][0]["urls"][0], URL);
         assert_eq!(result["join"]["iceServers"][0]["credential"], "keep");
         assert!(edit_proto(&[0x0a, 0xff], URL).is_none());
+    }
+
+    #[test]
+    fn rewrites_all_matching_embedded_turn_urls() {
+        let text = serde_json::json!({
+            "join": {
+                "iceServers": [
+                    {"urls": [MARKER, "turn:other.example:3478?transport=udp", MARKER], "credential": "c1"},
+                    {"urls": [MARKER], "credential": "c2"}
+                ]
+            }
+        });
+        let result: Value =
+            serde_json::from_str(&edit_json(&text.to_string(), URL).unwrap()).unwrap();
+        assert_eq!(result["join"]["iceServers"][0]["urls"][0], URL);
+        assert_eq!(
+            result["join"]["iceServers"][0]["urls"][1],
+            "turn:other.example:3478?transport=udp"
+        );
+        assert_eq!(result["join"]["iceServers"][0]["urls"][2], URL);
+        assert_eq!(result["join"]["iceServers"][1]["urls"][0], URL);
+
+        let build = |url: &str| {
+            let mut ice1 = vec![];
+            field(1, url.as_bytes(), &mut ice1);
+            field(1, b"turn:other.example:3478?transport=udp", &mut ice1);
+            field(1, url.as_bytes(), &mut ice1);
+            let mut ice2 = vec![];
+            field(1, url.as_bytes(), &mut ice2);
+            field(3, b"cred2", &mut ice2);
+            let mut body = vec![];
+            field(5, &ice1, &mut body);
+            field(5, &ice2, &mut body);
+            let mut envelope = vec![];
+            field(1, &body, &mut envelope);
+            envelope
+        };
+        assert_eq!(edit_proto(&build(MARKER), URL), Some(build(URL)));
     }
 }
