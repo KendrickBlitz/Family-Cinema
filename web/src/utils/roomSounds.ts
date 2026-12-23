@@ -21,18 +21,62 @@ export class RoomSounds {
   private tracks=new Set<Track>();
   private current?:Track;
   private recent=new Map<string,Blob>();
+  private pendingUnlock=new Set<Track>();
+  private unlockAttached=false;
   private fallbackOffset=0;
   private level=0;
   private closed=false;
   constructor(private options:{serverUrl:string;token:string;key:string;lab:boolean;
     clock:()=>number|undefined;notice:(message:string)=>void}){}
   private now(){return this.options.clock()??Date.now()+this.fallbackOffset}
+  private onUnlock=()=>{
+    for(const t of [...this.pendingUnlock]){
+      if(t.abort.signal.aborted||!this.tracks.has(t)){
+        this.pendingUnlock.delete(t);
+        continue;
+      }
+      this.pendingUnlock.delete(t);
+      const {el,music}=t;
+      if(Number.isFinite(el.duration)&&el.duration>0){
+        const age=Math.max(0,(this.now()-(music?(t.item as Music).startedAt:(t.item as SoundPlayEvent).serverStartTime))/1000);
+        if(!music&&age>=el.duration){this.stop(t);continue}
+        if(age>.04)el.currentTime=age%el.duration;
+      }
+      void el.play().catch((err)=>{
+        if(t.abort.signal.aborted)return;
+        if((err as {name?:string}|null)?.name==='NotAllowedError'){
+          this.pendingUnlock.add(t);
+          this.attachUnlock();
+          return;
+        }
+        this.stop(t);
+        this.options.notice(music?'中场音乐加载失败，请检查连接或更换歌曲':'音效无法播放，请检查文件格式或网络');
+      });
+    }
+    if(this.pendingUnlock.size===0)this.detachUnlock();
+  };
+  private attachUnlock(){
+    if(this.unlockAttached||typeof window==='undefined')return;
+    this.unlockAttached=true;
+    window.addEventListener('pointerdown',this.onUnlock,{passive:true});
+    window.addEventListener('keydown',this.onUnlock,{passive:true});
+    window.addEventListener('touchstart',this.onUnlock,{passive:true});
+  }
+  private detachUnlock(){
+    if(!this.unlockAttached||typeof window==='undefined')return;
+    this.unlockAttached=false;
+    window.removeEventListener('pointerdown',this.onUnlock);
+    window.removeEventListener('keydown',this.onUnlock);
+    window.removeEventListener('touchstart',this.onUnlock);
+  }
   volume(level:number){
     this.level=level;
     for(const t of this.tracks)t.el.volume=level*(t.music ? .6 : 1);
   }
   private stop(t:Track){
     if(!this.tracks.delete(t))return;
+    this.pendingUnlock.delete(t);
+    if(this.pendingUnlock.size===0)this.detachUnlock();
     if(this.current===t)this.current=undefined;
     clearTimeout(t.timer);clearInterval(t.check);
     t.abort.abort();
@@ -40,7 +84,7 @@ export class RoomSounds {
     t.el.pause();t.el.removeAttribute('src');t.el.load();
     if(t.blob)URL.revokeObjectURL(t.blob);
   }
-  close(){this.closed=true;this.recent.clear();for(const t of this.tracks)this.stop(t)}
+  close(){this.closed=true;this.detachUnlock();this.pendingUnlock.clear();this.recent.clear();for(const t of this.tracks)this.stop(t)}
   catalog(items:SoundItem[]){
     for(const id of this.recent.keys())if(!items.some(item=>item.id===id))this.recent.delete(id);
     for(const t of this.tracks)if(!items.some(item=>item.id===t.item.soundId))this.stop(t);
@@ -86,9 +130,19 @@ export class RoomSounds {
       const age=position();
       if(!music&&age>=el.duration){this.stop(t);return}
       if(age>.04)el.currentTime=age%el.duration;
-      void el.play().catch(fail);
+      void el.play().catch((err)=>{
+        if(t.abort.signal.aborted)return;
+        if((err as {name?:string}|null)?.name==='NotAllowedError'){
+          // Keep the loaded track alive until a user gesture unlocks audio instead
+          // of tearing it down and re-fetching/decrypting on every room:state.
+          this.pendingUnlock.add(t);
+          this.attachUnlock();
+          return;
+        }
+        fail();
+      });
       if(music)t.check=window.setInterval(()=>{
-        if(el.seeking||el.readyState<2||!Number.isFinite(el.duration)||el.duration<=0)return;
+        if(el.paused||el.seeking||el.readyState<2||!Number.isFinite(el.duration)||el.duration<=0)return;
         // Signed shortest distance across the loop boundary. Correct small
         // differences without repeated seeks or audible pitch changes.
         const target=position()%el.duration;

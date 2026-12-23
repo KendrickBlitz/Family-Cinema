@@ -1301,6 +1301,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         bb.texture.dispose();
         bb.material.dispose();
       }
+      for (const b of activeBursts) {
+        b.points.geometry.dispose();
+        (b.points.material as THREE.PointsMaterial).dispose();
+      }
+      activeBursts.length = 0;
       interior.dispose();
       screenMesh.geometry.dispose();
       stopRtx();

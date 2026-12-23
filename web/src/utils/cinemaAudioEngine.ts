@@ -354,10 +354,14 @@ export class CinemaAudioEngine {
     return Boolean(el && this.attachedMediaElements.has(el));
   }
 
-  public dispose() {
+  public detachAllMediaStreams() {
     for (const id of Array.from(this.streamSources.keys())) {
       this.detachMediaStream(id);
     }
+  }
+
+  public dispose() {
+    this.detachAllMediaStreams();
     for (const src of this.mediaElementSources.values()) {
       try {
         src.disconnect();
