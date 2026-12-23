@@ -93,6 +93,16 @@ impl SessionInner {
         }
     }
 
+    fn mark_seen(&mut self, uri: String) {
+        self.seen_uris.insert(uri.clone());
+        self.seen_order.push_back(uri);
+        while self.seen_order.len() > 400 {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_uris.remove(&old);
+            }
+        }
+    }
+
     fn push_segment(
         &mut self,
         uri: String,
@@ -115,13 +125,7 @@ impl SessionInner {
             content_type,
             bytes,
         });
-        self.seen_uris.insert(uri.clone());
-        self.seen_order.push_back(uri);
-        while self.seen_order.len() > 400 {
-            if let Some(old) = self.seen_order.pop_front() {
-                self.seen_uris.remove(&old);
-            }
-        }
+        self.mark_seen(uri);
         self.evict_old();
         self.ready_once = true;
         self.last_error = None;
@@ -134,8 +138,13 @@ impl SessionInner {
             if let Some(removed) = self.segments.pop_front() {
                 self.total_duration = (self.total_duration - removed.duration).max(0.0);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-                if removed.discontinuity {
+                // RFC 8216 §6.2.1: when a segment with #EXT-X-DISCONTINUITY is promoted to idx==0,
+                // drop its segment-level tag and advance discontinuity_seq immediately.
+                if let Some(front) = self.segments.front_mut()
+                    && front.discontinuity
+                {
                     self.discontinuity_seq += 1;
+                    front.discontinuity = false;
                 }
             }
         }
@@ -427,18 +436,25 @@ async fn poll_once(
     playlist_url: &mut Url,
     referer: Option<Url>,
 ) -> Result<Duration> {
-    let (raw, _, final_url) =
-        fetch_bytes(app, playlist_url.clone(), referer.clone(), MAX_PLAYLIST_BYTES).await?;
-    let text = std::str::from_utf8(&raw).context("HLS playlist is not UTF-8")?;
-    let parsed = parse_playlist(text, &final_url)?;
+    let (raw, _, final_url) = tokio::time::timeout(
+        Duration::from_secs(12),
+        fetch_bytes(app, playlist_url.clone(), referer.clone(), MAX_PLAYLIST_BYTES),
+    )
+    .await
+    .context("HLS playlist fetch timed out")??;
+    let text = String::from_utf8_lossy(&raw);
+    let parsed = parse_playlist(&text, &final_url)?;
     let (target_duration, segments) = match parsed {
         ParsedPlaylist::Master { variant_uri } => {
             *playlist_url = http_url(&variant_uri)?;
-            let (raw2, _, final_url2) =
-                fetch_bytes(app, playlist_url.clone(), referer.clone(), MAX_PLAYLIST_BYTES)
-                    .await?;
-            let text2 = std::str::from_utf8(&raw2).context("HLS media playlist is not UTF-8")?;
-            match parse_playlist(text2, &final_url2)? {
+            let (raw2, _, final_url2) = tokio::time::timeout(
+                Duration::from_secs(12),
+                fetch_bytes(app, playlist_url.clone(), referer.clone(), MAX_PLAYLIST_BYTES),
+            )
+            .await
+            .context("HLS media playlist fetch timed out")??;
+            let text2 = String::from_utf8_lossy(&raw2);
+            match parse_playlist(&text2, &final_url2)? {
                 ParsedPlaylist::Media {
                     target_duration,
                     segments,
@@ -469,14 +485,17 @@ async fn poll_once(
         {
             let mut inner = session.inner.lock().unwrap();
             for old in &pending[..skip] {
-                inner.seen_uris.insert(old.uri.clone());
-                inner.seen_order.push_back(old.uri.clone());
+                inner.mark_seen(old.uri.clone());
             }
         }
         pending.into_iter().skip(skip).collect()
     } else {
         pending
     };
+
+    let mut fetched_any = false;
+    let mut last_seg_err: Option<String> = None;
+    let total_to_fetch = to_fetch.len();
 
     for seg in to_fetch {
         if session.inner.lock().unwrap().stopped {
@@ -488,8 +507,12 @@ async fn poll_once(
                 Some(id)
             } else {
                 let map_url = http_url(&map_uri)?;
-                let (bytes, ct, _) =
-                    fetch_bytes(app, map_url, referer.clone(), MAX_SEGMENT_BYTES).await?;
+                let (bytes, ct, _) = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    fetch_bytes(app, map_url, referer.clone(), MAX_SEGMENT_BYTES),
+                )
+                .await
+                .context("HLS init segment fetch timed out")??;
                 let mut inner = session.inner.lock().unwrap();
                 let id = inner.next_init_id;
                 inner.next_init_id += 1;
@@ -515,6 +538,7 @@ async fn poll_once(
         .await
         {
             Ok(Ok((bytes, ct, _))) => {
+                fetched_any = true;
                 let content_type = if ct == "application/octet-stream" {
                     if seg.uri.to_ascii_lowercase().contains(".m4s") {
                         "video/iso.segment".into()
@@ -534,12 +558,26 @@ async fn poll_once(
                 );
                 session.ready.notify_waiters();
             }
-            Ok(Err(_)) | Err(_) => {
-                // Skip a single transient missing/expired segment rather than wedging the DVR.
+            Ok(Err(err)) => {
+                last_seg_err = Some(err.to_string());
                 let mut inner = session.inner.lock().unwrap();
-                inner.seen_uris.insert(seg.uri.clone());
-                inner.seen_order.push_back(seg.uri);
+                if inner.ready_once {
+                    inner.mark_seen(seg.uri);
+                }
             }
+            Err(_) => {
+                last_seg_err = Some("HLS segment fetch timed out".into());
+                let mut inner = session.inner.lock().unwrap();
+                if inner.ready_once {
+                    inner.mark_seen(seg.uri);
+                }
+            }
+        }
+    }
+
+    if total_to_fetch > 0 && !fetched_any && !session.inner.lock().unwrap().ready_once {
+        if let Some(err) = last_seg_err {
+            bail!("{err}");
         }
     }
 
@@ -567,12 +605,13 @@ fn parse_playlist(text: &str, base: &Url) -> Result<ParsedPlaylist> {
                 })
                 .unwrap_or(0);
             pending_bw = Some(bw);
-        } else if let Some(bw) = pending_bw.take() {
-            if !line.is_empty() && !line.starts_with('#') {
-                if let Ok(resolved) = base.join(line) {
-                    if best_variant.as_ref().is_none_or(|(best, _)| bw > *best) {
-                        best_variant = Some((bw, resolved.to_string()));
-                    }
+        } else if !line.is_empty()
+            && !line.starts_with('#')
+            && let Some(bw) = pending_bw.take()
+        {
+            if let Ok(resolved) = base.join(line) {
+                if best_variant.as_ref().is_none_or(|(best, _)| bw > *best) {
+                    best_variant = Some((bw, resolved.to_string()));
                 }
             }
         }
@@ -731,6 +770,55 @@ https://video-weaver.example/1080p60.m3u8
         assert!(rendered.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
         assert!(rendered.contains("seg/abc/16\n"));
         assert!(rendered.contains("seg/abc/90\n"));
+
+        // RFC 8216 §6.2.1: when the evicted segment makes a discontinuity segment the new front,
+        // discontinuity_seq must advance immediately and the front segment must drop its flag.
+        let mut disc_front = SessionInner::new("def".into(), ("http://x/b.m3u8".into(), None));
+        disc_front.push_segment(
+            "http://x/s0.ts".into(),
+            60.0,
+            false,
+            None,
+            "video/mp2t".into(),
+            Bytes::from_static(b"a"),
+        );
+        disc_front.push_segment(
+            "http://x/s1.ts".into(),
+            60.0,
+            true,
+            None,
+            "video/mp2t".into(),
+            Bytes::from_static(b"b"),
+        );
+        disc_front.push_segment(
+            "http://x/s2.ts".into(),
+            60.0,
+            false,
+            None,
+            "video/mp2t".into(),
+            Bytes::from_static(b"c"),
+        );
+        assert_eq!(disc_front.segments.len(), 2);
+        assert_eq!(disc_front.discontinuity_seq, 1);
+        assert!(!disc_front.segments.front().unwrap().discontinuity);
+
+        // Seen URI tracking must be bounded to 400 entries.
+        for i in 0..450 {
+            disc_front.mark_seen(format!("http://x/seen-{i}.ts"));
+        }
+        assert_eq!(disc_front.seen_order.len(), 400);
+        assert!(!disc_front.seen_uris.contains("http://x/seen-0.ts"));
+        assert!(disc_front.seen_uris.contains("http://x/seen-449.ts"));
+
+        // Master playlist parser must tolerate comments/blank lines between STREAM-INF and URI.
+        let base = Url::parse("https://cdn.example/master.m3u8").unwrap();
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n# comment\n\nhigh.m3u8\n";
+        assert_eq!(
+            parse_playlist(master, &base).unwrap(),
+            ParsedPlaylist::Master {
+                variant_uri: "https://cdn.example/high.m3u8".into(),
+            }
+        );
     }
 
     #[tokio::test]

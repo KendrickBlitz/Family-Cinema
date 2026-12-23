@@ -12,6 +12,7 @@ use webrtc_util::Conn;
 
 #[derive(Clone, Deserialize)]
 pub struct IceServer {
+    #[allow(dead_code)]
     pub urls: Vec<String>,
     pub username: String,
     pub credential: String,

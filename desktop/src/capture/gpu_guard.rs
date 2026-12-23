@@ -62,26 +62,42 @@ pub(super) struct Guard {
     cool: u8,
     pub cap: u32,
     device: Option<IDXGIDevice>,
+    luid: Option<(i32, u32)>,
+}
+fn needs_adapter_rebind(current_luid: Option<(i32, u32)>, next_luid: (i32, u32)) -> bool {
+    current_luid != Some(next_luid)
 }
 impl Guard {
     pub fn attach(&mut self, device: &ID3D11Device) {
-        if self.value.is_some() {
-            return;
-        }
         let Ok(gpu) = device.cast::<IDXGIDevice>() else {
             return;
         };
         let Ok(desc) = (unsafe { gpu.GetAdapter().and_then(|a| a.GetDesc()) }) else {
             return;
         };
-        let luid = desc.AdapterLuid;
+        let raw_luid = desc.AdapterLuid;
+        let luid = (raw_luid.HighPart, raw_luid.LowPart);
+        if self.value.is_some() && !needs_adapter_rebind(self.luid, luid) {
+            if self.device.as_ref() != Some(&gpu) {
+                self.device = Some(gpu);
+                self.protected = false;
+            }
+            return;
+        }
         let adapter = format!(
             "luid_0x{:08x}_0x{:08x}_",
-            luid.HighPart as u32, luid.LowPart
+            raw_luid.HighPart as u32, raw_luid.LowPart
         );
         let value = Arc::new(AtomicU32::new(101));
         let out = Arc::downgrade(&value);
         self.device = Some(gpu);
+        self.luid = Some(luid);
+        self.protected = false;
+        self.cap = 0;
+        self.hot = 0;
+        self.slow = 0;
+        self.recovered = 0;
+        self.cool = 0;
         self.value = Some(value);
         // PDH enumeration may block. Never run it in the frame loop.
         let _ = std::thread::Builder::new()
@@ -189,6 +205,13 @@ mod tests {
             g.tick(Some(98), 30, 30., 24.)
         }
         assert_eq!(g.cap, 0);
+    }
+    #[test]
+    fn rebinds_only_when_adapter_luid_changes() {
+        assert!(needs_adapter_rebind(None, (0, 1)));
+        assert!(!needs_adapter_rebind(Some((0, 1)), (0, 1)));
+        assert!(needs_adapter_rebind(Some((0, 1)), (0, 2)));
+        assert!(needs_adapter_rebind(Some((0, 1)), (1, 1)));
     }
     #[test]
     fn load_alone_keeps_sixty_and_pressure_recovers() {

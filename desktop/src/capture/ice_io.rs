@@ -182,6 +182,9 @@ impl IceIo {
             Protocol::Tcp => {
                 let local = t.source;
                 let peer = t.destination;
+                if self.tcp.get(&(local, peer)).is_some_and(mpsc::Sender::is_closed) {
+                    self.tcp.remove(&(local, peer));
+                }
                 let tx = self.tcp.entry((local, peer)).or_insert_with(|| {
                     let (tx, rx) = mpsc::channel(128);
                     let incoming = self.received.clone();
@@ -239,4 +242,44 @@ async fn tcp_connection(
         Ok(())
     };
     tokio::select! { r = read => r, r = write => r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn respawns_tcp_sender_after_closed_connection() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer = listener.local_addr()?;
+        let local: SocketAddr = "127.0.0.1:0".parse()?;
+        let (received, incoming) = mpsc::channel(8);
+        let mut io = IceIo {
+            udp: HashMap::new(),
+            relays: HashMap::new(),
+            tcp: HashMap::new(),
+            received,
+            incoming,
+            tasks: JoinSet::new(),
+        };
+        let (dead_tx, dead_rx) = mpsc::channel(1);
+        drop(dead_rx);
+        io.tcp.insert((local, peer), dead_tx);
+
+        io.transmit(Transmit {
+            proto: Protocol::Tcp,
+            source: local,
+            destination: peer,
+            contents: b"hello".to_vec().into(),
+        })
+        .await?;
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        let len = tokio::time::timeout(Duration::from_secs(3), stream.read_u16()).await??;
+        let mut buf = vec![0u8; usize::from(len)];
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"hello");
+        Ok(())
+    }
 }
