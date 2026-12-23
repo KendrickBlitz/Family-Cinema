@@ -17,6 +17,7 @@ import { SoundboardStore } from '../dist/soundboard.js';
 import { createCoordinator } from '../dist/coordinator.js';
 import { DeviceAccess } from '../dist/deviceAccess.js';
 import { Passkeys } from '../dist/passkeys.js';
+import { validateProxyUrl } from '../dist/proxyGuard.js';
 import { minimumClient } from '../dist/clientVersion.js';
 import { DatabaseSync } from 'node:sqlite';
 import { encryptJsonPayload, generateRandomPassphrase } from '../../web/src/utils/e2eeCrypto.ts';
@@ -676,6 +677,30 @@ test('S-9, proxy SSRF & S-10: classic server health, SSRF blocks, and upload cat
   const clipP = event(hostSock, 'theater:voice_clip');
   hostSock.emit('theater:voice_clip_relay', { encryptedAudioB64: 'AAAA' });
   assert.equal((await clipP).encryptedAudioB64, 'AAAA');
+});
+
+test('PR#1: validateProxyUrl resolves DNS and blocks private/metadata/7880 targets', async () => {
+  const mkLookup = (addrs) => async () => addrs.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+
+  // WAN callers blocked when hostname resolves to loopback, private, CGNAT, ULA, metadata, or link-local.
+  for (const addr of ['127.0.0.1', '10.0.0.5', '192.168.1.1', '100.64.0.1', 'fd00::1', '169.254.169.254', 'fe80::1', '::ffff:a9fe:a9fe']) {
+    await assert.rejects(() => validateProxyUrl('http://evil.example/live.m3u8', false, mkLookup([addr])));
+  }
+  // Mixed multi-record answer containing a blocked address must be rejected.
+  await assert.rejects(() => validateProxyUrl('http://dual.example/live.m3u8', false, mkLookup(['93.184.216.34', '169.254.169.254'])));
+  // LAN callers still blocked from metadata, link-local, and :7880 on resolved private/loopback IPs.
+  await assert.rejects(() => validateProxyUrl('http://meta.example/', true, mkLookup(['169.254.169.254'])));
+  await assert.rejects(() => validateProxyUrl('http://ll.example/', true, mkLookup(['fe80::1'])));
+  await assert.rejects(() => validateProxyUrl('http://lk.example:7880/', true, mkLookup(['127.0.0.1'])));
+  // LAN callers allowed for non-metadata non-7880 private/loopback resolution.
+  const lanOk = await validateProxyUrl('http://nas.internal:8096/v.mp4', true, mkLookup(['192.168.1.10']));
+  assert.equal(lanOk.hostname, 'nas.internal');
+  // WAN callers allowed for public IP resolution.
+  const wanOk = await validateProxyUrl('https://cdn.example/live.m3u8', false, mkLookup(['93.184.216.34']));
+  assert.equal(wanOk.hostname, 'cdn.example');
+  // Empty / failing DNS lookup rejected.
+  await assert.rejects(() => validateProxyUrl('http://missing.example/', false, mkLookup([])));
+  await assert.rejects(() => validateProxyUrl('http://err.example/', false, async () => { throw new Error('ENOTFOUND'); }));
 });
 
 test('S-11: media-watch.py atomic() uses unique temp files and ignores stale .new/.tmp files', () => {
