@@ -9,7 +9,7 @@ import {classify,dispatch} from './gateway.mjs';
 
 const allocate=Buffer.from('000300082112a4420102030405060708091011120019000411000000','hex');
 test('only allow known HTTP methods and STUN Binding or Allocate with the cookie',()=>{
-  for(const verb of ['GET','HEAD','POST','OPTIONS'])
+  for(const verb of ['GET','HEAD','POST','DELETE','OPTIONS'])
     assert.equal(classify(Buffer.from(verb+' /lab/ HTTP/1.1\r\n')),'http');
   assert.equal(classify(allocate),'turn');
   assert.equal(classify(Buffer.from('000100002112a442','hex')),'turn');

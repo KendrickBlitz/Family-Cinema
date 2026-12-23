@@ -8,6 +8,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -22,12 +23,21 @@ def run(*cmd, stdin=None, timeout=15):
 
 
 def atomic(path, text):
-    temp = path.with_suffix(".new")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
-        out.write(text)
-        out.flush()
-        os.fsync(out.fileno())
-    temp.replace(path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+        ) as out:
+            temp = Path(out.name)
+            temp.chmod(0o600)
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        raise
 
 
 def node_ip(lines):

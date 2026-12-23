@@ -228,7 +228,14 @@ fn read(path: &Path) -> Result<Store> {
 
 fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<()> {
     let _guard = LOCK.lock().unwrap();
-    let mut store = read(path)?;
+    let mut store = match read(path) {
+        Ok(store) => store,
+        Err(error) if error.downcast_ref::<std::io::Error>().is_none() => {
+            eprintln!("Recovering corrupt cookie store: {error:#}");
+            Store::new()
+        }
+        Err(error) => return Err(error),
+    };
     change(&mut store);
     let ciphertext = dpapi(&serde_json::to_vec(&store)?, true)?;
     let dir = path.parent().context("Missing cookie store directory")?;
@@ -515,6 +522,7 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize, BTreeM
     }
     let now = now_ms();
     if let Some(entries) = value.as_array() {
+        let mut total_len = 0usize;
         for entry in entries {
             let expiry = (entry["expirationDate"].as_f64().unwrap_or(0.) * 1000.) as u64;
             if entry.get("domain").is_some_and(|domain| {
@@ -525,11 +533,16 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize, BTreeM
             {
                 continue;
             }
-            add(
-                entry["name"].as_str().context("Missing cookie name")?,
-                entry["value"].as_str().context("Missing cookie value")?,
-                expiry,
-            )?;
+            let (Some(name), Some(val)) = (entry["name"].as_str(), entry["value"].as_str()) else {
+                continue;
+            };
+            let added_len = name.len() + 1 + val.len() + if total_len == 0 { 0 } else { 2 };
+            if total_len + added_len > MAX_HEADER {
+                continue;
+            }
+            if add(name, val, expiry).is_ok() {
+                total_len += added_len;
+            }
         }
     } else {
         let text = value
@@ -552,7 +565,11 @@ fn normalize(platform: Platform, value: &Value) -> Result<(String, usize, BTreeM
             }
         } else {
             validate_header(text)?;
-            let text = text.strip_prefix("Cookie:").unwrap_or(text);
+            let text = if text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("cookie:")) {
+                text[7..].trim_start()
+            } else {
+                text
+            };
             for pair in text
                 .split(';')
                 .map(str::trim)
@@ -800,6 +817,52 @@ mod tests {
         );
         assert_eq!(normalize(platform, &json!([{"name":"cookie","value":"ok","domain":".bilibili.com"},{"name":"bad","value":"no","domain":"evilbilibili.com"}])).unwrap().0, "cookie=ok");
         assert_eq!(normalize(platform, &json!("# Netscape HTTP Cookie File\n#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t0\tcookie\tok")).unwrap().0, "cookie=ok");
+        assert_eq!(
+            normalize(platform, &json!("cookie: SESSDATA=abc; bili_jct=xyz"))
+                .unwrap()
+                .0,
+            "SESSDATA=abc; bili_jct=xyz"
+        );
+        let big = "x".repeat(MAX_HEADER + 10);
+        assert_eq!(
+            normalize(
+                platform,
+                &json!([
+                    {"name":"missing_value","domain":".bilibili.com"},
+                    {"name":"oversized","value":big,"domain":".bilibili.com"},
+                    {"name":"SESSDATA","value":"kept","domain":".bilibili.com"}
+                ])
+            )
+            .unwrap()
+            .0,
+            "SESSDATA=kept"
+        );
         assert!(normalize(platform, &json!("a=b\r\nX=bad")).is_err());
+    }
+
+    #[test]
+    fn update_recovers_from_corrupt_store() {
+        let dir = std::env::temp_dir().join(format!("syncstage-cookies-recover-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-cookies.bin");
+        fs::write(&path, b"corrupt-dpapi-bytes").unwrap();
+        update(&path, |store| {
+            store.insert(
+                "bilibili".into(),
+                Entry {
+                    cookie: "SESSDATA=ok".into(),
+                    updated_at: now_ms(),
+                    expires: BTreeMap::new(),
+                },
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            read(&path).unwrap()["bilibili"].cookie,
+            "SESSDATA=ok"
+        );
+        // Transient/real IO errors (e.g. reading a directory) must propagate instead of wiping state.
+        assert!(update(&dir, |_| {}).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 }

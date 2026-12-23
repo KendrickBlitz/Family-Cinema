@@ -30,9 +30,9 @@ pub(super) async fn resolve(
     );
     let referer = format!("{}/{room}", platform.origin());
     match platform.key() {
-        "huya" => huya(client, room, &referer, cookie).await,
-        "douyu" => douyu(client, room, &referer, cookie).await,
-        "douyin" => douyin(client, room, &referer, cookie).await,
+        "huya" => huya(client, &room, &referer, cookie).await,
+        "douyu" => douyu(client, &room, &referer, cookie).await,
+        "douyin" => douyin(client, &room, &referer, cookie).await,
         _ => unreachable!(),
     }
 }
@@ -168,10 +168,28 @@ fn huya_stream(html: &str) -> Option<Value> {
 }
 
 pub(crate) async fn huya_page(client: &Client, referer: &str, cookie: &str) -> Result<String> {
-    Ok(String::from_utf8_lossy(
-        &bytes(headers(client.get(referer), referer, cookie).send().await?).await?,
-    )
-    .into_owned())
+    let mut url = http_url(referer)?;
+    for _ in 0..5 {
+        let response = headers(client.get(url.clone()), referer, cookie)
+            .send()
+            .await?;
+        if !response.status().is_redirection() {
+            return Ok(String::from_utf8_lossy(&bytes(response).await?).into_owned());
+        }
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .context("Missing Huya redirect")?;
+        url = http_url(url.join(location.to_str()?)?.as_str())?;
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        ensure!(
+            (host == "huya.com" || host.ends_with(".huya.com"))
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Unexpected Huya room redirect"
+        );
+    }
+    anyhow::bail!("Too many Huya room redirects")
 }
 
 pub(crate) fn huya_channel(html: &str) -> Option<u64> {
@@ -579,22 +597,30 @@ async fn douyu(client: &Client, room: &str, referer: &str, cookie: &str) -> Resu
                 str::to_owned,
             );
         let line = nonempty(&data["rtmp_cdn"]).unwrap_or("CDN");
-        let joined = format!(
-            "{}/{}",
-            string(&data["rtmp_url"]).trim_end_matches('/'),
-            string(&data["rtmp_live"]).trim_start_matches('/')
-        );
-        for url in [
-            joined.as_str(),
-            string(&data["flv_url"]),
-            string(&data["hls_url"]),
-            string(&data["stream_url"]),
+        let joined = match (nonempty(&data["rtmp_url"]), nonempty(&data["rtmp_live"])) {
+            (Some(base), Some(live)) => Some(format!(
+                "{}/{}",
+                base.trim_end_matches('/'),
+                live.trim_start_matches('/')
+            )),
+            _ => None,
+        };
+        for (url, fallback) in [
+            (joined.as_deref().unwrap_or(""), "flv"),
+            (string(&data["flv_url"]), "flv"),
+            (string(&data["hls_url"]), "hls"),
+            (string(&data["stream_url"]), "flv"),
         ] {
-            let protocol = detect_proto(url, "");
+            let detected = detect_proto(url, "");
+            let protocol = if detected == "other" {
+                fallback
+            } else {
+                detected
+            };
             add_option(
                 &mut result,
                 url,
-                if protocol == "other" { "flv" } else { protocol },
+                protocol,
                 line,
                 &quality,
                 variant.and_then(|variant| number(&variant["bit"])),
@@ -634,6 +660,7 @@ fn douyin_page_data(html: &str) -> Option<Value> {
     {
         return Some(data.clone());
     }
+    let mut flight = String::new();
     for (offset, marker) in html.match_indices("self.__pace_f.push(") {
         let Some(packet) = value_prefix(&html[offset + marker.len()..]) else {
             continue;
@@ -641,6 +668,7 @@ fn douyin_page_data(html: &str) -> Option<Value> {
         let Some(chunk) = packet.get(1).and_then(Value::as_str) else {
             continue;
         };
+        flight.push_str(chunk);
         let payload = chunk.split_once(':').map_or(chunk, |(_, data)| data);
         if let Some(parsed) = value_prefix(payload)
             && let Some(data) = stream_room(&parsed, 24)
@@ -648,7 +676,21 @@ fn douyin_page_data(html: &str) -> Option<Value> {
             return Some(data.clone());
         }
     }
-    None
+    for line in flight.lines() {
+        let payload = line.split_once(':').map_or(line, |(_, data)| data);
+        if let Some(parsed) = value_prefix(payload)
+            && let Some(data) = stream_room(&parsed, 24)
+        {
+            return Some(data.clone());
+        }
+    }
+    flight.match_indices("\"room\"").find_map(|(offset, key)| {
+        let value = flight[offset + key.len()..]
+            .trim_start()
+            .strip_prefix(':')?;
+        let parsed = value_prefix(value)?;
+        stream_room(&parsed, 24).cloned()
+    })
 }
 
 async fn douyin(client: &Client, room: &str, referer: &str, cookie: &str) -> Result<Value> {
@@ -786,5 +828,15 @@ mod tests {
     fn parses_percent_encoded_douyin_room() {
         let html = r#"<script id="RENDER_DATA">%7B%22room%22%3A%7B%22id_str%22%3A%2242%22%2C%22stream_url%22%3A%7B%7D%7D%7D</script>"#;
         assert_eq!(douyin_page_data(html).unwrap()["id_str"], "42");
+    }
+
+    #[test]
+    fn parses_chunked_douyin_pace_f_room() {
+        let first = json!([1, "1:{\"room\":{\"id_str\":\"99\","]);
+        let second = json!([1, "\"stream_url\":{}}}"]);
+        let html = format!(
+            "<script>self.__pace_f.push({first})</script><script>self.__pace_f.push({second})</script>"
+        );
+        assert_eq!(douyin_page_data(&html).unwrap()["id_str"], "99");
     }
 }

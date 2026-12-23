@@ -20,7 +20,9 @@ struct Encoder {
     void* session = nullptr;
     NV_ENC_OUTPUT_PTR output = nullptr;
     NV_ENC_REGISTERED_PTR registered = nullptr;
-    uint32_t w, h, index = 0;
+    NV_ENC_CONFIG enc_config{};
+    NV_ENC_INITIALIZE_PARAMS init_params{};
+    uint32_t w, h, bitrate = 0, index = 0;
 
     ~Encoder() {
         if (registered) api.nvEncUnregisterResource(session, registered);
@@ -99,6 +101,10 @@ struct Encoder {
         init.enablePTD = 1;
         init.encodeConfig = &config;
         NV_CHECK(api.nvEncInitializeEncoder(session, &init));
+        enc_config = config;
+        init_params = init;
+        init_params.encodeConfig = nullptr;
+        this->bitrate = bitrate;
         NV_ENC_CREATE_BITSTREAM_BUFFER buf{};
         buf.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         NV_CHECK(api.nvEncCreateBitstreamBuffer(session, &buf));
@@ -114,6 +120,28 @@ struct Encoder {
         NV_CHECK(api.nvEncRegisterResource(session, &reg));
         registered = reg.registeredResource;
         return 0;
+    }
+    int set_bitrate(uint32_t next_bps) {
+        if (!session || !next_bps) return -1;
+        if (next_bps == bitrate) return 0;
+        if (!api.nvEncReconfigureEncoder) return int(NV_ENC_ERR_UNSUPPORTED_PARAM);
+        NV_ENC_CONFIG cfg = enc_config;
+        cfg.version = NV_ENC_CONFIG_VER;
+        cfg.rcParams.averageBitRate = cfg.rcParams.maxBitRate = next_bps;
+        NV_ENC_INITIALIZE_PARAMS init = init_params;
+        init.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        init.encodeConfig = &cfg;
+        NV_ENC_RECONFIGURE_PARAMS reinit{};
+        reinit.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        reinit.reInitEncodeParams = init;
+        reinit.resetEncoder = 0;
+        reinit.forceIDR = 0;
+        const auto rc = api.nvEncReconfigureEncoder(session, &reinit);
+        if (rc == NV_ENC_SUCCESS) {
+            enc_config = cfg;
+            bitrate = next_bps;
+        }
+        return int(rc);
     }
     // The caller may update the same texture again only after lock/unmap.
     int encode(uint8_t* bytes, uint32_t capacity, uint32_t* length, bool force=false, uint32_t* key=nullptr) {
@@ -171,5 +199,8 @@ extern "C" void* syncstage_pq_open(ID3D11Device* d, ID3D11Texture2D* t,
 }
 extern "C" int syncstage_pq_encode(void* ptr, uint8_t* data, uint32_t cap, uint32_t* n, uint32_t force, uint32_t* key) {
     return static_cast<Encoder*>(ptr)->encode(data,cap,n,force!=0,key);
+}
+extern "C" int syncstage_pq_bitrate(void* ptr, uint32_t rate) {
+    return static_cast<Encoder*>(ptr)->set_bitrate(rate);
 }
 extern "C" void syncstage_pq_close(void* ptr) {delete static_cast<Encoder*>(ptr);}

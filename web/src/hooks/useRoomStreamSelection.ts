@@ -12,6 +12,14 @@ import {
 export type ResolvedStreams = Partial<Record<StreamSlot, ResolvedStreamResult>>;
 type StreamPatch = (current: EncryptedMediaClearPayload) => EncryptedMediaClearPayload | null;
 
+export function sameStreamMedia(a: RoomStateSnapshot, b: RoomStateSnapshot) {
+  return a.streamUrl === b.streamUrl &&
+    (a.primaryAudioUrl || '') === (b.primaryAudioUrl || '') &&
+    a.streamTitle === b.streamTitle &&
+    a.referer === b.referer &&
+    JSON.stringify(a.secondaryStream ?? null) === JSON.stringify(b.secondaryStream ?? null);
+}
+
 export function useRoomStreamSelection({ socket, roomState, host, passphrase, sessionId, notify }: {
   socket: Socket | null;
   roomState: RoomStateSnapshot | null;
@@ -180,8 +188,9 @@ export function useRoomStreamSelection({ socket, roomState, host, passphrase, se
     const snapshot = latest.current.roomState;
     if (snapshot?.sourceMode !== 'direct_stream' || !snapshot.streamUrl || snapshot.streamUrl === stoppedUrl.current) return;
     const prior = pending.current;
-    const waitingForEcho = prior && (prior.snapshot === snapshot ||
-      (prior.envelope && prior.snapshot.encryptedMediaEnvelope === snapshot.encryptedMediaEnvelope));
+    const waitingForEcho = prior && (prior.envelope
+      ? prior.snapshot.encryptedMediaEnvelope === snapshot.encryptedMediaEnvelope
+      : sameStreamMedia(prior.snapshot, snapshot));
     const clear = update(waitingForEcho ? prior.clear : {
       streamUrl: snapshot.streamUrl, primaryAudioUrl: snapshot.primaryAudioUrl,
       streamTitle: snapshot.streamTitle, referer: snapshot.referer,

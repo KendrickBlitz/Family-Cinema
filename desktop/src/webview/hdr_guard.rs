@@ -145,7 +145,7 @@ fn target(name: Option<&[u16; 32]>, key: Option<&str>) -> Option<Target> {
                 size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
             };
             if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                return None;
+                continue;
             }
             if name.is_some_and(|s| *s != src.viewGdiDeviceName) {
                 continue;
@@ -315,11 +315,20 @@ impl Lease {
         unsafe {
             let _ = SetEvent(*self.stop);
         }
-        self.child
-            .wait()
-            .ok()
-            .and_then(|s| s.code())
-            .is_some_and(|code| matches!(code, 0 | MANUAL | EXTERNAL))
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return status
+                        .code()
+                        .is_some_and(|code| matches!(code, 0 | MANUAL | EXTERNAL));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => return false,
+            }
+        }
     }
     fn start(hwnd: usize, t: &Target) -> Result<Result<Self, i32>> {
         let nonce = uuid::Uuid::new_v4().to_string();

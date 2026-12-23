@@ -52,3 +52,12 @@ test('a kick, expired session and server close have distinct reasons',t=>{
   observeRoomExit(socket,true,msg=>events.push(msg))();
   socket.emit('room:closed');assert.equal(events.length,2);
 });
+test('malformed null or missing members room:state payloads do not throw',t=>{
+  const {socket,events}=setup(t);
+  assert.doesNotThrow(()=>{
+    socket.emit('room:state',null);
+    socket.emit('room:state',undefined);
+    socket.emit('room:state',{});
+  });
+  assert.deepEqual(events,[]);
+});

@@ -81,6 +81,7 @@ export function createDefaultAvatar(nickname: string): FanAvatar {
 export class TheaterRoomStore {
   private graceMs: number;
   private deployMode: string;
+  private publicMode: boolean;
   private e2eeRequired: boolean;
   private homeUploadLimitMbps: number;
 
@@ -94,6 +95,7 @@ export class TheaterRoomStore {
     | 'serverNow'
     | 'members'
     | 'deployMode'
+    | 'publicMode'
     | 'e2eeRequired'
     | 'homeUploadLimitMbps'
     | 'wanEgressMbps'
@@ -126,12 +128,14 @@ export class TheaterRoomStore {
     opts: {
       reconnectGraceSec?: number;
       deployMode?: string;
+      publicMode?: boolean;
       e2eeRequired?: boolean;
       homeUploadLimitMbps?: number;
     } = {}
   ) {
     this.graceMs = (opts.reconnectGraceSec ?? 60) * 1000;
     this.deployMode = opts.deployMode || 'home_hybrid';
+    this.publicMode = Boolean(opts.publicMode);
     this.e2eeRequired = opts.e2eeRequired ?? this.deployMode === 'cloud';
     this.homeUploadLimitMbps = opts.homeUploadLimitMbps ?? 30;
   }
@@ -372,7 +376,7 @@ export class TheaterRoomStore {
       if (s.userId === userId) {
         s.canScreenShare = s.role === 'host' ? true : canScreenShare;
         if (!s.canScreenShare && this.state.screenSharerIdentity === userId) {
-          this.state.sourceMode = 'direct_stream';
+          this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
           this.state.screenSharerIdentity = null;
           this.state.screenSharerName = null;
         }
@@ -586,6 +590,7 @@ export class TheaterRoomStore {
     return {
       ...this.state,
       deployMode: this.deployMode,
+      publicMode: this.publicMode,
       e2eeRequired: this.e2eeRequired,
       homeUploadLimitMbps: this.homeUploadLimitMbps,
       wanEgressMbps: egressStats.wanEgressMbps,

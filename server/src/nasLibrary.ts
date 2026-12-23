@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import { Transform } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { NasWanProfile } from './types.js';
@@ -52,7 +53,7 @@ export function isLanAddress(rawIp?: string): boolean {
   if (!rawIp) return false;
   const first = rawIp.split(',')[0].trim().replace(/^::ffff:/, '');
   if (first === '127.0.0.1' || first === '::1' || first === 'localhost') return true;
-  if (first.startsWith('fe80:') || first.startsWith('fc') || first.startsWith('fd')) return true;
+  if (first.includes(':') && (first.startsWith('fe80:') || first.startsWith('fc') || first.startsWith('fd'))) return true;
 
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(first);
   if (!m) return false;
@@ -65,6 +66,16 @@ export function isLanAddress(rawIp?: string): boolean {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 169 && b === 254)
   );
+}
+
+/**
+ * Only trust the first X-Forwarded-For hop when the immediate TCP peer is a LAN/loopback proxy.
+ */
+export function resolveSocketIp(address: string | undefined, xffHeader: unknown): string {
+  const peer = (address || '').trim();
+  const xff = typeof xffHeader === 'string' ? xffHeader.split(',')[0]?.trim() : '';
+  if (xff && isLanAddress(peer) && isIP(xff)) return xff;
+  return peer;
 }
 
 /**
@@ -297,22 +308,53 @@ export class NasLibraryManager {
     const fullPath = this.resolveSafe(meta.relPath);
     const stat = await fsp.stat(fullPath);
 
-    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出
+    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出（选非默认音轨时必须走 FFmpeg 映射）
     const canDirectRange =
       !meta.needsAudioRemux &&
+      meta.audioStreamOrdinal === 0 &&
       params.startSec <= 0.5 &&
       (params.isLanClient || params.wanProfile === 'original');
 
     if (canDirectRange) {
       const range = params.req.headers.range;
       const total = stat.size;
+      if (total <= 0) {
+        if (range) {
+          params.reply.header('Content-Range', 'bytes */0');
+          return params.reply.code(416).send();
+        }
+        params.reply.code(200);
+        params.reply.header('Accept-Ranges', 'bytes');
+        params.reply.header('Content-Length', 0);
+        params.reply.header('Access-Control-Allow-Origin', '*');
+        params.reply.type(fullPath.endsWith('.webm') ? 'video/webm' : 'video/mp4');
+        return params.reply.send();
+      }
       let start = 0;
       let end = total - 1;
 
       if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        start = parseInt(parts[0], 10) || 0;
-        end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+        if (!m || (!m[1] && !m[2])) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
+        if (!m[1]) {
+          const suffix = parseInt(m[2], 10);
+          if (!Number.isFinite(suffix) || suffix <= 0) {
+            params.reply.header('Content-Range', `bytes */${total}`);
+            return params.reply.code(416).send();
+          }
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = parseInt(m[1], 10);
+          end = m[2] ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
         params.reply.code(206);
         params.reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
       } else {
@@ -422,7 +464,7 @@ export class NasLibraryManager {
   /**
    * 实时将外挂 .srt/.ass 或 .mkv 内封字幕转换为浏览器原生 WebVTT 字幕轨
    */
-  async streamSubtitle(reply: FastifyReply, ticket: string) {
+  async streamSubtitle(req: FastifyRequest, reply: FastifyReply, ticket: string) {
     const meta = this.getTicket(ticket);
     if (!meta) return reply.code(404).send('Not found');
 
@@ -446,6 +488,11 @@ export class NasLibraryManager {
     const ff = spawn('ffmpeg', ['-loglevel', 'error', '-i', inputPath, '-map', '0:s:0', '-f', 'webvtt', 'pipe:1'], {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
+    const onClose = () => {
+      if (!ff.killed) ff.kill('SIGKILL');
+    };
+    req.raw.on('close', onClose);
+    ff.on('exit', () => req.raw.off('close', onClose));
     return reply.send(ff.stdout);
   }
 }

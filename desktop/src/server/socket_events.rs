@@ -506,7 +506,9 @@ async fn sync_live(app: &App, session: &Session) {
         let mut room = app.room.lock().unwrap();
         let state = &room.state;
         state.source_mode != "webrtc_screenshare"
-            && (state.source_mode != "direct_stream" || !state.stream_url.is_empty())
+            && (state.source_mode != "direct_stream"
+                || !state.stream_url.is_empty()
+                || state.encrypted_media_envelope.is_some())
             && room.cooldown(
                 &session.user.user_id,
                 Cooldown::Sync,
@@ -585,8 +587,16 @@ async fn chat(app: &App, user: &User, p: &Value) {
 
 async fn voice(app: &App, session: &Session, p: &Value) {
     let encrypted = str_value(&p["encryptedAudioB64"]);
-    let b64 = nonempty(&p["encryptedAudioB64"], str_value(&p["plainAudioB64"]));
-    if (app.e2ee && encrypted.is_empty()) || b64.is_empty() || b64.encode_utf16().count() > 380_000
+    let plain = if app.e2ee {
+        ""
+    } else {
+        str_value(&p["plainAudioB64"])
+    };
+    let b64 = if !encrypted.is_empty() { encrypted } else { plain };
+    if (app.e2ee && encrypted.is_empty())
+        || b64.is_empty()
+        || encrypted.encode_utf16().count() > 380_000
+        || plain.encode_utf16().count() > 380_000
     {
         return;
     }
@@ -597,10 +607,8 @@ async fn voice(app: &App, session: &Session, p: &Value) {
     if !encrypted.is_empty() {
         clip["encryptedAudioB64"] = json!(encrypted);
     }
-    if !app.e2ee
-        && let Some(plain) = p.get("plainAudioB64")
-    {
-        clip["plainAudioB64"] = plain.clone();
+    if !plain.is_empty() {
+        clip["plainAudioB64"] = json!(plain);
     }
     app.emit("theater:voice_clip", &clip).await;
 }

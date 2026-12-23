@@ -32,7 +32,7 @@ export function observeRoomExit(socket: Socket, viewer: boolean, exit: (message:
     missingHost = !members.some(m => m.role === 'host');
     recover();
   };
-  const state = (snap: {members: {role: string}[]}) => roster(snap.members);
+  const state = (snap?: {members?: {role: string}[]}) => roster(snap?.members ?? []);
   const closed = () => finish(HOST_ENDED);
   const kicked = (data?: {reason?:string}) => finish(data?.reason || '你已被房主移出放映厅。');
   const lost = (reason: string) => {

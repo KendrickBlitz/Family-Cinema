@@ -41,15 +41,25 @@ interface User {email:string|null; recovery:string|null; id:string; handle:strin
 interface Auth extends User {trusted:number;  sid:string; expires:number; }
 class Limits {
   private hits=new Map<string,{reset:number,count:number}>();
+  private readonly cap=4096;
   take(key:string,max:number,period=60_000) {
     const now=Date.now();
     let entry=this.hits.get(key);
     if(!entry||entry.reset<=now){
-      if(this.hits.size>=4096){
+      if(entry)this.hits.delete(key);
+      if(this.hits.size>=this.cap){
         for(const [k,v] of this.hits)if(v.reset<=now)this.hits.delete(k);
-        check(this.hits.size<4096,'请求繁忙，稍后再试',429);
+        while(this.hits.size>=this.cap){
+          const oldest=this.hits.keys().next().value;
+          if(oldest===undefined)break;
+          this.hits.delete(oldest);
+        }
       }
       entry={reset:now+period,count:0};
+      this.hits.set(key,entry);
+    }else{
+      // Refresh insertion order (LRU) so active limits stay enforced during floods of distinct keys.
+      this.hits.delete(key);
       this.hits.set(key,entry);
     }
     check(++entry.count<=max,'操作过于频繁，请稍后重试',429);
@@ -279,7 +289,7 @@ class Accounts {
     if(this.keys&&this.mail){
       if(op==='keyBegin'){
         this.limits.take('key:'+ip,16);
-        if(p.purpose==='keyLogin')return this.keys.begin(p);
+        if(p.purpose==='keyLogin')return this.keys.begin(p,undefined,ip);
         const user=this.authorize(token);
         check(user.email&&protectedActions.includes(String(p.purpose)),'请先绑定邮箱');
         this.limits.take('keyOwner:'+user.id,10);

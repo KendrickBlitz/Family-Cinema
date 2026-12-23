@@ -23,6 +23,10 @@ fn snapshot(gpu: &gpu::Device, surface: &ID3D11Texture2D) -> Result<ID3D11Textur
     unsafe { gpu.context.CopyResource(&owned, surface) };
     Ok(owned)
 }
+fn record_submitted(submitted: &mut HashMap<i64, Instant>, time: i64, now: Instant) {
+    submitted.retain(|_, ts| now.duration_since(*ts) <= Duration::from_secs(2));
+    submitted.insert(time, now);
+}
 struct Capture<'a> {
     sink: &'a mut Sink,
     codec: GUID,
@@ -35,6 +39,7 @@ struct Capture<'a> {
     pq_requested: Arc<AtomicBool>,
     pq: Option<(pq::Sender, f32)>,
     pq_failed: bool,
+    pq_seen_requested: bool,
     active: Option<switch_encoder::Worker>,
     pending: Option<(switch_encoder::Worker, Instant)>,
     guard: gpu_guard::Guard,
@@ -83,6 +88,7 @@ pub(super) fn run(
         pq_requested,
         pq: None,
         pq_failed: false,
+        pq_seen_requested: false,
         active: None,
         pending: None,
         guard: Default::default(),
@@ -122,7 +128,8 @@ impl VideoSink for Capture<'_> {
         start: Instant,
         white: f32,
     ) -> Result<bool> {
-        if !self.pq_requested.load(Ordering::Acquire)
+        let requested = self.sync_pq_request();
+        if !requested
             || self.pq_failed
             || self.low_uplink
             || self.switch.load(Ordering::Acquire) != 0
@@ -136,8 +143,21 @@ impl VideoSink for Capture<'_> {
             desc.Height,
             D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
         );
+        if fitted.width < 128 || fitted.height < 128 {
+            self.pq = None;
+            return Ok(false);
+        }
+        let next = self.target.load(Ordering::Acquire);
+        let desired = if next != 0 && !self.rejected {
+            next
+        } else {
+            self.bitrate
+        };
         let submitted = Instant::now();
         let time = (start.elapsed().as_nanos() / 100) as i64;
+        let mut reopened = false;
+        let mut new_rate = None;
+        let mut rate_rejected = false;
         let result = (|| -> Result<_> {
             if self.pq.as_ref().is_none_or(|(p, _)| {
                 p.device != gpu.device
@@ -149,12 +169,20 @@ impl VideoSink for Capture<'_> {
                     gpu,
                     desc,
                     fitted,
-                    self.bitrate,
+                    desired,
                     self.codec == MFVideoFormat_HEVC,
                 )?;
                 self.pq = Some((enc, white));
+                reopened = true;
             }
             let (p, w) = self.pq.as_mut().unwrap();
+            if !reopened && next != 0 && next != p.bitrate && !self.rejected {
+                if p.set_bitrate(next).is_ok() {
+                    new_rate = Some(next);
+                } else {
+                    rate_rejected = true;
+                }
+            }
             *w = white;
             p.submit(gpu, tex, self.keyframe.swap(false, Ordering::AcqRel), time)
         })();
@@ -164,6 +192,14 @@ impl VideoSink for Capture<'_> {
             self.keyframe.store(true, Ordering::Release);
             return Ok(false);
         };
+        if reopened {
+            self.bitrate = desired;
+            self.rejected = false;
+        } else if let Some(rate) = new_rate {
+            self.bitrate = rate;
+        } else if rate_rejected {
+            self.rejected = true;
+        }
         self.encoder = None;
         self.last_surface = None;
         self.base_size = (0, 0);
@@ -173,6 +209,22 @@ impl VideoSink for Capture<'_> {
         self.submitted.insert(time, submitted);
         self.publish(vec![frame])?;
         Ok(true)
+    }
+    fn reset_device(&mut self) {
+        self.encoder = None;
+        self.active = None;
+        self.pending = None;
+        self.resizing = None;
+        self.pq = None;
+        self.pq_failed = false;
+        self.last_surface = None;
+        self.pending_surface = false;
+        self.deferred = None;
+        self.base_size = (0, 0);
+        self.submitted.clear();
+        self.output_size = (0, 0);
+        self.rejected = false;
+        self.keyframe.store(true, Ordering::Release);
     }
     fn pacing(&self, mut config: Video) -> Video {
         if self.guard.cap > 0 {
@@ -237,6 +289,7 @@ impl VideoSink for Capture<'_> {
         rotation: D3D11_VIDEO_PROCESSOR_ROTATION,
         start: Instant,
     ) -> Result<()> {
+        let _ = self.sync_pq_request();
         if self.pq.take().is_some() {
             self.keyframe.store(true, Ordering::Release);
         }
@@ -298,6 +351,7 @@ impl VideoSink for Capture<'_> {
                     open(None)?
                 });
             }
+            self.rejected = false;
             self.submitted.clear();
             self.output_size = out_size;
             self.keyframe.store(true, Ordering::Release);
@@ -357,9 +411,10 @@ impl VideoSink for Capture<'_> {
                                 self.active = Some(r.worker);
                                 self.last_surface = Some(surface);
                                 self.bitrate = ticket.bps;
+                                self.rejected = false;
                                 self.pending_surface = false;
-                                self.submitted.insert(pts, sent);
                                 c.changed(t, false);
+                                record_submitted(&mut self.submitted, pts, sent);
                                 return self.publish(vec![ticket.frame]);
                             }
                             c.changed(t, true);
@@ -398,6 +453,14 @@ impl VideoSink for Capture<'_> {
 }
 
 impl Capture<'_> {
+    fn sync_pq_request(&mut self) -> bool {
+        let requested = self.pq_requested.load(Ordering::Acquire);
+        if requested && !self.pq_seen_requested {
+            self.pq_failed = false;
+        }
+        self.pq_seen_requested = requested;
+        requested
+    }
     fn prepare_switch(&mut self) {
         let target = self.switch.load(Ordering::Acquire);
         if let Some(next) = switch_encoder::format(target) {
@@ -468,10 +531,15 @@ impl Capture<'_> {
                         // the budget, use the same surface on the old transform.
                         if matches!(ready, Ok(true)) {
                             let sent = Instant::now();
+                            let device = unsafe { surface.GetDevice() }.ok();
                             if let Ok(ticket) = worker.frame(surface.clone(), time, true, bps, true)
                             {
                                 self.codec = worker.codec;
                                 self.active = Some(worker);
+                                self.rejected = false;
+                                if let Some(device) = device {
+                                    self.guard.attach(&device);
+                                }
                                 boundary = Some((ticket, sent));
                             }
                         }
@@ -516,7 +584,7 @@ impl Capture<'_> {
                 sent,
             )
         };
-        self.submitted.insert(time, sent);
+        record_submitted(&mut self.submitted, time, sent);
         self.pending_surface = false;
         self.bitrate = ticket.bps;
         self.rejected |= ticket.rejected;
@@ -558,12 +626,10 @@ impl Capture<'_> {
                     }
                 }
                 if self.keyframe.swap(false, Ordering::AcqRel) {
-                    encoder
-                        .request_keyframe()
-                        .context("Request encoder keyframe")?;
+                    let _ = encoder.request_keyframe();
                 }
                 let time = (start.elapsed().as_nanos() / 100) as i64;
-                self.submitted.insert(time, Instant::now());
+                record_submitted(&mut self.submitted, time, Instant::now());
                 encoder
                     .submit(self.last_surface.as_ref().unwrap().clone(), time)
                     .context("Submit NV12 surface")?;
@@ -582,16 +648,16 @@ impl Capture<'_> {
             let submitted = self
                 .submitted
                 .remove(&frame.time_100ns)
-                .context("Unknown MFT output timestamp")?;
+                .unwrap_or_else(Instant::now);
             self.total_ms += submitted.elapsed().as_secs_f64() * 1000.;
             self.count += 1;
             self.frame_id = self.frame_id.wrapping_add(1);
             let length = frame.annex_b.len();
+            if length > MAX_FRAME {
+                self.keyframe.store(true, Ordering::Release);
+                continue;
+            }
             self.bytes += length as u64;
-            ensure!(
-                length <= MAX_FRAME,
-                "Encoded access unit exceeds shared slot"
-            );
             let mut ring = self.sink.ring.lock().unwrap();
             if let Some(slot) = ring.occupied.iter().position(|used| !*used) {
                 ring.occupied[slot] = true;

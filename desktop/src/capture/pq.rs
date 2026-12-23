@@ -20,6 +20,7 @@ unsafe extern "C" {
         force: u32,
         key: *mut u32,
     ) -> i32;
+    fn syncstage_pq_bitrate(enc: *mut c_void, rate: u32) -> i32;
     fn syncstage_pq_close(enc: *mut c_void);
 }
 pub struct Sender {
@@ -27,6 +28,7 @@ pub struct Sender {
     pub device: ID3D11Device,
     pub size: (u32, u32),
     pub output: (u32, u32),
+    pub bitrate: u32,
     pub input: ID3D11Texture2D,
     _p010: ID3D11Texture2D,
     source: ID3D11ShaderResourceView,
@@ -143,6 +145,7 @@ impl Sender {
                 device,
                 size,
                 output: (w, h),
+                bitrate: bps,
                 input,
                 _p010: p010,
                 source,
@@ -153,6 +156,16 @@ impl Sender {
                 first: true,
             })
         }
+    }
+    pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        ensure!((100_000..=100_000_000).contains(&bps), "Invalid PQ bitrate");
+        if bps == self.bitrate {
+            return Ok(());
+        }
+        let rc = unsafe { syncstage_pq_bitrate(self.enc, bps) };
+        ensure!(rc == 0, "P010 bitrate reconfigure failed {rc}");
+        self.bitrate = bps;
+        Ok(())
     }
     pub fn submit(
         &mut self,

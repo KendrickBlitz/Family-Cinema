@@ -36,12 +36,16 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
   }, [graph]);
 
   useEffect(() => {
+    if (!playback.current) return;
+    void setVoiceOutput(playback.current, settings.output);
+  }, [settings.output]);
+
+  useEffect(() => {
     if (!microphone || !testing || !graph || sharing || !playback.current) return;
     const player = playback.current;
     const abort = new AbortController();
     let urls: typeof clips;
     void (async () => {
-      await setVoiceOutput(player, settings.output);
       const recording = await graph.recordPreview(abort.signal, () => setMessage('现在说话，3 秒后可以对比回听'));
       if (abort.signal.aborted) return;
       urls = { before: URL.createObjectURL(recording.before), after: URL.createObjectURL(recording.after) };
@@ -62,7 +66,7 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
       }
       setClips(undefined);
     };
-  }, [microphone, graph, settings.output, sharing, testing]);
+  }, [microphone, graph, sharing, testing]);
 
   const playClip = (clip: 'before' | 'after') => {
     const player = playback.current;

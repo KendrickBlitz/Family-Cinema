@@ -169,9 +169,34 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
   const [recordingClip, setRecordingClip] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const clipStreamRef = useRef<MediaStream | null>(null);
   const clipChunksRef = useRef<BlobPart[]>([]);
   const clipTimerRef = useRef<number | null>(null);
+  const clipPressActiveRef = useRef(false);
+  const clipStartingRef = useRef(false);
+  const mountedRef = useRef(true);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clipPressActiveRef.current = false;
+      if (clipTimerRef.current) {
+        window.clearTimeout(clipTimerRef.current);
+        clipTimerRef.current = null;
+      }
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        try { recorder.stop(); } catch {}
+      }
+      clipStreamRef.current?.getTracks().forEach((t) => t.stop());
+      clipStreamRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab === 'chat') {
@@ -184,19 +209,24 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     e.preventDefault();
     const trimmed = chatText.trim();
     if (!trimmed || !socket) return;
-    setChatText('');
 
     if (e2eePassphrase) {
-      const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
-        text: trimmed,
-        color: danmakuColor,
-      });
-      socket.emit('chat:send', {
-        text: '',
-        danmaku: sendAsDanmaku,
-        encryptedChatEnvelope,
-      });
+      try {
+        const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
+          text: trimmed,
+          color: danmakuColor,
+        });
+        socket.emit('chat:send', {
+          text: '',
+          danmaku: sendAsDanmaku,
+          encryptedChatEnvelope,
+        });
+        setChatText((cur) => (cur.trim() === trimmed ? '' : cur));
+      } catch {
+        showSfxNotice('err', '消息加密失败，请重试');
+      }
     } else {
+      setChatText('');
       socket.emit('chat:send', {
         text: trimmed,
         danmaku: sendAsDanmaku,
@@ -312,31 +342,51 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   // 5 秒座位语音喊话（零磁盘落盘！本地直接 AES-256-GCM 加密后通过内存广播）
-  const startVoiceClipRecord = async () => {
+  const startVoiceClipRecord = async (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || clipPressActiveRef.current || clipStartingRef.current || mediaRecorderRef.current?.state === 'recording') {
+      return;
+    }
+    clipPressActiveRef.current = true;
+    clipStartingRef.current = true;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!clipPressActiveRef.current || !mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      clipStreamRef.current = stream;
+      const activeStream = stream;
+      const recorder = new MediaRecorder(activeStream, { audioBitsPerSecond: 32000 });
       clipChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) clipChunksRef.current.push(ev.data);
       };
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
-        if (blob.size < 200 || !socket) return;
-        const rawBuf = await blob.arrayBuffer();
+        activeStream.getTracks().forEach((t) => t.stop());
+        if (clipStreamRef.current === activeStream) clipStreamRef.current = null;
+        if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
+        if (!mountedRef.current) return;
+        try {
+          const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
+          if (blob.size < 200 || !socket) return;
+          const rawBuf = await blob.arrayBuffer();
 
-        if (e2eePassphrase) {
-          const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
-          socket.emit('theater:voice_clip_relay', {
-            encryptedAudioB64: arrayBufferToBase64(cipherBuf),
-            mimeType: 'audio/webm',
-          });
-        } else {
-          socket.emit('theater:voice_clip_relay', {
-            plainAudioB64: arrayBufferToBase64(rawBuf),
-            mimeType: 'audio/webm',
-          });
+          if (e2eePassphrase) {
+            const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
+            socket.emit('theater:voice_clip_relay', {
+              encryptedAudioB64: arrayBufferToBase64(cipherBuf),
+              mimeType: 'audio/webm',
+            });
+          } else {
+            socket.emit('theater:voice_clip_relay', {
+              plainAudioB64: arrayBufferToBase64(rawBuf),
+              mimeType: 'audio/webm',
+            });
+          }
+        } catch {
+          showSfxNotice('err', '语音喊话处理失败，请重试');
         }
       };
       mediaRecorderRef.current = recorder;
@@ -344,6 +394,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
       setRecordingClip(true);
       if (clipTimerRef.current) window.clearTimeout(clipTimerRef.current);
       clipTimerRef.current = window.setTimeout(() => {
+        clipPressActiveRef.current = false;
         if (mediaRecorderRef.current?.state === 'recording') {
           mediaRecorderRef.current.stop();
         }
@@ -351,11 +402,19 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
         clipTimerRef.current = null;
       }, 5000);
     } catch {
-      setRecordingClip(false);
+      clipPressActiveRef.current = false;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (clipStreamRef.current === stream) clipStreamRef.current = null;
+      }
+      if (mountedRef.current) setRecordingClip(false);
+    } finally {
+      clipStartingRef.current = false;
     }
   };
 
   const stopVoiceClipRecord = () => {
+    clipPressActiveRef.current = false;
     if (clipTimerRef.current) {
       window.clearTimeout(clipTimerRef.current);
       clipTimerRef.current = null;
@@ -555,13 +614,11 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
                 <button
                   type="button"
-                  onMouseDown={startVoiceClipRecord}
-                  onMouseUp={stopVoiceClipRecord}
-                  onMouseLeave={stopVoiceClipRecord}
-                  onTouchStart={startVoiceClipRecord}
-                  onTouchEnd={stopVoiceClipRecord}
-                  onTouchCancel={stopVoiceClipRecord}
-                  className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition ${
+                  onPointerDown={startVoiceClipRecord}
+                  onPointerUp={stopVoiceClipRecord}
+                  onPointerCancel={stopVoiceClipRecord}
+                  onLostPointerCapture={stopVoiceClipRecord}
+                  className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold touch-none transition ${
                     recordingClip
                       ? 'bg-rose-600 text-white animate-pulse'
                       : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'

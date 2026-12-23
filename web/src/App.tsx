@@ -409,6 +409,7 @@ export default function App() {
     screenAudioVolume: primaryVolume * entryAudioGain,
     spatialAudioEnabled,
     cinemaAudioEnabled,
+    hasMediaElements: Boolean(auth),
     autoDucking,
     levelMeterActive: showObsModal,
   });
@@ -530,6 +531,7 @@ export default function App() {
     setAuth(null);
     setRawRoomState(null);
     setMessages([]);
+    envelopeCacheRef.current = null;
   }, []);
 
   const syncPlayerRef = useRef(syncPlayer);
@@ -695,8 +697,10 @@ export default function App() {
           );
           const audio = new Audio(blobUrl);
           audio.volume = Math.min(1, sfxVolRef.current);
-          audio.onended = () => URL.revokeObjectURL(blobUrl);
-          audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+          const revoke = () => URL.revokeObjectURL(blobUrl);
+          audio.onended = revoke;
+          audio.onerror = revoke;
+          audio.play().catch(revoke);
         }
         showToast(`🎙️ [${ev.seatId ? `${ev.seatId}号座 ` : ''}${ev.badgeText}] 座位语音喊话`);
       } catch {}
@@ -800,7 +804,10 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isInputFocused() || e.repeat || document.querySelector('dialog[open]')) return;
+      if (isInputFocused() || e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
+          showObsModal || document.querySelector('dialog[open]')) return;
+      const { mode, key } = voiceRef.current.settings;
+      if (mode !== 'activity' && key === e.code) return;
       const shortcut = THEATER_REACTION_SHORTCUTS.find(({ key }) => key === e.key);
       if (shortcut) {
         if (roomState?.propsMuted && auth?.user.role !== 'host') {
@@ -817,7 +824,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [auth?.token, auth?.user.role, roomState?.propsMuted, showToast, socket, toggleFullscreen]);
+  }, [auth?.token, auth?.user.role, roomState?.propsMuted, showObsModal, showToast, socket, toggleFullscreen]);
 
   const handleLeaveRoom = () => {
     socket?.emit('room:leave_explicit');
@@ -838,7 +845,7 @@ export default function App() {
     [socket]
   );
 
-  const handleAdjustSecondaryOffset = async (nextOffset: number) => {
+  const handleAdjustSecondaryOffset = useCallback(async (nextOffset: number) => {
     if (!socket || !roomState?.secondaryStream) return;
     const offsetSec = Math.max(-90, Math.min(90, Number(nextOffset.toFixed(2))));
     if (!e2eePassphrase && !roomState.encryptedMediaEnvelope) {
@@ -848,7 +855,7 @@ export default function App() {
         ...clear, secondaryStream: { ...clear.secondaryStream, offsetSec },
       }, true);
     }
-  };
+  }, [socket, roomState?.secondaryStream, roomState?.encryptedMediaEnvelope, e2eePassphrase, roomStreams.patch]);
 
   const handleApplyCrop = async (pip: SecondaryPipConfig) => {
     if (!secondary) return;
@@ -896,7 +903,7 @@ export default function App() {
 
       // Stage 2: wait for coarse seek / DVR hold to settle, then run 15 FPS sub-100ms fine verification.
       setAutoAlignProgress(80);
-      const settleDeadline = performance.now() + 18_000;
+      const settleDeadline = performance.now() + (didCoarseSeek ? Math.max(20_000, Math.abs(result.deltaSec) * 1000 + 12_000) : 18_000);
       const minSettleMs = didCoarseSeek ? 1800 : 300;
       const stage2Start = performance.now();
       let settled = false;

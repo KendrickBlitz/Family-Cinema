@@ -31,6 +31,14 @@ test('countdown and count-up clocks delay the stream that is ahead (including 2-
   assert.equal(matchHudClocks(countdownPrimary, countupSecondary), null);
   assert.equal(matchHudClocks(['1:10', '1:08', '1:06'], ['1:45', '1:44', '1:42'])?.deltaSec, -35);
   assert.equal(matchHudClocks(['1:10', '1:09', '1:08'], ['2:41', '2:40', '2:39']), null);
+  // Round-boundary inversion guard works in both directions.
+  assert.equal(matchHudClocks(['1:45', '1:44', '1:43'], ['0:15', '0:14', '0:13']), null);
+  assert.equal(matchHudClocks(['0:15', '0:14', '0:13'], ['1:45', '1:44', '1:43']), null);
+  // Low-support tie does not discard a higher-support unanimous match.
+  assert.equal(
+    matchHudClocks(['1:10 4:00', '1:09 4:00', '1:08 3:59'], ['1:45 4:10', '1:44 4:09', '1:43 3:30'])?.deltaSec,
+    -35
+  );
 });
 
 function syntheticGrayFrame(seedStart) {

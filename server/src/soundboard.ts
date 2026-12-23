@@ -180,10 +180,17 @@ function findBuiltinAssetsDir(): string {
 export class SoundboardStore {
   private soundsDir: string;
   private metaPath: string;
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(dataDir: string) {
     this.soundsDir = path.join(dataDir, 'sounds');
     this.metaPath = path.join(dataDir, 'sounds.json');
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   async init() {
@@ -250,7 +257,11 @@ export class SoundboardStore {
       } catch {}
     }
 
-    await this.saveList([...builtinList, ...customOnly]);
+    await this.withLock(async () => {
+      const latest = await this.list();
+      const latestCustom = latest.filter((item) => !item.builtin);
+      await this.saveList([...builtinList, ...(latestCustom.length ? latestCustom : customOnly)]);
+    });
   }
 
   async list(): Promise<SoundItem[]> {
@@ -268,7 +279,14 @@ export class SoundboardStore {
   }
 
   private async saveList(items: SoundItem[]) {
-    await fs.writeFile(this.metaPath, JSON.stringify(items, null, 2), 'utf-8');
+    const tmp = `${this.metaPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(items, null, 2), 'utf-8');
+      await fs.rename(tmp, this.metaPath);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 
   async addUploadedAudio(params: {
@@ -303,24 +321,37 @@ export class SoundboardStore {
         uploadedByUserId: params.uploadedByUserId,
         createdAt: Date.now(),
       };
-      const items = await this.list();
-      items.push(item);
-      await this.saveList(items);
+      await this.withLock(async () => {
+        const items = await this.list();
+        items.push(item);
+        await this.saveList(items);
+      });
       return item;
     }
 
     const outFile = `${id}.mp3`;
     const outPath = path.join(this.soundsDir, outFile);
 
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i', params.tempFilePath,
-      '-vn',
-      '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
-      '-codec:a', 'libmp3lame',
-      '-b:a', '128k',
-      outPath,
-    ]);
+    try {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-loglevel', 'error',
+        '-protocol_whitelist', 'file',
+        '-t', '600',
+        '-i', params.tempFilePath,
+        '-vn',
+        '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-codec:a', 'libmp3lame',
+        '-b:a', '128k',
+        outPath,
+      ], {
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      await fs.unlink(outPath).catch(() => {});
+      throw err;
+    }
 
     await fs.unlink(params.tempFilePath).catch(() => {});
 
@@ -337,18 +368,23 @@ export class SoundboardStore {
       createdAt: Date.now(),
     };
 
-    const items = await this.list();
-    items.push(item);
-    await this.saveList(items);
+    await this.withLock(async () => {
+      const items = await this.list();
+      items.push(item);
+      await this.saveList(items);
+    });
     return item;
   }
 
   async remove(id: string): Promise<boolean> {
-    const items = await this.list();
-    const target = items.find((i) => i.id === id);
-    if (!target || target.builtin) return false;
-
-    await this.saveList(items.filter((i) => i.id !== id));
+    const target = await this.withLock(async () => {
+      const items = await this.list();
+      const found = items.find((i) => i.id === id);
+      if (!found || found.builtin) return undefined;
+      await this.saveList(items.filter((i) => i.id !== id));
+      return found;
+    });
+    if (!target) return false;
     await fs.unlink(path.join(this.soundsDir, path.basename(target.url))).catch(() => {});
     return true;
   }

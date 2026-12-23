@@ -322,7 +322,7 @@ export function matchHudClocks(primary: string[], secondary: string[]) {
   if (primary.length < 2 || primary.length !== secondary.length) return null;
   const pTracks = tickingClocks(primary.map(parseClockTokens));
   const sTracks = tickingClocks(secondary.map(parseClockTokens));
-  let best: { deltaSec: number; primarySec: number; secondarySec: number; support: number } | null = null;
+  let best: { deltaSec: number; primarySec: number; secondarySec: number; support: number; ambiguous: boolean } | null = null;
 
   for (const p of pTracks) {
     for (const s of sTracks) {
@@ -347,16 +347,19 @@ export function matchHudClocks(primary: string[], secondary: string[]) {
       if (deltas[deltas.length - 1] - deltas[0] > 2 || Math.abs(deltaSec) > 90) continue;
       const pFirst = p.points[0].sec;
       const sFirst = s.points[0].sec;
-      // Guard against CS2/Valorant round-boundary inversion.
-      if (p.direction === -1 && deltaSec > 65 && sFirst < 25 && pFirst > 85) continue;
+      // Guard against CS2/Valorant round-boundary inversion in both directions.
+      if (p.direction === -1 && Math.abs(deltaSec) > 65 && Math.min(pFirst, sFirst) < 25 && Math.max(pFirst, sFirst) > 85) continue;
       const support = p.points.length + s.points.length;
-      if (best && Math.abs(best.deltaSec - deltaSec) > 2 && best.support === support) return null;
       if (!best || support > best.support) {
-        best = { deltaSec, primarySec: pFirst, secondarySec: sFirst, support };
+        best = { deltaSec, primarySec: pFirst, secondarySec: sFirst, support, ambiguous: false };
+      } else if (best.support === support && Math.abs(best.deltaSec - deltaSec) > 2) {
+        best.ambiguous = true;
       }
     }
   }
-  return best ? { deltaSec: best.deltaSec, primarySec: best.primarySec, secondarySec: best.secondarySec } : null;
+  return best && !best.ambiguous
+    ? { deltaSec: best.deltaSec, primarySec: best.primarySec, secondarySec: best.secondarySec }
+    : null;
 }
 
 function sleep(ms: number, signal?: AbortSignal) {

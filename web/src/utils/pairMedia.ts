@@ -691,10 +691,10 @@ class PeerLink {
   private disposed = false;
   private offered = false;
   private ticks = 0;
-  private lastAudio = 0;
-  private lastPackets = 0;
   private lastVideo = 0;
+  private lastReceived = 0;
   private lastDecoded = 0;
+  private lastDropped = 0;
   private receivedHello = false;
   private enabled=false;
   repair=false;
@@ -1083,8 +1083,7 @@ class PeerLink {
     for (let i=0;i<3;i++) {
       if (!((this.mounted ^ mask) & (1<<i))) continue;
       this.out.receive(id,sources[i],mask & (1<<i) ? this.slots[i].receiver.track : null);
-      if (i===0) { this.lastPackets=0; this.lastAudio=performance.now(); }
-      if (i===1) { this.lastDecoded=0; this.lastVideo=performance.now(); }
+      if (i===1) { this.lastReceived=0; this.lastDecoded=0; this.lastDropped=0; this.lastVideo=performance.now(); }
     }
     this.mounted = mask;
   }
@@ -1110,31 +1109,39 @@ class PeerLink {
       performance.now()-s.timestamp<550 && (s.audioLevel || 0)>0.01);
     this.talking=Boolean(talking);
     this.callbacks.speaking();
-    // Check packet progress rather than volume: silence and push-to-talk are valid.
-    if ((this.mounted & 1) && this.ticks%4===1) {
-      void mic.receiver.getStats().then(stats=>{
-        if (this.slots[0]!==mic || !(this.mounted & 1)) return;
-        stats.forEach(r=>{
-          if (r.type==='inbound-rtp' && r.packetsReceived>this.lastPackets) {
-            this.lastPackets=r.packetsReceived;
-            this.lastAudio=performance.now();
-          }
-        });
-        if (performance.now()-this.lastAudio>7000) this.fallback();
-      }).catch(()=>{});
-    }
-    // Detect the case where ICE is still up but the video decoder never starts.
+    // Audio DTX/mute legitimately pauses RTP packets; rely on control heartbeat and ICE connection state.
+    if (this.pc?.connectionState==='failed') return this.fallback();
+    // Detect the case where ICE is still up and frames arrive (or drop) without decoding.
+    // Static screen content pauses both framesReceived and framesDecoded and must not tear down P2P.
     if ((this.mounted & 2) && !(this.ticks%2)) {
       const video = this.slots[1];
       void video.receiver.getStats().then(stats=>{
         if (this.slots[1]!==video || !(this.mounted & 2)) return;
+        let sawFrames = false;
+        let received = this.lastReceived;
+        let decoded = this.lastDecoded;
+        let dropped = this.lastDropped;
         stats.forEach(r=>{
-          if (r.type==='inbound-rtp' && r.framesDecoded>this.lastDecoded) {
-            this.lastDecoded=r.framesDecoded;
-            this.lastVideo=performance.now();
+          if (r.type==='inbound-rtp') {
+            sawFrames = true;
+            if (typeof r.framesReceived==='number') received = r.framesReceived;
+            if (typeof r.framesDecoded==='number') decoded = r.framesDecoded;
+            if (typeof r.framesDropped==='number') dropped = r.framesDropped;
           }
         });
-        if (performance.now()-this.lastVideo>6500) this.fallback();
+        if (!sawFrames) return;
+        const decodedAdvanced = decoded > this.lastDecoded;
+        const receivedAdvanced = received > this.lastReceived;
+        const droppedAdvanced = dropped > this.lastDropped;
+        this.lastReceived = Math.max(this.lastReceived, received);
+        this.lastDecoded = Math.max(this.lastDecoded, decoded);
+        this.lastDropped = Math.max(this.lastDropped, dropped);
+        const now = performance.now();
+        if (decodedAdvanced || (!receivedAdvanced && !droppedAdvanced)) {
+          this.lastVideo = now;
+        } else if (now - this.lastVideo > 6500) {
+          this.fallback();
+        }
       }).catch(()=>{});
     }
   };
