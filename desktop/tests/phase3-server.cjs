@@ -507,7 +507,7 @@ async function roomContract(origin, movies) {
     streamUrl: ' secondary ', pip: { enabled: true, scale: 99 }, offsetSec: 1.2345,
   }, guest, 'room:state', s => s.secondaryStream?.streamUrl === 'secondary')).secondaryStream.pip.scale, 0.5);
   const offset = await send(host, 'sync:set_secondary_offset', { offsetSec: -99 },
-    guest, 'room:state', s => s.secondaryStream?.offsetSec === -60);
+    guest, 'room:state', s => s.secondaryStream?.offsetSec === -90);
   assert.equal(offset.secondaryStream.streamTitle, '副路解说音轨');
   assert.equal((await send(host, 'room:set_screen_transform', { cropTop: 0.9, aspectMode: 'cover' },
     guest, 'room:state', s => s.screenTransform.aspectMode === 'cover')).screenTransform.cropTop, 0.45);
@@ -598,7 +598,9 @@ async function compareNode(results, movies) {
     assert.deepEqual({ ...nodeAuth.user, userId: '' }, { ...results.hostAuth.user, userId: '' });
     const grant = auth => ({ ...claims(auth.livekitToken), exp: 0, nbf: 0, sub: '' });
     assert.deepEqual(grant(nodeAuth), grant(results.hostAuth));
-    const normalize = s => ({ ...s, baseServerTime: 0, serverNow: 0, members: s.members.map(m => ({ ...m, userId: '' })) });
+    // The optional desktop public-mode flag is absent on the local Node fixture.
+    assert.equal(results.initial.publicMode, false);
+    const normalize = s => ({ publicMode: false, ...s, baseServerTime: 0, serverNow: 0, members: s.members.map(m => ({ ...m, userId: '' })) });
     assert.deepEqual(normalize(state), normalize(results.initial));
     await send(host, 'theater:set_lights', { on: true }, host, 'room:state', state => state.houseLightsOn === true);
     const viewer = await approve(origin, host, 'Light viewer', true);
