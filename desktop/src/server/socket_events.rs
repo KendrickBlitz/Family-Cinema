@@ -36,7 +36,7 @@ const EVENTS: &[&str] = &[
 
 pub fn register(app: &App) {
     let lobby = Arc::downgrade(app);
-    app.io.ns("/lobby", move |socket: SocketRef| async move {
+    app.io.ns("/lobby", (move |socket: SocketRef| async move {
         let Some(app) = lobby.upgrade() else { return };
         let knock = Arc::downgrade(&app);
         socket.on(
@@ -81,7 +81,13 @@ pub fn register(app: &App) {
             "lobby:status",
             &json!({"hostOnline":app.room.lock().unwrap().host_online()}),
         );
-    });
+    }).with(|TryData(auth): TryData<Value>| async move {
+        if crate::updater::supports_client_version(str_value(&auth.unwrap_or_default()["clientVersion"])) {
+            Ok(())
+        } else {
+            Err(CLIENT_UPGRADE)
+        }
+    }));
 
     let room = Arc::downgrade(app);
     let auth = room.clone();
@@ -119,6 +125,9 @@ pub fn register(app: &App) {
             move |socket: SocketRef, TryData(auth_data): TryData<Value>| async move {
                 let app = auth.upgrade().ok_or("UNAUTHORIZED_NO_TOKEN")?;
                 let auth_data = auth_data.unwrap_or_default();
+                if !crate::updater::supports_client_version(str_value(&auth_data["clientVersion"])) {
+                    return Err(CLIENT_UPGRADE);
+                }
                 let token = str_value(&auth_data["token"]);
                 if token.is_empty() {
                     return Err("UNAUTHORIZED_NO_TOKEN");

@@ -490,12 +490,18 @@ async fn health(
     )
 }
 
+const CLIENT_UPGRADE: &str = "请先更新 SyncStage 至 5.3.0 或更高版本，再进入影院。";
+
 async fn auth_host(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    let version = headers.get("x-syncstage-version").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if !crate::updater::supports_client_version(version) {
+        return Err(ApiError(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE.into()));
+    }
     let nickname = text_limit(str_value(&body["nickname"]).trim(), 24);
     if nickname.is_empty() {
         return Err(bad("请输入房主昵称"));

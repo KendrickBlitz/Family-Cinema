@@ -4,12 +4,27 @@ import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
+import {supportsClient} from '../dist/clientVersion.js';
 import { labMedia } from '../dist/labMedia.js';
 import { createCoordinator } from '../dist/coordinator.js';
 import { TheaterRoomStore } from '../dist/roomStore.js';
 import { encryptBinaryBuffer, decryptBinaryBuffer, encryptJsonPayload, decryptJsonPayload, generateRandomPassphrase } from '../../web/src/utils/e2eeCrypto.ts';
 const {io} = createRequire(new URL('../../web/package.json',import.meta.url))('socket.io-client');
 const event = (socket,name) => once(socket,name,{signal:AbortSignal.timeout(3000)}).then(([value])=>value);
+test('5.3.0 floor applies before creating rooms or admitting lobby and room sockets',async t=>{
+  const {app,dial}=await lab(t);
+  for(const version of ['5.3.0','5.10.0','6.0.0']) assert.equal(supportsClient(version),true);
+  for(const clientVersion of [undefined,'5.2.99','5.03.0','5.3.0-dev','1000000000.3.0']){
+    const headers=clientVersion?{'x-syncstage-version':clientVersion}:{};
+    const res=await app.inject({url:'/api/rooms',method:'POST',headers,payload:{}});
+    assert.equal(res.statusCode,426);
+    assert.equal(res.json().minSupportedVersion,'5.3.0');
+    for(const ns of ['/lobby','']){
+      const error=await event(dial({clientVersion},ns),'connect_error');
+      assert.match(error.message,/请先更新 SyncStage 至 5\.3\.0/);
+    }
+  }
+});
 async function lab(t, options={}) {
   const app = await createCoordinator(options);
   const url = await app.listen({host:'127.0.0.1',port:0});
@@ -19,13 +34,13 @@ async function lab(t, options={}) {
     await app.close();
   });
   function dial(auth,ns='') {
-    const socket=io(url+ns,{transports:['websocket'],forceNew:true,reconnection:false,auth});
+    const socket=io(url+ns,{transports:['websocket'],forceNew:true,reconnection:false,auth:{clientVersion:'5.3.0',...auth}});
     clients.push(socket);
     return socket;
   }
   async function create(nickname,numberJoin,avatar) {
     const secret=generateRandomPassphrase();
-    const res=await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
+    const res=await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json','x-syncstage-version':'5.3.0'},
       body:JSON.stringify({nickname,avatar,keyCheck:await encryptJsonPayload(secret,{lab:1})})});
     assert.equal(res.status,200);
     const {token,roomCode,livekitToken}=await res.json();
@@ -194,7 +209,7 @@ test('reject, cancel, reconnect, explicit close and invalidation',async t=>{
 test('public lab access code is mandatory even with a valid room key',async t=>{
   const {app}=await lab(t,{access:'test-access'});
   const payload={nickname:'test',keyCheck:await encryptJsonPayload('abcdef',{lab:1})};
-  const create=access=>app.inject({url:'/api/rooms',method:'POST',payload:{...payload,access}});
+  const create=access=>app.inject({url:'/api/rooms',method:'POST',headers:{'x-syncstage-version':'5.3.0'},payload:{...payload,access}});
   assert.equal((await create('wrong')).statusCode,403);
   assert.equal((await create('test-access')).statusCode,200);
 });

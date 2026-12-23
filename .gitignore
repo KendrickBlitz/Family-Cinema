@@ -29,11 +29,29 @@ deploy/room-lab/*.env
 deploy/room-lab/app/
 deploy/room-lab/media/
 deploy/room-lab/devices/
+deploy/room-lab/pilot/
+deploy/room-lab/*.pilot.local.*
+host-device-pilot*.dat
 
 # Private workstation tooling and room authorization state
+scripts/private-backup/
+scripts/private-admin/
+mail-admin.bin
+mail-keys/
+mail-runtime/
+deploy/room-lab/compose.mail.local.yaml
+*.sskey
+SyncStageAdmin/
+events.sqlite*
+syncstage-vault/
+SyncStage-Backups/
+*.dpapi
 manage-room-devices.*
 host-device.dat*
+cinema-account*.dat
+host-device*.pending
 grants.sqlite*
+*.revocations*
 update-signing-private.pem
 workstation.json
 room-lab.env

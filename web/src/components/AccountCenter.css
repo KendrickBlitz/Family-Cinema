@@ -1,0 +1,92 @@
+.ac-trigger span{max-width:9em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ac-trigger i{width:6px;height:6px;border-radius:50%;background:var(--danger)}
+.ac-panel{
+  --rp-ink:#fff;--rp-sub:#c4cbd8;--rp-line:#ffffff22;--ss-accent:#abeada;
+  --ac-bg:rgb(24 26 31/.92);
+  margin:auto;width:min(420px,calc(100vw - 28px));max-height:calc(100dvh - 38px);
+  overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  padding:25px;border-radius:23px;border:1px solid var(--line);
+  color:var(--text);background:radial-gradient(ellipse 85% 38% at 0% 0%,#ccdfff10,transparent),var(--ac-bg);
+  box-shadow:0 25px 90px #090c1640,inset 0 1px #ffffff0b;
+  backdrop-filter:blur(34px) saturate(1.22);pointer-events:auto;font-size:14px;line-height:1.55
+}
+.lobby-home[data-themed=true] .ac-panel{--ac-bg:rgb(248 249 251/.89);--field:#ffffff94;--line:#151c2a24}
+.ac-panel::backdrop{background:#06091263;backdrop-filter:blur(5px)}
+.ac-panel[data-user=true]{width:min(592px,calc(100vw - 28px))}
+.ac-panel :is(input,button){font:inherit;color:inherit}
+.ac-panel button{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:background .18s;border-radius:10px;font-size:13px}
+.ac-panel button:hover{background:var(--hover)}
+.ac-panel button:disabled{opacity:.48;cursor:default}
+.ac-panel :is(input,button):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ac-panel svg{width:16px;height:16px;flex-shrink:0}
+.ac-top,.ac-user,.ac-team,.ac-line,.ac-foot,.ac-message,.ac-user small{display:flex;align-items:center;gap:9px}
+.ac-top,.ac-user{justify-content:space-between}
+.ac-panel h2{font-size:23px;font-weight:650;margin:3px 0 0}
+.ac-panel h3{font-size:15px;font-weight:620;margin-top:19px}
+.ac-panel small,.ac-panel p{color:var(--muted);font-size:12px}
+.ac-panel p{line-height:1.7;margin:5px 0}
+.ac-top small{font-size:10px;letter-spacing:.16em;font-weight:600}
+.ac-close{width:34px;height:34px;color:var(--muted);background:var(--field)}
+.ac-tabs{display:flex;padding:4px;background:var(--recess);border-radius:13px;margin:18px 0 20px;gap:4px}
+.ac-tabs button{flex:1;min-height:34px;color:var(--muted)}
+.ac-tabs button[aria-pressed=true]{color:var(--text);background:var(--selection);font-weight:600;box-shadow:0 1px 4px #0001}
+.ac-panel form{display:grid;gap:13px;align-content:start}
+.ac-panel label{display:grid;gap:6px;font-size:13px;font-weight:530}
+.ac-panel input{height:40px;padding:0 12px;border:1px solid var(--line);border-radius:10px;min-width:0;width:100%;background:var(--field);font-weight:400}
+.ac-panel input::placeholder{color:var(--muted);opacity:.77}
+.ac-panel .ac-primary{min-height:42px;width:100%;margin-top:4px;background:var(--submit);color:var(--submit-text);font-weight:620}
+.ac-panel .ac-primary:hover{background:var(--submit-hover)}
+.ac-panel .ac-quiet{color:var(--muted);width:100%;min-height:35px;margin-top:10px}
+.ac-foot{border-top:1px solid var(--line);padding-top:15px;margin-top:12px;justify-content:center}
+.ac-line{padding:13px 0;border-bottom:1px solid var(--line)}
+.ac-line>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.ac-line small{display:block}
+.ac-line button{padding:7px 12px;background:var(--field)}
+.ac-confirm .ac-line button{flex:1;min-height:42px;margin:0}
+.ac-confirm .ac-line{border:0}
+.ac-profile{display:grid;grid-template-columns:minmax(160px,42%) 1fr;gap:22px}
+.ac-user{flex-wrap:wrap;overflow-wrap:anywhere}
+.ac-user small{gap:5px}
+.ac-panel .ac-id{margin-top:-9px;font:600 15px/1.5 Consolas,monospace;overflow-wrap:anywhere;user-select:all;cursor:text}
+.ac-panel .ac-pilot{padding:8px 12px;background:var(--field);border:1px solid var(--line);border-radius:10px;margin:12px 0}
+.ac-team img{height:19px;width:19px;object-fit:contain}
+.ac-panel .av-preview{height:326px;align-self:start;color:white}
+.ac-panel .av-preview button{font-size:11px}
+.ac-panel .av-angles button{gap:0;padding:4px}
+.ac-panel [role=alert]{color:var(--danger);background:var(--recess);padding:9px 12px;border-radius:10px;margin:10px 0}
+.ac-message{justify-content:center}
+.ac-intro{display:flex;gap:12px;align-items:center;background:var(--recess);padding:15px;border-radius:15px;margin:18px 0}
+.ac-intro>span{display:grid;place-items:center;background:var(--selection);border-radius:12px;width:40px;height:40px;flex:none}
+.ac-intro>div{min-width:0;overflow-wrap:anywhere}
+.ac-intro svg,.ac-secret svg{height:21px;width:21px}
+.ac-panel .ac-code{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.ac-code button,.ac-line button:not(.ac-primary){padding:7px 12px;background:var(--recess);min-width:86px}
+.ac-panel[data-user=false] .ac-intro{margin:12px 0;padding:11px 13px}
+.ac-panel[data-user=false] form{gap:10px}
+.ac-panel[data-user=false] .ac-foot{margin-top:6px;padding-top:10px}
+@media(max-height:735px){
+  .ac-panel[data-user=false]{padding:18px 22px}
+  .ac-panel[data-user=false] .ac-foot{display:none}
+  .ac-panel[data-user=false] .ac-quiet{margin-top:3px}
+}
+.ac-panel .ac-trust{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.ac-panel .ac-trust input{height:16px;width:16px;margin-top:2px;accent-color:var(--accent)}
+.ac-panel :is(.ac-trust,.ac-intro) small,.ac-panel .ac-help,.ac-panel .ac-code+small{display:block;margin-top:4px;font-weight:400;overflow-wrap:anywhere}
+.ac-alternatives{display:flex;justify-content:space-between;margin:13px -5px 8px}
+.ac-alternatives button{padding:6px}
+.ac-secret{display:grid;gap:14px;padding:20px 0 0}
+.ac-secret h3{font-size:19px;margin:0}
+.ac-secret code{font-size:16px;line-height:1.7;letter-spacing:.05em;overflow-wrap:anywhere;user-select:all;background:var(--recess);padding:16px;border-radius:14px}
+.ac-spin{animation:ac-rotate 1s linear infinite}
+.ac-panel .ac-pass-login,.ac-verifying{display:flex;align-items:center;text-align:left;gap:13px;width:100%;border-radius:15px;padding:13px 16px;margin-top:16px;border:1px solid var(--line);background:var(--selection);font-size:14px;font-weight:600}
+.ac-pass-login span,.ac-verifying div{flex:1}
+.ac-pass-login small,.ac-verifying small{display:block;font-weight:400}
+.ac-panel .ac-pass-login svg:first-child{width:26px;height:26px}
+.ac-panel .ac-key-row button{min-width:54px}
+.ac-panel .ac-key-new{width:100%;min-height:42px;margin-top:18px}
+.ac-verifying{position:sticky;top:0;z-index:2;backdrop-filter:blur(20px);background:var(--ac-bg)}
+.ac-verifying button{padding:8px 12px;background:var(--field)}
+.ac-panel:has(.ac-verifying)>:not(.ac-verifying,.ac-top){pointer-events:none;opacity:.46}
+@keyframes ac-rotate{to{transform:rotate(360deg)}}
+@media(max-width:560px){.ac-profile{grid-template-columns:1fr}.ac-panel .av-preview{height:205px}.ac-panel{padding:19px}}
+@media(prefers-reduced-motion:reduce){.ac-spin{animation:none}.ac-panel button{transition:none}}

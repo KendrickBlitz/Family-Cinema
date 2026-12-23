@@ -1,3 +1,4 @@
+import {minimumClient,requireClient,supportsClient,upgradeReply} from './clientVersion.js';
 import { performance } from 'node:perf_hooks';
 import { randomBytes, randomInt } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import type { ApprovedSession, FanAvatar } from './types.js';
 
 import { labSounds } from './labSounds.js';
 import { labMedia } from './labMedia.js';
+import { attachAccounts, type AccountMode } from './accounts.js';
 type Media = ReturnType<typeof labMedia>;
 // Each generation has a unique media namespace even if the six-digit code is reused.
 type Room = {
@@ -36,9 +38,12 @@ async function admit(room: Room, session: ApprovedSession, media?: Media) {
     livekitToken: media ? await media.token(room.mediaId,session) : '', livekitUrl: media?.url || '' };
 }
 
-export async function createCoordinator({ graceMs = 60000, webRoot = '', limit = 64, access = '', deviceDb = '', capacity = TOTAL_THEATER_SEATS, media = undefined as Media | undefined } = {}) {
+export async function createCoordinator({ graceMs = 60000, webRoot = '', limit = 64, access = '', deviceDb = '', capacity = TOTAL_THEATER_SEATS, media = undefined as Media | undefined,
+  passkeyOrigin=undefined as string|undefined,accountMode='off' as AccountMode, accountLimit=1000, accountMail=undefined as import('./accountMail.js').MailDelivery|undefined, accountProxy=false, accountPilot=undefined as 'accounts'|'enroll'|undefined } = {}) {
   if (deviceDb && !access) throw Error('Device authorization requires a protected coordinator');
-  const devices = deviceDb ? new (await import('./deviceAccess.js')).DeviceAccess(deviceDb) : null;
+  if(accountPilot&&(!deviceDb||media||webRoot))throw Error('Invalid account pilot');
+  if(accountPilot==='accounts'&&(!accountMail||!passkeyOrigin||!accountProxy))throw Error('Incomplete account pilot');
+  const devices = deviceDb ? new (await import('./deviceAccess.js')).DeviceAccess(deviceDb,!!accountPilot) : null;
   const rooms = new Map<string,Room>();
   let previousLoad = performance.eventLoopUtilization();
   let busy = 0;
@@ -50,6 +55,18 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
   const app = Fastify({ bodyLimit: 4096, requestTimeout: 90000 });
   const allowed = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/;
   await app.register(cors, { origin: allowed, methods:['GET','POST','DELETE','HEAD'] });
+  // A missing mail connector must never silently re-enable the legacy device/access-code route.
+  let accounts:ReturnType<typeof attachAccounts>;
+  try{
+    if(devices?.hasAccountPolicy()&&!accountMail)throw Error('This account database requires the configured email connector');
+    if(passkeyOrigin&&!accountMail)throw Error('Passkeys require account email');
+    if(accountMail&&accountMode==='off')throw Error('Email requires accounts');
+    accounts=attachAccounts(app,deviceDb,accountMode,accountLimit,accountProxy,accountMail,passkeyOrigin);
+  }catch(e){
+    clearInterval(loadTimer);
+    devices?.close();
+    throw e;
+  }
   if (webRoot) await app.register(serveStatic, { root: webRoot });
   await app.register(serveStatic, {
     root: fileURLToPath(new URL('../assets/builtin-sounds/',import.meta.url)),
@@ -61,6 +78,8 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     allowRequest: (request, done) => done(null, io.engine.clientsCount < 128 && (!request.headers.origin || allowed.test(request.headers.origin))),
   });
   const lobby = io.of('/lobby');
+  lobby.use(requireClient);
+  io.use(requireClient);
   const audio = labSounds(app,io,rooms);
   // Bound to approved sessions, never to caller-supplied identities or room codes.
   // Retain the binding during Socket.IO's grace period so an existing direct
@@ -139,11 +158,19 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     }
     return reply.code(403).send();
   });
-  app.get('/api/health', async () => ({status:'ok',service:'SyncStage-3D',experiment:'coordination',media:!!media,deviceAuth:!!devices}));
+  app.get('/api/health', async () => ({status:'ok',minSupportedVersion:minimumClient,service:'SyncStage-3D',experiment:'coordination',media:!!media,deviceAuth:!!devices}));
   app.post<{Body: {device?:string; invitation?:string; access?: string; nickname: string; avatar?: Partial<FanAvatar>; keyCheck: string}}>('/api/rooms', async (request, reply) => {
-    const usingDevice = request.body?.device !== undefined;
+    if(!supportsClient(request.headers['x-syncstage-version']))return reply.code(426).send(upgradeReply);
+    const accountOnly=!!accountMail;
+    if(accountPilot==='enroll'&&(!request.body?.device||!devices?.canEnrollPilotDevice())){
+      return reply.code(403).send({error:'试点设备登记已关闭或缺少设备凭据'});
+    }
+    if(accountOnly&&!accounts?.canHost(request.headers.authorization)){
+      return reply.code(403).send({reason:'account',error:'请登录有开房权限的账号。在账号的设备管理中可绑定开房授权。'});
+    }
+    const usingDevice = !accountOnly&&request.body?.device !== undefined;
     if (usingDevice && !devices) return reply.code(403).send({error:'此节点未开启设备授权。',reason:'unsupported'});
-    if (!usingDevice && access && request.body?.access !== access) return reply.code(403).send({error:'实验开房码不正确'});
+    if (!accountOnly && !usingDevice && access && request.body?.access !== access) return reply.code(403).send({error:'实验开房码不正确'});
     const nick = str(request.body?.nickname, 24);
     if (!nick || !cipher(request.body?.keyCheck, 512)) return reply.code(400).send({error:'请检查昵称和加密暗语'});
     if (rooms.size >= limit) return reply.code(429).send({error:'实验房间已满，请稍后再试'});
@@ -436,8 +463,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const env = process.env;
   const media = env.LAB_LIVEKIT_URL ? labMedia(env.LAB_LIVEKIT_URL,env.LIVEKIT_INTERNAL_HOST || '',
     env.LIVEKIT_API_KEY || '',env.LIVEKIT_API_SECRET || '') : undefined;
-  const app = await createCoordinator({media,webRoot:process.env.SYNCSTAGE_LAB_WEB_ROOT,access,
-    deviceDb:env.LAB_DEVICE_DB, limit:access ? 4 : 64, capacity:access ? (env.LAB_ROOM_CAPACITY === '7' ? 7 : 6) : TOTAL_THEATER_SEATS});
+  if(env.LAB_PASSKEY_ORIGIN&& !env.LAB_PASSKEY_ORIGIN.startsWith('https://')&&host!=='127.0.0.1')
+    throw Error('Public passkey endpoints require HTTPS');
+  const accountMail=env.LAB_MAIL_PROVIDER==='managed'
+    ? (await import('./managedMail.js')).managedMail(env)
+    : env.LAB_MAIL_PROVIDER?(await import('./directMail.js')).directMail(env):undefined;
+  const app = await createCoordinator({accountMail,passkeyOrigin:env.LAB_PASSKEY_ORIGIN,media,webRoot:process.env.SYNCSTAGE_LAB_WEB_ROOT,access,
+    accountMode:(env.LAB_ACCOUNTS || 'off') as AccountMode,accountLimit:Number(env.LAB_ACCOUNT_LIMIT || 1000),
+    accountProxy:env.LAB_ACCOUNT_PROXY==='1',deviceDb:env.LAB_DEVICE_DB, limit:access ? 4 : 64,
+    capacity:access ? (env.LAB_ROOM_CAPACITY === '7' ? 7 : 6) : TOTAL_THEATER_SEATS});
   const address = await app.listen({host,port: Number(process.env.PORT || 3407)});
   console.log('SyncStage room lab',address);
 }

@@ -118,7 +118,7 @@ async function checkBundle(child, work, debuggerPort, serverPort, existing) {
     assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
     const targets = await request('http://127.0.0.1:' + debuggerPort + '/json/list')
       .then(response => response.ok ? response.json() : [], () => []);
-    const target = targets.find(page => page.type === 'page' && page.url === origin + '/');
+    const target = targets.find(page => page.type === 'page' && page.url === origin + '/?v=5.3.0');
     if (target?.webSocketDebuggerUrl) return { origin, websocket: target.webSocketDebuggerUrl };
   };
   const target = await until('packaged WebView2 page', getTarget);
@@ -165,7 +165,7 @@ async function checkBundle(child, work, debuggerPort, serverPort, existing) {
   assert.equal(health.service, 'SyncStage-3D');
   const { token } = await (await getOk(origin + '/api/auth/host', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-SyncStage-Version': '5.3.0' },
     body: JSON.stringify({ nickname: 'Packaging smoke test', hostPassword }),
   })).json();
   assert.ok(token, 'Host authentication did not return a token');

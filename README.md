@@ -1,8 +1,10 @@
 # SyncStage 3D
 
-**Windows 5.2.0**　[下载完整版](https://github.com/KendrickBlitz/Family-Cinema/releases/download/v5.2.0/SyncStage3D-Windows-x64-webview2.zip) · [更新日志](CHANGELOG.md) · [智能房音效和中场音乐](docs/room-sounds.md)
+**Windows 5.3.0**　[下载完整版](https://github.com/KendrickBlitz/Family-Cinema/releases/download/v5.3.0/SyncStage3D-Windows-x64-webview2.zip) · [更新日志](CHANGELOG.md) · [智能房音效和中场音乐](docs/room-sounds.md)
 
 [影院文档中心](docs/README.md) · [技术总览](docs/technical-guide.md) · [HDR 与漫反射](docs/hdr-pipeline.md) · [功能与验收](docs/features.md) · [智能开房](docs/device-host.md) · [连接排障](docs/media-recovery.md) · [发布与回滚](docs/release-runbook.md) · [版本记录](CHANGELOG.md)
+
+智能房房主请先阅读[账号注册与旧开房授权迁移](docs/accounts.md)。5.3.0 起，房主和来宾均需升级。
 
 以下保留早期部署说明。Windows 5.1.5 起默认进入智能开房，常规房间在「高级网络设置」。各模式的加密和直连隐私边界请按实际设置判断。
 

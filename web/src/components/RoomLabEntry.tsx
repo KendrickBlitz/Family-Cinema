@@ -1,3 +1,4 @@
+import {clientVersion} from '../utils/clientVersion';
 import {preferredCut} from '../utils/avatarPreferences';
 import { inspectNetwork,profileLabels,type Profile } from '../hooks/useNetworkProfile';
 import { useEffect, useRef, useState } from 'react';
@@ -9,8 +10,11 @@ import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
 import { decryptJsonPayload, encryptJsonPayload, generateRandomPassphrase } from '../utils/e2eeCrypto';
 
 // Local experiments can still override the service without changing the desktop build.
-export const coordinator: string = import.meta.env.VITE_ROOM_COORDINATOR ??
-  (window.syncstageDesktop ? 'https://cinema.superbingbing.cn:12443/lab' : '');
+const pilot = import.meta.env.VITE_ACCOUNT_PILOT==='1';
+const override = import.meta.env.VITE_ROOM_COORDINATOR;
+export const coordinator: string = pilot
+  ? (/^https:\/\/pilot\.[a-z0-9.-]+(?::\d+)?\/lab$/.test(override||'') ? override : '')
+  : override ?? (window.syncstageDesktop ? 'https://cinema.superbingbing.cn:12443/lab' : '');
 
 const invitation = (raw:string) => parseRoomInvite(raw,coordinator);
 let dismissedInvite = '';
@@ -18,12 +22,14 @@ let consuming = false;
 type Ticket = Pick<AuthSessionBundle,'token'|'user'|'roomCode'|'livekitToken'|'livekitUrl'>;
 
 // Never persist the invite or room key.
-export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, enter, onBusy}: {
+export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, enter, onBusy,signedIn,accountHosting,canHost}: {
+  accountHosting?:boolean; canHost?:boolean;
+  signedIn?:boolean;
   nickname:string; onNickname:(name:string)=>void; onClassic:(address?:string,mode?:'lan'|'home_wan'|'cloud')=>void; avatar:FanAvatar; team?:FavoriteTeam;
   enter:(auth:AuthSessionBundle)=>void; onBusy:(busy:boolean)=>void;
 }) {
   const device = window.syncstageDesktop?.roomDevice;
-  const supportsDevice = !!device && (coordinator === 'https://cinema.superbingbing.cn:12443/lab' ||
+  const supportsDevice = !!device && ((pilot&&!!coordinator) || coordinator === 'https://cinema.superbingbing.cn:12443/lab' ||
     (coordinator === 'http://127.0.0.1:3407' && import.meta.env.VITE_DEVICE_TEST === '1'));
   const [authorized,setAuthorized] = useState<boolean|null>(supportsDevice ? null : false);
   const [unconfirmed,setUnconfirmed] = useState(false);
@@ -68,13 +74,17 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
   const [error,setError] = useState('');
   const [status,setStatus] = useState('');
   useEffect(()=>{
+    if(accountHosting){
+      setAuthorize(false);setUnconfirmed(false);setAuthorized(!!canHost);setLegacy(false);setAccess('');setError('');
+      return;
+    }
     if(!supportsDevice) return;
     let active = true;
     void device!({action:'status',origin:coordinator}).then(result=>{
       if(active){setAuthorized(!!result.ready || !!result.pending);setUnconfirmed(!!result.pending);setError(result.error||'');}
     }).catch(()=>{if(active)setAuthorized(false);});
     return ()=>{active=false;};
-  },[device,supportsDevice]);
+  },[device,supportsDevice,accountHosting,canHost,signedIn]);
   const pending = useRef<Socket|null>(null);
   useEffect(()=>()=>{ pending.current?.disconnect(); },[]);
   function busy(text:string) {
@@ -149,20 +159,21 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
       } catch { /* show a local validation message */ }
       return setError('请粘贴完整邀请链接，或输入六位房间号。');
     }
-    if (host && (remote || supportsDevice) && !authorized && !authorize) {
+    if(host&&accountHosting&&!signedIn)return setError('请点击右上角「账号」登录。加入房间无需注册。');
+    if (host && !accountHosting && (remote || supportsDevice) && !authorized && !authorize) {
       setAuthorize(true);setError('');return;
     }
-    if (host && (remote || supportsDevice) && !authorized && !access.trim()) return setError(legacy?'请输入旧开房码。':'请输入一次性设备邀请码。');
-    if (host && supportsDevice && !authorized && !legacy && !/^SS-[a-zA-Z0-9_-]{22}$/.test(access.trim()))
+    if (host && !accountHosting && (remote || supportsDevice) && !authorized && !access.trim()) return setError(legacy?'请输入旧开房码。':'请输入一次性设备邀请码。');
+    if (host && !accountHosting && supportsDevice && !authorized && !legacy && !/^SS-[a-zA-Z0-9_-]{22}$/.test(access.trim()))
       return setError('请填写 SS- 开头的设备邀请码。旧开房码请切换到「仅本次使用旧开房码」。');
     const nick = nickname.trim() || (host ? '房主' : '来宾');
     let key = host ? customKey.trim() || generateRandomPassphrase() : (link?.secret ?? secret.trim());
     if ((key || host) && key.length < 6) return setError('请输入至少 6 位暗语。');
-    try { if (nickname.trim()) localStorage.setItem('syncstage_nick',nick); } catch { /* session only */ }
+    try { if (!signedIn && nickname.trim()) localStorage.setItem('syncstage_nick',nick); } catch { /* session only */ }
     if(remote)void inspectNetwork(coordinator,preferDirect);
     inFlight.current=true;
     setJoining(!host);
-    const casualAvatar = {...avatar,hairStyle:preferredCut(nick),badgeText:avatar.badgeText || nick.slice(0,8)};
+    const casualAvatar = {...avatar,hairStyle:signedIn?avatar.hairStyle:preferredCut(nick),badgeText:avatar.badgeText || nick.slice(0,8)};
     const profile = {nickname:nick,avatar:applyFavoriteTeam(casualAvatar,team)};
     const finish = (bundle:Ticket) => {
       stop();
@@ -175,7 +186,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
       try {
         const keyCheck = await encryptJsonPayload(key, { lab:1 });
         if (supportsDevice && !legacy) {
-          const result = await device!({origin:coordinator,action:'create',...profile,keyCheck,
+          const result = await device!({origin:coordinator,action:accountHosting?'createAccountRoom':'create',...profile,keyCheck,
             invitation:authorized ? undefined : access.trim()});
           if(result.error || !result.token || !result.roomCode || !result.user) {
             if(result.reason==='authorization') {
@@ -187,7 +198,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
           finish(result as Ticket);
           return;
         }
-        const res = await fetch(coordinator+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
+        const res = await fetch(coordinator+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json','X-SyncStage-Version':clientVersion},
           body:JSON.stringify({...profile,keyCheck,access:access.trim()}),signal:AbortSignal.timeout(8000)});
         const result = await res.json();
         if (!res.ok) return stop(result.error || '创建失败');
@@ -196,7 +207,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
       return;
     }
     busy('正在连接…');
-    const s = io(new URL(coordinator).origin+'/lobby',{path:new URL(coordinator).pathname.replace(/\/$/,'')+'/socket.io',auth:{roomCode},transports:['websocket'],forceNew:true,
+    const s = io(new URL(coordinator).origin+'/lobby',{path:new URL(coordinator).pathname.replace(/\/$/,'')+'/socket.io',auth:{clientVersion,roomCode},transports:['websocket'],forceNew:true,
       reconnection:false,autoConnect:false,timeout:8000});
     pending.current = s;
     let offer:Awaited<ReturnType<typeof prepareKnock>>|undefined;
@@ -235,7 +246,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
     });
     s.once('lobby:error',e=>stop(e.message));
     s.once('lobby:rejected',e=>stop(e.reason));
-    s.once('connect_error',()=>stop('无法连接智能开房服务。'));
+    s.once('connect_error',(err:Error)=>stop(err.message.startsWith('请先更新 SyncStage')?err.message:'无法连接智能开房服务。'));
     s.once('disconnect',()=>{if(s===pending.current) stop('连接已断开，请重新敲门。')});
     s.connect();
   }
@@ -254,13 +265,13 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
         {joinOpen ? <button id="smart-back" className="smart-back" type="button" onClick={()=>{
           setJoinOpen(false);setCode('');setSecret('');setLegacyKey(false);setFromLink(false);setError('');
         }}><ArrowLeft size={16}/>返回</button> : <strong>智能开房</strong>}
-        {joinOpen ? <span>加入朋友的房间</span> : supportsDevice && <span><ShieldCheck size={15}/>{authorized===null?'检查本机授权…':authorized?(unconfirmed?'本机授权待确认':'本机已授权'):'首次开房需授权'}</span>}
+        {joinOpen ? <span>加入朋友的房间</span> : supportsDevice && <span><ShieldCheck size={15}/>{accountHosting?(signedIn?(canHost?'账号已授权':'账号未授权'):'登录后开房'):authorized===null?'检查本机授权…':authorized?(unconfirmed?'本机授权待确认':'本机已授权'):'首次开房需授权'}</span>}
       </div>
       <label className="lobby-field">你的昵称
         <input id="lab-name" autoComplete="nickname" value={nickname} placeholder="选填，朋友会看到这个名字" maxLength={20}
           onChange={e=>onNickname(e.target.value)}/>
       </label>
-      {authorize && !authorized && <section className="smart-grant">
+      {!accountHosting && authorize && !authorized && <section className="smart-grant">
         <label className="lobby-field"><KeyRound size={15}/> {legacy?'旧开房码':'一次性设备邀请码'}
           <input id="lab-access" type="password" autoComplete="off" autoFocus maxLength={160} value={access}
             placeholder={legacy?'只用于本次开房':'SS- 开头，仅需输入一次'}
@@ -375,7 +386,7 @@ export function RoomLabEntry({nickname, onNickname, onClassic, avatar, team, ent
             onChange={e=>setCustomKey(e.target.value)}/>
         </label>
         </details>
-        {supportsDevice && authorized && <button type="button" className="lobby-button lobby-button--danger"
+        {!accountHosting && supportsDevice && authorized && <button type="button" className="lobby-button lobby-button--danger"
           onClick={async()=>{
             if(!forgetting){setForgetting(true);return;}
             try {

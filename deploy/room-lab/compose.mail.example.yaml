@@ -1,0 +1,22 @@
+# Optional override. Include explicitly only after preparing a separate pilot database,
+# validating both read-only mounts, and selecting the test address in a private environment.
+services:
+  coordinator:
+    environment:
+      LAB_MAIL_PROVIDER: managed
+      LAB_DM_STAGE: pilot
+      LAB_DM_PILOT_TO: ${LAB_DM_PILOT_TO:?Set a private pilot allowlist}
+      LAB_ACCOUNTS: closed
+    volumes:
+      - type: bind
+        source: ${SYNCSTAGE_MAIL_RUNTIME:?Set the absolute runtime directory}
+        target: /run/syncstage-mail
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SYNCSTAGE_MAIL_KEYS:?Set the absolute key directory}
+        target: /run/syncstage-mail-keys
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,3 +1,4 @@
+import {clientVersion} from '../utils/clientVersion';
 import {preferredCut} from '../utils/avatarPreferences';
 import {getMotion,listenMotion} from '../utils/animationSettings';
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
@@ -9,6 +10,8 @@ import {
 import { LobbyConnectionDetails, LobbyDeployGuide } from './LobbyConnectionDetails';
 import { RoomLabEntry, coordinator } from './RoomLabEntry';
 import { LobbyAsciiWordmark } from './LobbyAsciiWordmark';
+import { AccountCenter } from './AccountCenter';
+import type { AccountModel } from '../hooks/useCinemaAccount';
 import { FavoriteTeamPullCord, LobbyTeamBackdrop } from './LobbyTeamTheme';
 import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 import type { AuthSessionBundle, FanAvatar } from '../types';
@@ -20,6 +23,7 @@ import './LobbyHome.css';
 import type { RoomEntryPhase } from './RoomEntryTransition';
 
 interface JoinLobbyModalProps {
+  account: AccountModel;
   onAuthenticated: (bundle: AuthSessionBundle) => void;
   favoriteTeam?: FavoriteTeam;
   onOpenTeam: () => void;
@@ -99,7 +103,7 @@ function ConnectionChoices({ slot, onChange, title }: {
 
 export function JoinLobbyModal({
   onAuthenticated, favoriteTeam, onOpenTeam, appVersion, update, entryPhase = 'idle',
-  avatar, onOpenSettings,
+  avatar, onOpenSettings, account,
 }: JoinLobbyModalProps) {
   const {lobby}=useSyncExternalStore(listenMotion,getMotion);
   const desktop = window.syncstageDesktop;
@@ -115,7 +119,10 @@ export function JoinLobbyModal({
   const [urls, setUrls] = useState(initialUrls);
   const [existingServer, setExistingServer] = useState(false);
   const [manualLocalUrl, setManualLocalUrl] = useState('');
-  const [nickname, setNickname] = useState(() => localStorage.getItem('syncstage_nick') || '');
+  const [nickname, setNickname] = useState(() => account.user?.profile.nickname ?? localStorage.getItem('syncstage_nick') ?? '');
+  useEffect(()=>{
+    setNickname(account.user?.profile.nickname ?? localStorage.getItem('syncstage_nick') ?? '');
+  },[account.user?.id,account.user?.profile.nickname]);
   const [note, setNote] = useState('');
   const [hostPassword, setHostPassword] = useState('');
   const [passphrase, setPassphrase] = useState(() => lab ? '' : initialPassphrase());
@@ -247,20 +254,20 @@ export function JoinLobbyModal({
   }
 
   function casualAvatar(nick: string): FanAvatar {
-    return { ...avatar, hairStyle:preferredCut(nick), badgeText: avatar.badgeText.trim() || nick.slice(0, 8) };
+    return { ...avatar, hairStyle:account.user?avatar.hairStyle:preferredCut(nick), badgeText: avatar.badgeText.trim() || nick.slice(0, 8) };
   }
 
   async function authenticateHost(url: string, password: string, nick: string) {
     const casual = casualAvatar(nick);
     const response = await fetch(url + '/api/auth/host', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-SyncStage-Version': clientVersion },
       body: JSON.stringify({ nickname: nick, hostPassword: password, avatar: applyFavoriteTeam(casual, favoriteTeam) }),
       signal: AbortSignal.timeout(10000),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data?.error || '房主登录失败');
-    localStorage.setItem('syncstage_nick', nick);
+    if(!account.user)localStorage.setItem('syncstage_nick', nick);
     onAuthenticated({ ...data, serverUrl: url, e2eePassphrase: passphrase.trim(), casualAvatar: casual });
   }
 
@@ -355,6 +362,7 @@ export function JoinLobbyModal({
 
   function startGuestRequest(nick: string) {
     const socket = io(normalizedServer + '/lobby', {
+      auth: { clientVersion },
       // A cancellable lobby request must not share the room's Socket.IO manager.
       transports: ['websocket', 'polling'], forceNew: true, autoConnect: false, reconnection: false, timeout: 8000,
     });
@@ -362,7 +370,7 @@ export function JoinLobbyModal({
     const secret = passphrase.trim();
     request.current = socket;
     setGuestStatus('connecting');
-    localStorage.setItem('syncstage_nick', nick);
+    if(!account.user)localStorage.setItem('syncstage_nick', nick);
 
     socket.once('connect', () => {
       if (request.current === socket) socket.emit('lobby:knock', {
@@ -387,7 +395,7 @@ export function JoinLobbyModal({
       if (finishGuest(socket)) showError(data?.message || '发送入场请求失败。');
     });
     socket.once('connect_error', (cause: Error) => {
-      if (finishGuest(socket)) showError(cause.message === 'timeout' ? '连接等候室超时，请重试。' : '无法连接等候室，请检查房间地址。');
+      if (finishGuest(socket)) showError(cause.message.startsWith('请先更新 SyncStage') ? cause.message : cause.message === 'timeout' ? '连接等候室超时，请重试。' : '无法连接等候室，请检查房间地址。');
     });
     socket.once('disconnect', () => {
       if (finishGuest(socket)) showError('等候室连接已断开，请重新请求加入。');
@@ -450,6 +458,7 @@ export function JoinLobbyModal({
         <span className="lobby-brand"><Film size={20} aria-hidden="true" /><span>SyncStage 3D</span></span>
         <div className="lobby-header__actions">
           {update?.version && <span className="lobby-update-notice"><UpdateButton {...update} /></span>}
+          {account.available && <AccountCenter model={account} nickname={nickname} disabled={connecting||entryExiting} />}
           <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={onOpenSettings}>
             <Settings2 size={17} aria-hidden="true" /><span>设置</span>
           </button>
@@ -468,7 +477,8 @@ export function JoinLobbyModal({
               <button type="button" aria-pressed={task === 'host'} disabled={connecting} onClick={() => switchTask('host')}><Plus size={17} /> 创建房间</button>
               <button type="button" aria-pressed={task === 'guest'} disabled={connecting} onClick={() => switchTask('guest')}><DoorOpen size={17} /> 加入房间</button>
             </div>}
-            {lab ? <RoomLabEntry avatar={avatar} team={favoriteTeam} nickname={nickname} onNickname={setNickname}
+            {lab ? <RoomLabEntry accountHosting={!!(account.user?.mailEnabled||account.policy?.mailEnabled)}
+              canHost={account.user?.links.some(item=>!!item.active)} signedIn={!!account.user} avatar={avatar} team={favoriteTeam} nickname={nickname} onNickname={setNickname}
               onClassic={(address,mode) => {
                 clearMessage();
                 if (address) {

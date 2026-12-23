@@ -44,7 +44,7 @@ test('race for a single code, restart, revocation, compatibility and secret-free
   t.after(async()=>{await api.close();admin.close();rmSync(folder,{recursive:true,force:true})});
   const grant=admin.issue('test');
   const keyCheck=await encryptJsonPayload(generateRandomPassphrase(),{lab:1});
-  const create=fields=>api.inject({url:'/api/rooms',method:'POST',payload:{nickname:'test',keyCheck,...fields}});
+  const create=fields=>api.inject({url:'/api/rooms',method:'POST',headers:{'x-syncstage-version':'5.3.0'},payload:{nickname:'test',keyCheck,...fields}});
   const devices=[token(),token()];
   assert.equal((await create({invitation:grant.code})).statusCode,403);
   assert.equal((await create({device:devices[0],invitation:grant.code,keyCheck:'invalid'})).statusCode,400);

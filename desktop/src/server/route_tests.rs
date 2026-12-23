@@ -31,8 +31,13 @@ async fn room_mode_over_loopback() -> Result<()> {
             },
         };
         let server = start(listener, settings, client.clone()).await?;
+        let host_url = format!("http://{address}/api/auth/host");
+        let old = client.post(&host_url).header("X-SyncStage-Version", "5.2.0")
+            .json(&json!({"nickname":"local","hostPassword":password})).send().await?;
+        assert_eq!(old.status().as_u16(), 426);
         let response: Value = client
-            .post(format!("http://{address}/api/auth/host"))
+            .post(&host_url)
+            .header("X-SyncStage-Version", env!("CARGO_PKG_VERSION"))
             .json(&json!({"nickname":"local","hostPassword":password}))
             .send()
             .await?
@@ -45,7 +50,7 @@ async fn room_mode_over_loopback() -> Result<()> {
             while let Some(msg) = ws.next().await {
                 let Message::Text(data) = msg? else { continue };
                 if data.starts_with('0') {
-                    let auth = json!({"token":response["token"]});
+                    let auth = json!({"token":response["token"],"clientVersion":env!("CARGO_PKG_VERSION")});
                     ws.send(Message::Text(format!("40{auth}").into())).await?;
                 } else if let Some(event) = data.strip_prefix("42") {
                     let values: Value = serde_json::from_str(event)?;

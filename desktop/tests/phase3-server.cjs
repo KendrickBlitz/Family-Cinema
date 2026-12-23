@@ -224,7 +224,7 @@ public static class PhaseThreeWindow {
   await until('zero LiveKit processes', async () => livekitPids().length === 0);
 }
 
-const json = value => ({ headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+const json = value => ({ headers: { 'Content-Type': 'application/json', 'X-SyncStage-Version': '5.3.0' }, body: JSON.stringify(value) });
 function api(origin, token) {
   return async (route, { method = 'GET', status = 200, headers, body } = {}) => {
     const response = await fetch(origin + route, { method, body, headers: {
@@ -262,7 +262,7 @@ function send(from, inbound, payload, to, outbound, check) {
 function socket(origin, namespace, token, options = {}) {
   const s = io(origin + namespace, {
     autoConnect: false, reconnection: false, forceNew: true,
-    ...(token ? { auth: { token } } : {}), ...options,
+    auth: { clientVersion: '5.3.0', token: token || undefined }, ...options,
   });
   sockets.add(s);
   return s;

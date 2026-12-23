@@ -26,7 +26,7 @@ fi
 
 echo "==> [3/5] 验证房主口令登录与 LiveKit Token 签发"
 HOST_RESP=$(curl -kfsS -X POST "${BASE_URL}/api/auth/host" \
-  -H "Content-Type: application/json" \
+  -H "Content-Type: application/json" -H "X-SyncStage-Version: 5.3.0" \
   -d "{\"nickname\":\"HostAdmin\",\"hostPassword\":\"${HOST_PASSWORD}\"}")
 echo "$HOST_RESP" | grep -q '"livekitToken"' && echo "    [OK] 房主登录及双视野 LiveKit Token 签发正常"
 

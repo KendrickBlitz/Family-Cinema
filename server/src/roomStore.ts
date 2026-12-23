@@ -35,7 +35,7 @@ const traitRanges = {
 } as const;
 const traitKeys = Object.keys(traitRanges) as (keyof typeof traitRanges)[];
 
-function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar {
+export function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
   const result = { ...base };
   for (const key of ['jacketColor', 'glowstickColor'] as const) {

@@ -25,6 +25,7 @@ mod sys {
     pub mod config;
     pub mod cookies;
     pub mod device_access;
+    mod passkey;
     pub mod invites;
     pub mod dialogs;
     pub mod firewall;

@@ -167,8 +167,9 @@ interface Window {
     onLiveDanmakuStatus?: (callback: (event: import('./types').LiveDanmakuStatusEvent) => void) => () => void;
     roomInvitation?: (action:'enable'|'disable'|'status'|'take'|'clipboard') =>
       Promise<{enabled?:boolean;invite?:string;code?:number}>;
+    cinemaAccount?: (params:import('./hooks/useCinemaAccount').AccountRequest)=>Promise<import('./hooks/useCinemaAccount').AccountReply>;
     roomDevice?: (params: {
-      origin:string; action:'status'|'create'|'forget'; nickname?:string;
+      origin:string; action:'status'|'create'|'createAccountRoom'|'forget'; nickname?:string;
       avatar?: import('./types').FanAvatar; keyCheck?:string; invitation?:string;
     }) => Promise<Partial<import('./types').AuthSessionBundle> & {ready?:boolean; pending?:boolean; error?:string; reason?:string}>;
     getLocalServerStatus?: () => Promise<LocalServerStatus>;

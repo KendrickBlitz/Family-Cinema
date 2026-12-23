@@ -1,0 +1,108 @@
+# A10 standalone project. Never merge this file with the production compose.
+name: cinema-account-pilot
+x-runtime: &runtime
+  image: node:22-bookworm-slim
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 96
+  cpus: 1
+  mem_limit: 384m
+  entrypoint: ["node", "/app/dist/accountPilot.js"]
+  restart: "no"
+  logging:
+    driver: local
+    options: {max-size: "1m", max-file: "2"}
+x-app: &app
+  type: bind
+  source: ./pilot/app
+  target: /app
+  read_only: true
+  bind: {create_host_path: false}
+services:
+  accounts:
+    <<: *runtime
+    command: ["serve"]
+    environment:
+      LAB_PASSKEY_ORIGIN: ${PILOT_ORIGIN:?Set the independent https pilot origin}
+      LAB_DM_STAGE: pilot
+      LAB_MAIL_PROVIDER: managed
+    networks:
+      edge:
+        aliases: [cinema-account-pilot]
+    volumes:
+      - *app
+      - type: bind
+        source: ./pilot/db
+        target: /pilot
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./pilot/config
+        target: /run/syncstage-pilot
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SYNCSTAGE_MAIL_RUNTIME:?Set the active mail directory}
+        target: /run/syncstage-mail
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SYNCSTAGE_MAIL_KEYS:?Set the runtime key directory}
+        target: /run/syncstage-mail-keys
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3407/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  operator:
+    <<: *runtime
+    profiles: [offline]
+    network_mode: none
+    entrypoint: ["node", "/ops/pilot-ops.mjs"]
+    command: ["status"]
+    logging:
+      driver: none
+    environment:
+      LAB_PASSKEY_ORIGIN: ${PILOT_ORIGIN:?Set the independent https pilot origin}
+    volumes:
+      - *app
+      - type: bind
+        source: ./pilot/private/pilot-ops.mjs
+        target: /ops/pilot-ops.mjs
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./pilot/db
+        target: /pilot
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./pilot/snapshot
+        target: /snapshot
+        bind: {create_host_path: false}
+  restore:
+    <<: *runtime
+    profiles: [offline]
+    network_mode: none
+    command: ["drill"]
+    environment:
+      LAB_PASSKEY_ORIGIN: ${PILOT_ORIGIN:?Set the independent https pilot origin}
+    tmpfs: ["/drill:uid=1000,gid=1000,mode=0700,size=64m,noexec,nosuid,nodev"]
+    volumes:
+      - *app
+      - type: bind
+        source: ./pilot/snapshot
+        target: /snapshot
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./pilot/db
+        target: /latest
+        read_only: true
+        bind: {create_host_path: false}
+networks:
+  edge:
+    external: true
+    name: cinema-updates_default

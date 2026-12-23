@@ -10,14 +10,25 @@ const day = 86_400_000;
 export class DeviceAccess {
   private db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(path: string, pilot=false) {
     this.db = new DatabaseSync(path);
+    const marked=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_pilot'").get();
+    if(marked!==pilot){
+      this.db.close();
+      throw Error('Account pilot and ordinary databases must be kept separate');
+    }
     this.db.exec(`PRAGMA busy_timeout=2000;
       CREATE TABLE IF NOT EXISTS grants (
         id TEXT PRIMARY KEY, label TEXT NOT NULL, invite TEXT UNIQUE,
         created INTEGER NOT NULL, redeemBy INTEGER NOT NULL,
         device TEXT UNIQUE, activated INTEGER, expires INTEGER, revoked INTEGER
       ) STRICT;`);
+  }
+  hasAccountPolicy() {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_policy'").get();
+  }
+  canEnrollPilotDevice() {
+    return !this.hasAccountPolicy() && !!this.db.prepare('SELECT 1 FROM account_pilot WHERE ready=0').get();
   }
   close() { this.db.close(); }
 

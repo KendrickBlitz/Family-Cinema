@@ -1,3 +1,4 @@
+import {requireClient,supportsClient,upgradeReply} from './clientVersion.js';
 import Fastify, { type FastifyRequest, type FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
@@ -202,6 +203,7 @@ async function main() {
   app.post<{
     Body: { nickname?: string; hostPassword?: string; avatar?: Partial<FanAvatar> };
   }>('/api/auth/host', async (req, reply) => {
+    if(!supportsClient(req.headers['x-syncstage-version']))return reply.code(426).send(upgradeReply);
     const nickname = (req.body?.nickname || '').trim().slice(0, 24);
     const pwd = req.body?.hostPassword || '';
     if (!nickname) return reply.code(400).send({ error: '请输入房主昵称' });
@@ -588,6 +590,8 @@ async function main() {
   }, 3000);
 
   const lobbyNs = io.of('/lobby');
+  lobbyNs.use(requireClient);
+  io.use(requireClient);
 
   function broadcastKnockListToHosts() {
     const list = roomStore.listKnocks();

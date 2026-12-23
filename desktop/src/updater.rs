@@ -44,6 +44,11 @@ const MAX_UNPACKED_BYTES: u64 = 105_818_059;
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u64, u64, u64);
 
+pub(crate) fn supports_client_version(input: &str) -> bool {
+    input.len() <= 29 && input.split('.').all(|s| s.len() <= 9)
+        && Version::parse(input).is_ok_and(|v| v >= Version(5, 3, 0))
+}
+
 impl Version {
     fn parse(value: &str) -> Result<Self> {
         let invalid = || anyhow!("无效的版本号：{value}");
@@ -792,6 +797,16 @@ mod tests {
     }
 
     #[test]
+    fn account_version_floor() {
+        for v in ["", "5.2.99", "5.03.0", "5.3.0-dev", "5.3", "1000000000.3.0"] {
+            assert!(!supports_client_version(v));
+        }
+        for v in ["5.3.0", "5.10.0", "6.0.0"] {
+            assert!(supports_client_version(v));
+        }
+    }
+
+    #[test]
     fn compares_numeric_versions() {
         assert!(Version::parse("5.0.10").unwrap() > Version::parse("5.0.2").unwrap());
         assert!(Version::parse("5.10.0").unwrap() > Version::parse("5.2.99").unwrap());
@@ -891,6 +906,7 @@ mod tests {
             local.join("components/rtx/current/nvngx_vsr.dll"),
             local.join("host-device.dat"),
             local.join("host-device.pending"),
+            local.join("cinema-account.dat"),
             local.join("bin/yt-dlp.exe"),
             base.join("resources/bin/rtx/nvngx_vsr.dll"),
             base.join("resources/bin/gaming/component.json"),
@@ -1017,6 +1033,7 @@ mod tests {
             "resources/bin/codec/SyncStageDecode.exe",
             "components/decoder/avcodec-63.dll",
             "host-device.dat",
+            "cinema-account.dat",
             "scripts/manage-room-devices.py",
         ];
         for (index, name) in names.into_iter().enumerate() {

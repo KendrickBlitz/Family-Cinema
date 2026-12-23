@@ -449,6 +449,7 @@
     onWasapiPcm: callback => { listeners.add(callback); return () => listeners.delete(callback); },
     roomInvitation: action => invoke('roomInvitation', { action }),
     roomDevice: params => invoke('roomDevice', params),
+    cinemaAccount: params => invoke('cinemaAccount', params),
     getLocalServerStatus: () => invoke('getLocalServerStatus', {}),
     startLocalServer: (params = {}) => invoke('startLocalServer', params),
     stopLocalServer: () => invoke('stopLocalServer', {}),

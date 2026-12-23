@@ -30,3 +30,21 @@ function Initialize-SyncStageRust {
             ($env:PATH -split ';')[0] -ne $bin) { $env:PATH = "$bin;$env:PATH" }
     }
 }
+
+# Only a workstation explicitly enrolled in private backups runs this check.
+function Invoke-SyncStageReleaseBackup([string]$Target, [string]$UpdatesDirectory) {
+    if (-not $env:APPDATA) { return }
+    $policy = Join-Path $env:APPDATA 'SyncStage3D-Release\backup-policy.json'
+    if (-not (Test-Path -LiteralPath $policy -PathType Leaf)) { return }
+    $config = Get-Content -Raw -LiteralPath $policy | ConvertFrom-Json -ErrorAction Stop
+    if ($config.target -cne $Target -or $config.updatesDirectory -cne $UpdatesDirectory) {
+        throw 'Release target differs from enrolled backup source. Verify workstation settings.'
+    }
+    if ($config.root -notmatch '^[A-Za-z]:\\SyncStage-Backups$') { throw 'Invalid backup location' }
+    $runner = Join-Path $config.root 'ops\run.ps1'
+    if ((Get-FileHash -LiteralPath $runner -ErrorAction Stop).Hash -ne $config.runnerHash) {
+        throw 'Verify the private backup runner before publishing.'
+    }
+    & pwsh.exe -NoProfile -NonInteractive -File $runner release
+    if ($LASTEXITCODE -ne 0) { throw 'Pre-release snapshot or recovery check failed. No upload attempted.' }
+}

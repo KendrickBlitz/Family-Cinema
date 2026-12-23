@@ -22,7 +22,7 @@ const render=()=>view.render(<SideInteractionDock lab nav={{page:'sfx'}} user={i
 window.join=async(url,ticket,key)=>{
   player?.close();socket?.disconnect();
   identity=ticket;roomKey=key;base=url;sounds=[];snapshot=null;
-  socket=io(base,{transports:['websocket'],forceNew:true,auth:{roomCode:ticket.roomCode,token:ticket.token}});
+  socket=io(base,{transports:['websocket'],forceNew:true,auth:{clientVersion:'5.3.0',roomCode:ticket.roomCode,token:ticket.token}});
   player=new RoomSounds({serverUrl:base,key,token:ticket.token,lab:true,clock:()=>offset==null?undefined:Date.now()+offset,
     notice:msg=>events.push({msg})});
   player.volume(.35);

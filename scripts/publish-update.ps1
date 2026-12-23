@@ -2,7 +2,7 @@
 param(
     [string]$Version,
     [string]$Notes = '常规优化与问题修复',
-    [string]$MinSupportedVersion = '5.0.0',
+    [string]$MinSupportedVersion = '5.3.0',
     [switch]$SkipBuild,
     [switch]$DryRun,
     [string]$SshTarget = $env:SYNCSTAGE_UPDATE_SSH,
@@ -27,6 +27,9 @@ if (-not $Version) {
 $versionPattern = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 if ($Version -notmatch $versionPattern -or $MinSupportedVersion -notmatch $versionPattern) {
     throw 'Version and MinSupportedVersion must use major.minor.patch.'
+}
+if ([version]$MinSupportedVersion -lt [version]'5.3.0') {
+    throw 'The first account-enabled client is 5.3.0. Older clients cannot join.'
 }
 if ([version]$MinSupportedVersion -gt [version]$Version) {
     throw 'MinSupportedVersion must be less than or equal to Version.'
@@ -154,6 +157,7 @@ main().catch(error => {
     Write-Host "Manifest: $manifestPath"
 
     if (-not $DryRun) {
+        Invoke-SyncStageReleaseBackup -Target $SshTarget -UpdatesDirectory $RemoteDir
         # Upload to the update directory under a temporary name so a retry never
         # serves a partial ZIP at its public path. Promote the manifest last.
         $remoteZip = "$RemoteDir/.$patchName.$id.tmp"

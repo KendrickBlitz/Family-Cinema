@@ -63,13 +63,13 @@ async function client(label){
 try{
   await build({entryPoints:['web/tests/soundLab.jsx'],bundle:true,minify:true,jsx:'automatic',outfile:path.join(dir,'test.js')});
   const [host,a,b]=await Promise.all(['host','a','b'].map(client));
-  const owner=await (await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},
+  const owner=await (await fetch(url+'/api/rooms',{method:'POST',headers:{'Content-Type':'application/json','X-SyncStage-Version':'5.3.0'},
     body:JSON.stringify({nickname:'Host',keyCheck:await encryptJsonPayload(key,{lab:1})})})).json();
   const join=(js,ticket)=>js('window.join(...'+JSON.stringify([url,ticket,key])+')');
   await join(host,owner);
   async function admit(js,nickname){
     await host('approve()');
-    const lobby=io(url+'/lobby',{transports:['websocket'],auth:{roomCode:owner.roomCode}});
+    const lobby=io(url+'/lobby',{transports:['websocket'],auth:{clientVersion:'5.3.0',roomCode:owner.roomCode}});
     clean.push(()=>lobby.disconnect());
     const approved=once(lobby,'lobby:approved',{signal:AbortSignal.timeout(4500)});
     lobby.emit('lobby:knock',{nickname});

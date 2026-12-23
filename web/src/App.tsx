@@ -1,3 +1,4 @@
+import {clientVersion} from './utils/clientVersion';
 import { RoomSounds, soundInfo } from './utils/roomSounds';
 import { observeRoomExit } from './utils/roomExit';
 import { useRoomPanels } from './components/RoomPanels';
@@ -5,6 +6,8 @@ import { readCinemaView, saveCinemaView } from './utils/cinemaView';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { JoinLobbyModal } from './components/JoinLobbyModal';
+import { coordinator } from './components/RoomLabEntry';
+import { useCinemaAccount } from './hooks/useCinemaAccount';
 import { RoomEntryTransition, type EmblemSnapshot, type RoomEntryPhase, type WordmarkRect } from './components/RoomEntryTransition';
 import { FavoriteTeamDialog } from './components/FavoriteTeamDialog';
 import { HostApprovalBar } from './components/HostApprovalBar';
@@ -172,6 +175,10 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [view, setView] = useState(readCinemaView);
   const [casualAvatar,setCasualAvatar] = useState(readCasualAvatar);
+  const cinemaAccount=useCinemaAccount(coordinator,casualAvatar,favoriteTeam,profile=>{
+    setCasualAvatar(profile?.avatar??readCasualAvatar());
+    setFavoriteTeam(profile?findFavoriteTeam(profile.teamId):loadFavoriteTeam());
+  });
   const [settingsPage,setSettingsPage] = useState<SettingsPage>();
   const lastPage = useRef<SettingsPage>('picture');
   const openSettings = (next:SettingsPage = lastPage.current) => {
@@ -541,7 +548,7 @@ export default function App() {
     const endpoint = auth.roomCode ? new URL(auth.serverUrl) : null;
     const sock = io(endpoint?.origin || auth.serverUrl, {
       ...(endpoint && {path:endpoint.pathname.replace(/\/$/,'')+'/socket.io'}),
-      auth: { token: auth.token, roomCode: auth.roomCode, numberJoin: auth.roomCode ? 1 : undefined },
+      auth: { clientVersion, token: auth.token, roomCode: auth.roomCode, numberJoin: auth.roomCode ? 1 : undefined },
       transports: ['websocket', 'polling'],
     });
     setSocket(sock);
@@ -989,7 +996,7 @@ export default function App() {
         socket.emit('theater:update_avatar',roomAppearance(auth.casualAvatar,team));
       }
       setFavoriteTeam(team);
-      rememberFavoriteTeam(team);
+      if(!cinemaAccount.user)rememberFavoriteTeam(team);
     }} />
   );
 
@@ -1004,9 +1011,9 @@ export default function App() {
       names={{value:showAvatarNames,change:toggleAvatarNames}}
       comments={{value:danmakuEnabled,change:setDanmakuEnabled}}
       avatar={{team:currentTeam,avatar:auth?.casualAvatar??casualAvatar,onSelectTeam:()=>setShowFavoriteTeam(true),
-        identity:auth?.user.nickname,seat:meInRoom?.seatId??undefined,printName:showAvatarNames?auth?.user.nickname:undefined,
+        identity:auth?.user.nickname??cinemaAccount.user?.profile.nickname,seat:meInRoom?.seatId??undefined,printName:showAvatarNames?auth?.user.nickname:undefined,
         onAvatar:patch=>{
-          saveAvatarPatch(patch);
+          if(!cinemaAccount.user)saveAvatarPatch(patch);
           setCasualAvatar(previous=>({...previous,...patch}));
           if(auth){
             const next={...auth.casualAvatar,...patch};
@@ -1058,7 +1065,7 @@ export default function App() {
         {personalSettings}
         {favoriteTeamDialog}
         <div>
-          <JoinLobbyModal onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
+          <JoinLobbyModal account={cinemaAccount} onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
             entryPhase={entryPhase} avatar={casualAvatar} onOpenSettings={()=>openSettings()}
             onOpenTeam={() => setShowFavoriteTeam(true)} />
           {exitNotice && (

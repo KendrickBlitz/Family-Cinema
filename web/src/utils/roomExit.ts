@@ -42,6 +42,7 @@ export function observeRoomExit(socket: Socket, viewer: boolean, exit: (message:
     recover();
   };
   const error = (err: Error) => {
+    if (err.message.startsWith('请先更新 SyncStage')) return finish(err.message);
     if (/SESSION_EXPIRED|UNAUTHORIZED|INVALID_TOKEN/.test(err.message)) {
       finish('房间已关闭或入场凭证已过期，请重新加入。');
     }
