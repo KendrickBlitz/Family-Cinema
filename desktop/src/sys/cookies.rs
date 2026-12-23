@@ -230,10 +230,11 @@ fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<()> {
     let _guard = LOCK.lock().unwrap();
     let mut store = match read(path) {
         Ok(store) => store,
-        Err(error) => {
-            eprintln!("Recovering unreadable cookie store: {error:#}");
+        Err(error) if error.downcast_ref::<std::io::Error>().is_none() => {
+            eprintln!("Recovering corrupt cookie store: {error:#}");
             Store::new()
         }
+        Err(error) => return Err(error),
     };
     change(&mut store);
     let ciphertext = dpapi(&serde_json::to_vec(&store)?, true)?;
@@ -860,6 +861,8 @@ mod tests {
             read(&path).unwrap()["bilibili"].cookie,
             "SESSDATA=ok"
         );
+        // Transient/real IO errors (e.g. reading a directory) must propagate instead of wiping state.
+        assert!(update(&dir, |_| {}).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -143,7 +143,7 @@ impl State {
             return Ok(());
         }
         let [_, _, x, y] = self.size;
-        let result = unsafe {
+        let result: Result<()> = (|| unsafe {
             let out: Output = match object(|p| self.stream.available(p)) {
                 Ok(t) => t,
                 Err(_) => {
@@ -194,7 +194,7 @@ impl State {
             }
             self.output = Some(out);
             Ok(())
-        };
+        })();
         if result.is_err() {
             self.input = None;
         }

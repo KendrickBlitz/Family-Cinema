@@ -101,6 +101,43 @@ impl Drop for Server {
 type App = Arc<Shared>;
 type Params = HashMap<String, String>;
 
+struct ProxyClients {
+    wan: Client,
+    lan: Client,
+    lan_no_loopback: Client,
+}
+
+impl ProxyClients {
+    fn build() -> Result<Self> {
+        let make = |allow_lan, block_loopback| {
+            Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(ProxyDns {
+                    allow_lan,
+                    block_loopback,
+                }))
+                .build()
+        };
+        Ok(Self {
+            wan: make(false, true)?,
+            lan: make(true, false)?,
+            lan_no_loopback: make(true, true)?,
+        })
+    }
+
+    fn select(&self, allow_lan: bool, url: &Url) -> &Client {
+        if !allow_lan {
+            &self.wan
+        } else if url.port_or_known_default() == Some(7880) {
+            &self.lan_no_loopback
+        } else {
+            &self.lan
+        }
+    }
+}
+
 struct Shared {
     cfg: Settings,
     e2ee: bool,
@@ -108,7 +145,7 @@ struct Shared {
     sound_limit: usize,
     sound_cooldown: u64,
     client: Client,
-    proxy_client: Client,
+    proxy_clients: ProxyClients,
     room: Mutex<RoomStore>,
     nas: NasLibrary,
     sounds: SoundboardStore,
@@ -164,12 +201,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         sounds,
         io,
         stop: stop.clone(),
-        proxy_client: Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(ProxyDns))
-            .build()?,
+        proxy_clients: ProxyClients::build()?,
         sound_cooldown: setting("SOUND_COOLDOWN_MS", 3000),
     });
     socket_events::register(&app);
@@ -690,18 +722,39 @@ fn is_metadata(ip: IpAddr) -> bool {
     }
 }
 
-struct ProxyDns;
+struct ProxyDns {
+    allow_lan: bool,
+    block_loopback: bool,
+}
+impl ProxyDns {
+    fn allowed(&self, ip: IpAddr) -> bool {
+        if is_metadata(ip) {
+            return false;
+        }
+        if !self.allow_lan && is_private_or_loopback(ip) {
+            return false;
+        }
+        if self.block_loopback && ip.to_canonical().is_loopback() {
+            return false;
+        }
+        true
+    }
+}
 impl reqwest::dns::Resolve for ProxyDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = ProxyDns {
+            allow_lan: self.allow_lan,
+            block_loopback: self.block_loopback,
+        };
         Box::pin(async move {
             let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|address| !is_metadata(address.ip()))
+                .filter(|address| policy.allowed(address.ip()))
                 .collect();
             if addresses.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "禁止代理元数据地址",
+                    "禁止代理元数据、内网或 LiveKit 内部地址",
                 )
                 .into());
             }
@@ -740,13 +793,13 @@ async fn proxy(
     }
     let referer = param(&query, "referer").trim();
     let token = request_token(&headers, &query);
-    proxy_upstream(&app.proxy_client, url, referer, token, &headers, allow_lan)
+    proxy_upstream(&app.proxy_clients, url, referer, token, &headers, allow_lan)
         .await
         .map_err(|err| ApiError(StatusCode::BAD_GATEWAY, err.to_string()))
 }
 
 async fn proxy_upstream(
-    client: &Client,
+    clients: &ProxyClients,
     mut url: Url,
     referer: &str,
     token: &str,
@@ -758,25 +811,7 @@ async fn proxy_upstream(
             !forbidden_target(&url, allow_lan),
             "禁止代理递归、元数据或内网地址"
         );
-        if (!allow_lan || url.port_or_known_default() == Some(7880))
-            && let Some(host) = url.host_str()
-            && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
-        {
-            let resolved =
-                tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(80))).await?;
-            for addr in resolved {
-                if !allow_lan {
-                    ensure!(
-                        !is_private_or_loopback(addr.ip()),
-                        "禁止外网观众代理内网主机"
-                    );
-                } else if addr.ip().to_canonical().is_loopback()
-                    && url.port_or_known_default() == Some(7880)
-                {
-                    bail!("禁止代理 LiveKit 内部接口");
-                }
-            }
-        }
+        let client = clients.select(allow_lan, &url);
         let mut request = client.get(url.clone()).header(header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         if !referer.is_empty() {
@@ -1045,6 +1080,33 @@ mod tests {
         assert!(forbidden_target(&link_local_v6, true));
         assert!(forbidden_target(&livekit_ip, true));
         assert!(forbidden_target(&livekit_host, true));
+
+        let wan_dns = ProxyDns {
+            allow_lan: false,
+            block_loopback: true,
+        };
+        let lan_dns = ProxyDns {
+            allow_lan: true,
+            block_loopback: false,
+        };
+        let lan_7880_dns = ProxyDns {
+            allow_lan: true,
+            block_loopback: true,
+        };
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let private_ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let meta_ip: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(wan_dns.allowed(public_ip));
+        assert!(!wan_dns.allowed(loopback_ip));
+        assert!(!wan_dns.allowed(private_ip));
+        assert!(!wan_dns.allowed(meta_ip));
+        assert!(lan_dns.allowed(loopback_ip));
+        assert!(lan_dns.allowed(private_ip));
+        assert!(!lan_dns.allowed(meta_ip));
+        assert!(!lan_7880_dns.allowed(loopback_ip));
+        assert!(lan_7880_dns.allowed(private_ip));
+        assert!(!lan_7880_dns.allowed(meta_ip));
     }
 
     #[test]
