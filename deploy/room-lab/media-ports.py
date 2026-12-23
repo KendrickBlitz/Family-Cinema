@@ -1,10 +1,12 @@
 """Manage only the three SyncStageLab mappings on our home gateway."""
 import ipaddress
 from lab_network import addresses
+import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as E
@@ -51,9 +53,17 @@ if sys.argv[1]=='refresh':
  if len(old)!=1: raise SystemExit('missing or duplicate NODE_IP')
  if old[0]!='NODE_IP='+ip:
   lines[lines.index(old[0])]='NODE_IP='+ip
-  temp=env.with_suffix('.tmp')
-  with temp.open('x') as out:
-   temp.chmod(0o600)
-   out.write('\n'.join(lines)+'\n')
-  temp.replace(env)
+  temp=None
+  try:
+   with tempfile.NamedTemporaryFile(mode='w',dir=directory,prefix=env.name+'.',suffix='.tmp',delete=False) as out:
+    temp=Path(out.name)
+    temp.chmod(0o600)
+    out.write('\n'.join(lines)+'\n')
+    out.flush()
+    os.fsync(out.fileno())
+   os.replace(temp,env)
+  except BaseException:
+   if temp is not None:
+    temp.unlink(missing_ok=True)
+   raise
   subprocess.run(['docker','compose','--profile','media','up','-d','--force-recreate','livekit'],cwd=directory,check=True)

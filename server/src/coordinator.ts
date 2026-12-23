@@ -7,6 +7,7 @@ import cors from '@fastify/cors';
 import serveStatic from '@fastify/static';
 import { Server } from 'socket.io';
 import { TheaterRoomStore, TOTAL_THEATER_SEATS } from './roomStore.js';
+import { resolveSocketIp } from './nasLibrary.js';
 import type { ApprovedSession, FanAvatar } from './types.js';
 
 import { labSounds } from './labSounds.js';
@@ -72,13 +73,25 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
     root: fileURLToPath(new URL('../assets/builtin-sounds/',import.meta.url)),
     prefix: '/uploads/sounds/', decorateReply: !webRoot,
   });
+  const MAX_ROOM_SOCKETS = 128;
+  const MAX_LOBBY_SOCKETS = 64;
+  const MAX_LOBBY_PER_IP = 8;
+  const lobbyByIp = new Map<string, number>();
   const io = new Server(app.server, {
     connectTimeout: 8000, transports: ['websocket'],
     maxHttpBufferSize: 256 * 1024, cors: { origin: allowed },
-    allowRequest: (request, done) => done(null, io.engine.clientsCount < 128 && (!request.headers.origin || allowed.test(request.headers.origin))),
+    allowRequest: (request, done) => done(null, io.engine.clientsCount < MAX_ROOM_SOCKETS + MAX_LOBBY_SOCKETS && (!request.headers.origin || allowed.test(request.headers.origin))),
   });
   const lobby = io.of('/lobby');
   lobby.use(requireClient);
+  lobby.use((socket, next) => {
+    const ip = resolveSocketIp(socket.handshake.address, socket.handshake.headers['x-forwarded-for']);
+    if (lobby.sockets.size >= MAX_LOBBY_SOCKETS || (lobbyByIp.get(ip) || 0) >= MAX_LOBBY_PER_IP) {
+      return next(new Error('大厅等待人数已满，请稍后再试'));
+    }
+    socket.data.lobbyIp = ip;
+    next();
+  });
   io.use(requireClient);
   const audio = labSounds(app,io,rooms);
   // Bound to approved sessions, never to caller-supplied identities or room codes.
@@ -189,6 +202,19 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
   });
 
   lobby.on('connection', socket => {
+    const lobbyIp = (socket.data.lobbyIp as string) || resolveSocketIp(socket.handshake.address, socket.handshake.headers['x-forwarded-for']);
+    if (lobby.sockets.size > MAX_LOBBY_SOCKETS || (lobbyByIp.get(lobbyIp) || 0) >= MAX_LOBBY_PER_IP) {
+      socket.emit('lobby:error',{message:'大厅等待人数已满，请稍后再试'});
+      socket.disconnect(true);
+      return;
+    }
+    lobbyByIp.set(lobbyIp, (lobbyByIp.get(lobbyIp) || 0) + 1);
+    const releaseLobby = () => {
+      const nextCount = (lobbyByIp.get(lobbyIp) || 1) - 1;
+      if (nextCount <= 0) lobbyByIp.delete(lobbyIp);
+      else lobbyByIp.set(lobbyIp, nextCount);
+    };
+    socket.once('disconnect', releaseLobby);
     const room = rooms.get(socket.handshake.auth?.roomCode);
     if (!room) {
       socket.emit('lobby:error',{message:'房间不存在或已关闭'});
@@ -222,6 +248,7 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
   });
 
   io.use((socket, next) => {
+    if (io.sockets.sockets.size >= MAX_ROOM_SOCKETS) return next(new Error('ROOM_CAPACITY_FULL'));
     const {roomCode,token} = socket.handshake.auth || {};
     const room = rooms.get(roomCode);
     const session = room?.sessions.get(token);
@@ -365,12 +392,16 @@ export async function createCoordinator({ graceMs = 60000, webRoot = '', limit =
         state(room);
       });
       socket.on('screenshare:announce',p=>{
-        if (!session.canScreenShare || typeof p?.active !== 'boolean') return;
+        if (!active() || !session.canScreenShare || typeof p?.active !== 'boolean') return;
+        const currentSharer = store.getSnapshot().screenSharerIdentity;
+        if (p.active && currentSharer && currentSharer !== userId) return;
+        if (!p.active && currentSharer !== userId) return;
         store.setScreenShareState({active:p.active,sharerIdentity:userId,sharerName:nickname});
         state(room);
       });
       socket.on('room:set_screen_transform',p=>{
-        if (session.canScreenShare && p && typeof p === 'object') { store.setScreenTransform(p); state(room); }
+        const currentSharer = store.getSnapshot().screenSharerIdentity;
+        if (active() && (host || currentSharer === userId) && p && typeof p === 'object') { store.setScreenTransform(p); state(room); }
       });
       let lastClip = 0;
       socket.on('theater:voice_clip_relay',p=>{

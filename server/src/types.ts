@@ -124,6 +124,7 @@ export interface ActiveNasMovieState {
 
 export interface RoomStateSnapshot {
   deployMode: string;
+  publicMode?: boolean;
   e2eeRequired: boolean;
   homeUploadLimitMbps: number;
   wanEgressMbps: number;

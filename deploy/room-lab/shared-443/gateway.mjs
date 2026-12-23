@@ -15,7 +15,7 @@ export function classify(header) {
   const type=header.readUInt16BE(0);
   if((type===1 || type===3) && header.readUInt16BE(2)%4===0 &&
       header.readUInt32BE(4)===0x2112a442) return 'turn';
-  if(/^(GET |HEAD |POST |OPTIONS )/.test(header.toString('latin1',0,8))) return 'http';
+  if(/^(GET |HEAD |POST |DELETE |OPTIONS )/.test(header.toString('latin1',0,8))) return 'http';
   return 'reject';
 }
 

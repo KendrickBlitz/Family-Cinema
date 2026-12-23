@@ -16,9 +16,14 @@ type Bank=Map<string,{item:SoundItem; bytes:Buffer}>;
 
 // Use the existing /api/sounds proxy path. A ticket never goes in the URL.
 // Binary transfers stay off the room's latency-sensitive Socket.IO channel.
+const UPLOAD_TIMEOUT_MS=20_000;
+const MAX_PENDING_GLOBAL=4;
+
 export function labSounds(app:FastifyInstance,io:Server,rooms:Map<string,Room>){
   const banks=new Map<Room,Bank>();
-  const pending=new Set<Room>();
+  const pendingByRoom=new Map<Room,number>();
+  const pendingByUser=new Set<ApprovedSession>();
+  let pendingTotal=0;
   const nextUpload=new WeakMap<ApprovedSession,number>();
   const nextPlay=new WeakMap<ApprovedSession,number>();
   const nextMusic=new WeakMap<Room,number>();
@@ -90,16 +95,38 @@ export function labSounds(app:FastifyInstance,io:Server,rooms:Map<string,Room>){
         return reply.code(400).send({error:'缺少加密音频信息'});
       if(!Number.isSafeInteger(n)||n<=36||n>(req.query.category==='bgm'?8:2)*MiB+36)
         return reply.code(413).send({error:'音效上限 2 MiB，歌曲上限 8 MiB'});
-      if(pending.has(room)||pending.size>=4||Date.now()<(nextUpload.get(user)??0))
+      const isHost=user===room.host;
+      const roomPending=pendingByRoom.get(room)??0;
+      const roomCap=isHost?2:1;
+      if(pendingByUser.has(user)||roomPending>=roomCap||pendingTotal>=MAX_PENDING_GLOBAL||Date.now()<(nextUpload.get(user)??0))
         return reply.code(429).send({error:'上传繁忙，请稍后重试'});
       if(full(room,n))return reply.code(409).send({error:'音频空间已满，请先移除旧音频'});
-      pending.add(room);
+      pendingByUser.add(user);
+      pendingByRoom.set(room,roomPending+1);
+      pendingTotal++;
       nextUpload.set(user,Date.now()+1000);
+      let released=false;
       const release=()=>{
-        pending.delete(room);
+        if(released)return;
+        released=true;
+        clearTimeout(timer);
+        pendingByUser.delete(user);
+        const left=(pendingByRoom.get(room)??1)-1;
+        if(left<=0)pendingByRoom.delete(room);
+        else pendingByRoom.set(room,left);
+        pendingTotal=Math.max(0,pendingTotal-1);
         reply.raw.off('finish',release);
         reply.raw.off('close',release);
       };
+      const timer=setTimeout(()=>{
+        release();
+        if(!reply.raw.headersSent&&!reply.raw.writableEnded){
+          reply.raw.writeHead(408,{'content-type':'application/json; charset=utf-8'});
+          reply.raw.end(JSON.stringify({error:'上传超时，请重试'}));
+        }
+        if(!req.raw.destroyed)req.raw.destroy(new Error('sound upload timeout'));
+      },UPLOAD_TIMEOUT_MS);
+      timer.unref?.();
       reply.raw.once('finish',release).once('close',release);
     }
   },async(req,reply)=>{

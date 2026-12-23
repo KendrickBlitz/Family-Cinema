@@ -1,4 +1,4 @@
-import {requireClient,supportsClient,upgradeReply} from './clientVersion.js';
+import {minimumClient,requireClient,supportsClient,upgradeReply} from './clientVersion.js';
 import Fastify, { type FastifyRequest, type FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import { TheaterRoomStore } from './roomStore.js';
 import {
   createLivekitParticipantToken,
@@ -19,7 +20,7 @@ import {
   updateLivekitScreenSharePermission,
 } from './livekit.js';
 import { SoundboardStore } from './soundboard.js';
-import { NasLibraryManager, isLanAddress } from './nasLibrary.js';
+import { NasLibraryManager, isLanAddress, resolveSocketIp } from './nasLibrary.js';
 import { resolveStreamUrl } from './streamResolver.js';
 import type {
   ApprovedSession,
@@ -38,6 +39,7 @@ const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT || 3001);
 const DEPLOY_MODE = process.env.DEPLOY_MODE || 'home_hybrid';
+const PUBLIC_MODE = process.env.PUBLIC_MODE === 'true';
 const CLOUD_FORCE_E2EE =
   process.env.CLOUD_FORCE_E2EE && process.env.CLOUD_FORCE_E2EE.trim() !== ''
     ? process.env.CLOUD_FORCE_E2EE.trim() === 'true'
@@ -65,6 +67,80 @@ function maskIp(ip: string): string {
   const parts = clean.split('.');
   if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`;
   return clean.slice(0, 10) + '***';
+}
+
+function normalizeIpv4Mapped(host: string): string {
+  const dotted = /^(?:::|(?:0{1,4}:){5})ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(host);
+  if (dotted) return dotted[1];
+  const hex = /^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return host;
+}
+
+function isBlockedProxyHost(hostname: string, port: string, allowPrivate: boolean): boolean {
+  const rawHost = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!rawHost) return true;
+  const host = normalizeIpv4Mapped(rawHost);
+
+  const ipVer = isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    // Link-local / cloud metadata is always blocked, even for LAN callers.
+    if (a === 169 && b === 254) return true;
+    const isPrivateV4 =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168);
+    if (isPrivateV4 && port === '7880') return true;
+    if (!allowPrivate && isPrivateV4) return true;
+    return false;
+  }
+
+  if (ipVer === 6) {
+    // IPv6 link-local (fe80::/10) is always blocked, even for LAN callers.
+    if (/^fe[89ab][0-9a-f]?:/.test(host)) return true;
+    const isLoopbackOrPrivateV6 =
+      host === '::' ||
+      host === '::1' ||
+      host === '0:0:0:0:0:0:0:0' ||
+      host === '0:0:0:0:0:0:0:1' ||
+      /^f[cd][0-9a-f]{0,2}:/.test(host);
+    if (isLoopbackOrPrivateV6 && port === '7880') return true;
+    if (!allowPrivate && isLoopbackOrPrivateV6) return true;
+    return false;
+  }
+
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    if (port === '7880') return true;
+    if (!allowPrivate) return true;
+  }
+  return false;
+}
+
+function validateProxyUrl(raw: string, allowPrivate: boolean): URL {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅允许代理 HTTP(S) 地址');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('禁止代理含凭据的 URL');
+  }
+  if (parsed.pathname.startsWith('/api/stream/proxy')) {
+    throw new Error('禁止代理递归地址');
+  }
+  if (isBlockedProxyHost(parsed.hostname, parsed.port, allowPrivate)) {
+    throw new Error('禁止代理内网或元数据地址');
+  }
+  return parsed;
 }
 
 function inferLivekitWsUrl(
@@ -104,10 +180,14 @@ function inferLivekitWsUrl(
 
 async function main() {
   // 云服务器零知识隐私增强：生产云模式下可关闭详细 URL 请求日志，避免落盘访问轨迹
-  const app = Fastify({ logger: DEPLOY_MODE !== 'cloud', trustProxy: true });
+  const app = Fastify({
+    logger: DEPLOY_MODE !== 'cloud',
+    trustProxy: (address: string) => isLanAddress(address),
+  });
   const roomStore = new TheaterRoomStore({
     reconnectGraceSec: RECONNECT_GRACE_SEC,
     deployMode: DEPLOY_MODE,
+    publicMode: PUBLIC_MODE,
     e2eeRequired: CLOUD_FORCE_E2EE,
     homeUploadLimitMbps: HOME_UPLOAD_LIMIT_MBPS,
   });
@@ -143,7 +223,7 @@ async function main() {
     exposedHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges'],
   });
   await app.register(multipart, {
-    limits: { fileSize: MAX_SOUND_SIZE_MB * 1024 * 1024 },
+    limits: { files: 1, fileSize: MAX_SOUND_SIZE_MB * 1024 * 1024 },
   });
   await app.register(fastifyStatic, {
     root: path.join(DATA_DIR, 'sounds'),
@@ -191,7 +271,8 @@ async function main() {
   app.get('/api/health', async (req) => ({
     status: 'ok',
     service: 'SyncStage-3D',
-    version: '5.0.0-e2ee',
+    version: minimumClient,
+    minSupportedVersion: minimumClient,
     deployMode: DEPLOY_MODE,
     e2eeRequired: CLOUD_FORCE_E2EE,
     clientIsLan: isLanAddress(req.ip),
@@ -337,7 +418,7 @@ async function main() {
   }>('/api/nas/subtitle/:ticket', async (req, reply) => {
     const session = verifyRequestSession(req, reply);
     if (!session) return;
-    return await nasManager.streamSubtitle(reply, req.params.ticket);
+    return await nasManager.streamSubtitle(req, reply, req.params.ticket);
   });
 
   // ==================== Fy1Sync 风格多平台直播/点播选流解析与本地防盗链代理 ====================
@@ -375,16 +456,12 @@ async function main() {
     if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
       return reply.code(400).send({ error: '缺少有效代理目标地址' });
     }
+    const allowPrivate = isLanAddress(req.ip);
+    let currentUrl: URL;
     try {
-      const parsedTarget = new URL(targetUrl);
-      if (
-        parsedTarget.pathname.startsWith('/api/stream/proxy') ||
-        parsedTarget.hostname === '169.254.169.254'
-      ) {
-        return reply.code(400).send({ error: '禁止代理递归或元数据地址' });
-      }
-    } catch {
-      return reply.code(400).send({ error: '无效的代理目标 URL' });
+      currentUrl = validateProxyUrl(targetUrl, allowPrivate);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : '无效的代理目标 URL' });
     }
 
     const referer = (req.query.referer || '').trim();
@@ -404,6 +481,7 @@ async function main() {
     }
 
     const abortController = new AbortController();
+    const connectTimer = setTimeout(() => abortController.abort(), 15_000);
     let streamReadable: import('node:stream').Readable | null = null;
     const onClientClose = () => {
       if (!reply.raw.writableEnded) {
@@ -414,22 +492,78 @@ async function main() {
     req.raw.on('close', onClientClose);
 
     try {
-      const upstream = await fetch(targetUrl, {
-        headers,
-        redirect: 'follow',
-        signal: abortController.signal,
-      });
+      let upstream: Response | null = null;
+      for (let hops = 0; hops <= 10; hops++) {
+        const res = await fetch(currentUrl.toString(), {
+          headers,
+          redirect: 'manual',
+          signal: abortController.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location');
+          if (!location) {
+            upstream = res;
+            break;
+          }
+          res.body?.cancel().catch(() => {});
+          if (hops === 10) {
+            clearTimeout(connectTimer);
+            req.raw.off('close', onClientClose);
+            return reply.code(502).send({ error: '上游重定向次数过多' });
+          }
+          try {
+            currentUrl = validateProxyUrl(new URL(location, currentUrl).toString(), allowPrivate);
+          } catch (err) {
+            clearTimeout(connectTimer);
+            req.raw.off('close', onClientClose);
+            return reply.code(400).send({ error: err instanceof Error ? err.message : '重定向目标受限' });
+          }
+          continue;
+        }
+        upstream = res;
+        break;
+      }
+      clearTimeout(connectTimer);
+      if (!upstream) {
+        req.raw.off('close', onClientClose);
+        return reply.code(502).send({ error: '上游重定向次数过多' });
+      }
+      const finalUrl = currentUrl.toString();
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
       const isM3u8 =
-        targetUrl.toLowerCase().includes('.m3u8') ||
+        currentUrl.pathname.toLowerCase().endsWith('.m3u8') ||
         contentType.toLowerCase().includes('mpegurl');
 
       reply.header('Access-Control-Allow-Origin', '*');
       reply.header('Cache-Control', 'no-cache');
 
       if (isM3u8 && upstream.ok) {
-        const text = await upstream.text();
-        const base = upstream.url || targetUrl;
+        const clHeader = Number(upstream.headers.get('content-length') || 0);
+        if (clHeader > 4 * 1024 * 1024) {
+          upstream.body?.cancel().catch(() => {});
+          req.raw.off('close', onClientClose);
+          return reply.code(502).send({ error: '播放列表体积超出 4MB 上限' });
+        }
+        const reader = upstream.body?.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > 4 * 1024 * 1024) {
+                reader.cancel().catch(() => {});
+                req.raw.off('close', onClientClose);
+                return reply.code(502).send({ error: '播放列表体积超出 4MB 上限' });
+              }
+              chunks.push(value);
+            }
+          }
+        }
+        const text = Buffer.concat(chunks).toString('utf8');
+        const base = finalUrl;
         const makeProxyUrl = (rel: string) => {
           const abs = new URL(rel, base).toString();
           const qs = new URLSearchParams({ url: abs, token });
@@ -470,6 +604,7 @@ async function main() {
       });
       return reply.send(streamReadable);
     } catch (err) {
+      clearTimeout(connectTimer);
       req.raw.off('close', onClientClose);
       if (abortController.signal.aborted || reply.raw.writableEnded) {
         return;
@@ -489,11 +624,14 @@ async function main() {
     const session = verifyRequestSession(req, reply);
     if (!session) return;
 
+    const allowedCategories: SoundCategory[] = ['meme', 'cheer', 'boo', 'custom', 'bgm'];
     const fields: Record<string, string> = {};
     let fileBuf: Buffer | null = null;
     let originalFilename = 'audio';
     try {
-      for await (const part of req.parts()) {
+      for await (const part of req.parts({
+        limits: { files: 1, fileSize: MAX_SOUND_SIZE_MB * 1024 * 1024 },
+      })) {
         if (part.type === 'file') {
           originalFilename = part.filename || 'audio';
           fileBuf = await part.toBuffer();
@@ -507,6 +645,12 @@ async function main() {
 
     if (!fileBuf) return reply.code(400).send({ error: '未检测到音频文件' });
 
+    const rawCategory = (fields.category || 'custom').trim();
+    if (!allowedCategories.includes(rawCategory as SoundCategory)) {
+      return reply.code(400).send({ error: '无效的音频分类' });
+    }
+    const category = rawCategory as SoundCategory;
+
     const isEncrypted = fields.encrypted === 'true';
 
     if (CLOUD_FORCE_E2EE && !isEncrypted) {
@@ -519,7 +663,6 @@ async function main() {
     await fsp.writeFile(tmpPath, fileBuf);
 
     const name = fields.name || originalFilename.replace(/\.[^.]+$/, '');
-    const category = (fields.category || 'custom') as SoundCategory;
     const emoji = fields.emoji || '🔊';
 
     try {
@@ -616,8 +759,10 @@ async function main() {
           lobbySocket.emit('lobby:error', { message: '请输入昵称后再敲门' });
           return;
         }
-        const xff = (lobbySocket.handshake.headers['x-forwarded-for'] as string | undefined) || '';
-        const rawIp = xff || lobbySocket.handshake.address;
+        const rawIp = resolveSocketIp(
+          lobbySocket.handshake.address,
+          lobbySocket.handshake.headers['x-forwarded-for']
+        );
         const item = roomStore.enqueueKnock({
           lobbySocketId: lobbySocket.id,
           nickname,
@@ -681,8 +826,9 @@ async function main() {
 
   io.on('connection', (socket) => {
     const session = socket.data.session as ApprovedSession;
-    const xff = (socket.handshake.headers['x-forwarded-for'] as string | undefined) || '';
-    const clientLan = isLanAddress(xff || socket.handshake.address);
+    const clientLan = isLanAddress(
+      resolveSocketIp(socket.handshake.address, socket.handshake.headers['x-forwarded-for'])
+    );
     roomStore.bindSocket(session.sessionId, socket.id, clientLan);
 
     socket.emit('room:state', snapshotNow());
@@ -732,11 +878,18 @@ async function main() {
 
         const hostHdr = guestLobbySock.handshake.headers.host as string | undefined;
         const originHdr = guestLobbySock.handshake.headers.origin as string | undefined;
-        const livekitToken = await createLivekitParticipantToken({
-          identity: guestSession.userId,
-          name: guestSession.nickname,
-          canScreenShare: guestSession.canScreenShare,
-        });
+        let livekitToken: string;
+        try {
+          livekitToken = await createLivekitParticipantToken({
+            identity: guestSession.userId,
+            name: guestSession.nickname,
+            canScreenShare: guestSession.canScreenShare,
+          });
+        } catch {
+          roomStore.revokeSession(guestSession.sessionId);
+          guestLobbySock.emit('lobby:error', { message: '媒体授权失败，请重试' });
+          return;
+        }
 
         if (!roomStore.validateSession(guestSession.sessionId)) {
           guestLobbySock.emit('lobby:rejected', {reason:'房主已结束放映'});
@@ -883,7 +1036,7 @@ async function main() {
     socket.on('player:sync_all_live', () => {
       const snap = snapshotNow();
       if (snap.sourceMode === 'webrtc_screenshare') return;
-      if (snap.sourceMode === 'direct_stream' && !snap.streamUrl) return;
+      if (snap.sourceMode === 'direct_stream' && !snap.streamUrl && !snap.encryptedMediaEnvelope) return;
       const now = Date.now();
       const prev = lastSyncAllAt.get(session.userId) || 0;
       if (session.role !== 'host' && now - prev < 3000) return;
@@ -999,9 +1152,10 @@ async function main() {
     socket.on(
       'theater:voice_clip_relay',
       (payload: { encryptedAudioB64?: string; plainAudioB64?: string; mimeType?: string }) => {
-        if (CLOUD_FORCE_E2EE && !payload?.encryptedAudioB64) return;
-        const b64 = payload?.encryptedAudioB64 || payload?.plainAudioB64 || '';
-        if (!b64 || b64.length > 380_000) return;
+        const enc = typeof payload?.encryptedAudioB64 === 'string' ? payload.encryptedAudioB64 : '';
+        const plain = typeof payload?.plainAudioB64 === 'string' ? payload.plainAudioB64 : '';
+        if (CLOUD_FORCE_E2EE && !enc) return;
+        if ((!enc && !plain) || enc.length > 380_000 || plain.length > 380_000) return;
 
         const snap = snapshotNow();
         const member = snap.members.find((m) => m.userId === session.userId);
@@ -1011,8 +1165,8 @@ async function main() {
           nickname: session.nickname,
           badgeText: member?.avatar.badgeText || session.nickname,
           seatId: member?.seatId ?? null,
-          encryptedAudioB64: payload?.encryptedAudioB64 || undefined,
-          plainAudioB64: CLOUD_FORCE_E2EE ? undefined : payload?.plainAudioB64,
+          encryptedAudioB64: enc || undefined,
+          plainAudioB64: CLOUD_FORCE_E2EE ? undefined : (plain || undefined),
           mimeType: payload?.mimeType || 'audio/webm',
           timestamp: Date.now(),
         });
