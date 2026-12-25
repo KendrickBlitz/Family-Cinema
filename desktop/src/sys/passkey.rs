@@ -15,12 +15,59 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
-static CANCEL: Mutex<Option<watch::Sender<bool>>> = Mutex::new(None);
+struct CancelState {
+    attempt: u64,
+    cancelled_gen: u64,
+    active: Option<(u64, watch::Sender<bool>)>,
+}
+
+impl CancelState {
+    const fn new() -> Self {
+        Self {
+            attempt: 0,
+            cancelled_gen: 0,
+            active: None,
+        }
+    }
+    fn begin(&mut self) -> u64 {
+        self.cancel();
+        self.attempt += 1;
+        self.attempt
+    }
+    fn cancel(&mut self) {
+        self.cancelled_gen = self.attempt;
+        if let Some((_, tx)) = self.active.as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+    fn is_cancelled(&self, id: u64) -> bool {
+        self.cancelled_gen >= id
+    }
+    fn install(&mut self, id: u64, tx: watch::Sender<bool>) -> bool {
+        if self.is_cancelled(id) {
+            return false;
+        }
+        self.active = Some((id, tx));
+        true
+    }
+    fn clear(&mut self, id: u64) {
+        if self.active.as_ref().is_some_and(|(active, _)| *active == id) {
+            self.active = None;
+        }
+    }
+}
+
+static CANCEL: Mutex<CancelState> = Mutex::new(CancelState::new());
+
+struct CancelGuard(u64);
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        CANCEL.lock().unwrap().clear(self.0);
+    }
+}
 
 pub fn cancel() {
-    if let Some(tx) = CANCEL.lock().unwrap().as_ref() {
-        let _ = tx.send(true);
-    }
+    CANCEL.lock().unwrap().cancel();
 }
 
 fn valid(v: &str) -> bool {
@@ -51,11 +98,15 @@ fetch('/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body
 .catch(()=>document.querySelector('p').textContent='请回到影院确认状态，或重新发起验证。')
 </script></html>"#;
 
-async fn wait(
+async fn wait_for(
     origin: &str,
     id: &str,
+    attempt: u64,
     open: impl FnOnce(&str) -> Result<()> + Send,
 ) -> Result<String> {
+    if CANCEL.lock().unwrap().is_cancelled(attempt) {
+        bail!("已取消通行密钥验证");
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let host = format!("127.0.0.1:{port}");
@@ -100,7 +151,10 @@ async fn wait(
         .route("/handoff", post(handoff))
         .layer(axum::extract::DefaultBodyLimit::max(512));
     let (tx, mut stop) = watch::channel(false);
-    *CANCEL.lock().unwrap() = Some(tx);
+    if !CANCEL.lock().unwrap().install(attempt, tx) {
+        bail!("已取消通行密钥验证");
+    }
+    let _cancel_guard = CancelGuard(attempt);
     open(&url).map_err(|_| anyhow::anyhow!("无法打开默认浏览器，请检查浏览器设置"))?;
     let (end, done) = oneshot::channel::<()>();
     let serve = axum::serve(listener, app).with_graceful_shutdown(async {
@@ -125,6 +179,7 @@ pub async fn confirm(
     origin: &str,
     body: &mut Value,
 ) -> Result<Option<Value>> {
+    let attempt = CANCEL.lock().unwrap().begin();
     let response = req
         .try_clone()
         .context("无法开始验证")?
@@ -141,15 +196,18 @@ pub async fn confirm(
             json!({"error":data["error"].as_str().unwrap_or("请重新登录后再试"),"status":status}),
         ));
     }
+    if CANCEL.lock().unwrap().is_cancelled(attempt) {
+        bail!("已取消通行密钥验证");
+    }
     let id = data["id"].as_str().context("通行密钥请求无效")?;
     let secret = data["verifier"]
         .as_str()
         .filter(|v| valid(v))
         .context("请求无效")?;
     #[cfg(not(test))]
-    let ticket = wait(origin, id, super::dialogs::open_url).await?;
+    let ticket = wait_for(origin, id, attempt, super::dialogs::open_url).await?;
     #[cfg(test)]
-    let ticket = wait(origin, id, |url| {
+    let ticket = wait_for(origin, id, attempt, |url| {
         ensure!(
             origin == super::device_access::LOCAL,
             "isolated origin required"
@@ -158,6 +216,7 @@ pub async fn confirm(
         Ok(())
     })
     .await?;
+    ensure!(!CANCEL.lock().unwrap().is_cancelled(attempt), "已取消通行密钥验证");
     body["ticket"] = json!(ticket);
     body["verifier"] = json!(secret);
     Ok(None)
@@ -202,7 +261,8 @@ mod tests {
     async fn browser_return_is_local_bound_and_single_use() {
         let handle = "e".repeat(64);
         assert!(browser("https://example.org", &handle, 3407, &handle).is_err());
-        let result = wait(super::super::device_access::LOCAL, &handle, |url| {
+        let attempt = CANCEL.lock().unwrap().begin();
+        let result = wait_for(super::super::device_access::LOCAL, &handle, attempt, |url| {
             let url = reqwest::Url::parse(url)?;
             let info = url.fragment().unwrap().split('.').collect::<Vec<_>>();
             let origin = format!("http://127.0.0.1:{}", info[1]);
@@ -230,5 +290,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, "c".repeat(64));
+    }
+
+    #[test]
+    fn cancel_generation_blocks_open_and_clears_active_slot() {
+        let mut state = CancelState::new();
+        let gen1 = state.begin();
+        state.cancel();
+        let (tx1, _rx1) = watch::channel(false);
+        assert!(state.is_cancelled(gen1));
+        assert!(!state.install(gen1, tx1));
+        assert!(state.active.is_none());
+
+        let gen2 = state.begin();
+        assert!(!state.is_cancelled(gen2));
+        let (tx2, rx2) = watch::channel(false);
+        assert!(state.install(gen2, tx2));
+        state.clear(gen1);
+        assert!(state.active.is_some());
+        state.cancel();
+        assert!(*rx2.borrow());
+        state.clear(gen2);
+        assert!(state.active.is_none());
     }
 }

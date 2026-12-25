@@ -10,6 +10,18 @@ import type { NasWanProfile } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
+// A GET request may finish long before its response stream. Stop FFmpeg only
+// when the downstream response closes, including a seek or client disconnect.
+function bindTranscoder(reply: FastifyReply, ff: ReturnType<typeof spawn>) {
+  const stop = () => {
+    if (!ff.killed && ff.exitCode === null && ff.signalCode === null) ff.kill();
+  };
+  ff.once('error', () => reply.raw.destroy());
+  ff.once('close', () => reply.raw.off('close', stop));
+  if (reply.raw.destroyed) stop();
+  else reply.raw.once('close', stop);
+}
+
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.ts', '.m2ts', '.m4v']);
 const SUB_EXTS = ['.srt', '.vtt', '.ass'];
 const BROWSER_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
@@ -52,7 +64,7 @@ export function isLanAddress(rawIp?: string): boolean {
   if (!rawIp) return false;
   const first = rawIp.split(',')[0].trim().replace(/^::ffff:/, '');
   if (first === '127.0.0.1' || first === '::1' || first === 'localhost') return true;
-  if (first.startsWith('fe80:') || first.startsWith('fc') || first.startsWith('fd')) return true;
+  if (first.includes(':') && (first.startsWith('fe80:') || first.startsWith('fc') || first.startsWith('fd'))) return true;
 
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(first);
   if (!m) return false;
@@ -216,8 +228,10 @@ export class NasLibraryManager {
       const parsed = JSON.parse(stdout);
       durationSec = Number(parsed?.format?.duration || 0);
       let audioOrd = 0;
+      let hasVideo = false;
       for (const s of parsed?.streams || []) {
-        if (s.codec_type === 'video' && videoCodec === 'h264') {
+        if (s.codec_type === 'video' && !hasVideo && s.disposition?.attached_pic !== 1) {
+          hasVideo = true;
           videoCodec = (s.codec_name || 'h264').toLowerCase();
         } else if (s.codec_type === 'audio') {
           audioTracks.push({
@@ -297,22 +311,53 @@ export class NasLibraryManager {
     const fullPath = this.resolveSafe(meta.relPath);
     const stat = await fsp.stat(fullPath);
 
-    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出
+    // 判断是否可以走零 CPU 开销的原盘 HTTP 206 Range 直出（选非默认音轨时必须走 FFmpeg 映射）
     const canDirectRange =
       !meta.needsAudioRemux &&
+      meta.audioStreamOrdinal === 0 &&
       params.startSec <= 0.5 &&
       (params.isLanClient || params.wanProfile === 'original');
 
     if (canDirectRange) {
       const range = params.req.headers.range;
       const total = stat.size;
+      if (total <= 0) {
+        if (range) {
+          params.reply.header('Content-Range', 'bytes */0');
+          return params.reply.code(416).send();
+        }
+        params.reply.code(200);
+        params.reply.header('Accept-Ranges', 'bytes');
+        params.reply.header('Content-Length', 0);
+        params.reply.header('Access-Control-Allow-Origin', '*');
+        params.reply.type(fullPath.endsWith('.webm') ? 'video/webm' : 'video/mp4');
+        return params.reply.send();
+      }
       let start = 0;
       let end = total - 1;
 
       if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        start = parseInt(parts[0], 10) || 0;
-        end = parts[1] ? Math.min(total - 1, parseInt(parts[1], 10)) : total - 1;
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+        if (!m || (!m[1] && !m[2])) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
+        if (!m[1]) {
+          const suffix = parseInt(m[2], 10);
+          if (!Number.isFinite(suffix) || suffix <= 0) {
+            params.reply.header('Content-Range', `bytes */${total}`);
+            return params.reply.code(416).send();
+          }
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = parseInt(m[1], 10);
+          end = m[2] ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+          params.reply.header('Content-Range', `bytes */${total}`);
+          return params.reply.code(416).send();
+        }
         params.reply.code(206);
         params.reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
       } else {
@@ -358,7 +403,7 @@ export class NasLibraryManager {
     }
 
     args.push('-i', fullPath);
-    args.push('-map', '0:v:0', '-map', `0:a:${meta.audioStreamOrdinal}?`);
+    args.push('-map', '0:V:0', '-map', `0:a:${meta.audioStreamOrdinal}?`);
 
     if (!needTranscodeVideo) {
       // 局域网客户端或原画档：视频轨 100% 零重编码直接复制 (-c:v copy)
@@ -396,9 +441,7 @@ export class NasLibraryManager {
     );
 
     const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    params.req.raw.on('close', () => {
-      if (!ff.killed) ff.kill('SIGTERM');
-    });
+    bindTranscoder(params.reply, ff);
 
     params.reply.header('Access-Control-Allow-Origin', '*');
     params.reply.type('video/mp4');
@@ -446,6 +489,7 @@ export class NasLibraryManager {
     const ff = spawn('ffmpeg', ['-loglevel', 'error', '-i', inputPath, '-map', '0:s:0', '-f', 'webvtt', 'pipe:1'], {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
+    bindTranscoder(reply, ff);
     return reply.send(ff.stdout);
   }
 }

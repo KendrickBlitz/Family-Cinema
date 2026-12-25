@@ -49,7 +49,7 @@ export function CameraCropModal({ videoRef, pip, onApply, onClose }: {
   return (
     <dialog ref={dialog} aria-labelledby="camera-crop-title"
       onCancel={(event) => { event.preventDefault(); onClose(); }}
-      className="max-h-[92vh] w-[min(92vw,760px)] overflow-auto rounded-2xl border border-zinc-700 bg-zinc-950 p-4 text-zinc-100 backdrop:bg-black/75">
+      className="md-window md-crop m-auto max-h-[92vh] w-[min(92vw,760px)] overflow-auto rounded-2xl border border-zinc-700 bg-zinc-950 p-4 text-zinc-100 backdrop:bg-black/75">
       <h2 id="camera-crop-title" className="text-sm font-semibold">框选摄像头</h2>
       <p className="mb-3 mt-1 text-xs text-zinc-400">在预览中拖动鼠标，框出要保留的画面。</p>
       <div className="flex justify-center rounded-lg bg-black">

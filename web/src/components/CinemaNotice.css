@@ -1,0 +1,27 @@
+.room-shell .cn-notice {
+  position:absolute;z-index:42;left:50%;top:max(84px,12vh);translate:-50% 0;
+  display:flex;align-items:center;gap:9px;white-space:nowrap;border-radius:32px;
+  padding:10px 17px;pointer-events:none;user-select:none;color:var(--rp-ink);
+  font-size:13px;font-weight:500;text-shadow:0 1px 4px #0008;
+  animation:cn-enter 180ms var(--rp-ease);
+}
+.room-shell .cn-notice svg {width:16px;height:16px;color:var(--rp-warm)}
+.cn-notice small {font-size:12px;color:var(--rp-sub);margin-left:3px}
+.cn-notice small::before {content:'·';margin-right:10px}
+.room-shell[data-free-look] .cn-pointer,.room-shell:not([data-free-look]) .cn-look,
+.room-shell:has(.cn-notice) .sc-look-hint {display:none}
+.room-shell .cn-notice[data-leaving] {animation:cn-exit 140ms ease-in forwards}
+@keyframes cn-enter {from{opacity:0;transform:translateY(4px)}}
+@keyframes cn-exit {to{opacity:0;transform:translateY(-3px)}}
+@media (max-height:440px),(max-width:410px){.room-shell .cn-notice {display:none}}
+@media (max-width:780px){.room-shell .cn-notice {top:116px}}
+@media (prefers-reduced-motion:reduce){
+  .room-shell .cn-notice {animation:none}
+  .room-shell .cn-notice[data-leaving] {display:none}
+}
+[data-ui-motion=false] .room-shell .cn-notice {animation:none}
+[data-ui-motion=false] .room-shell .cn-notice[data-leaving] {display:none}
+.sc-launch button .cn-waiting {
+  position:absolute;top:5px;right:6px;padding:0 5px;background:#ffdbad;color:#3b2a19;
+  font-size:10px;line-height:16px;min-width:16px;border-radius:12px;font-variant-numeric:tabular-nums
+}

@@ -481,8 +481,8 @@ test('seat turns keep the complete backrest outside the near plane without movin
     assert.equal(field.revision,before+1);
     // All three rows share the seat profile and yaw. Test triangles, not
     // only their vertices, since broad spans may pass closer to the eye.
-    if(seats.indexOf(seat)<7){
-      localEye.set(0,seatEye.height,seatEye.depth).applyAxisAngle(up,-Math.atan(2*seatBend*x));
+    if(seats.indexOf(seat)<7)for(const offset of [-.025,0,.06]){
+      localEye.set(0,seatEye.height+offset,seatEye.depth).applyAxisAngle(up,-Math.atan(2*seatBend*x));
       assert.ok(tilt.elements[5]>0 && Math.abs(tilt.determinant()-1)<1e-6);
       for(const g of models){
         const index=g.index, {position,armSide}=g.attributes;

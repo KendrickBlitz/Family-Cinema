@@ -1,8 +1,10 @@
+import {hiddenPaint,listenPaint,setHiddenPaint} from '../utils/avatarPreferences';
 import {getMotion, listenMotion, motionDefaults, setMotion} from '../utils/animationSettings';
-import {useEffect,useRef,useSyncExternalStore,type ComponentProps,type CSSProperties} from 'react';
+import {useState,useEffect,useMemo,useRef,useSyncExternalStore,type ComponentProps,type CSSProperties} from 'react';
 import {Activity,Armchair,ArrowUpRight,Cast,Check,ChevronRight,
   Headphones,Mic,MonitorPlay,Package,Palette,ScreenShare,Settings2,SunMedium,UserRound,X} from 'lucide-react';
 import {PicturePanel} from './PicturePanel';
+import type {PaintDraft} from './FacePaintStudio';
 import {AvatarSettings} from './LobbySettings';
 import {VoicePreferences,type VoicePreferencesProps} from './VoiceSettingsDialog';
 import {ShareSettings} from './ShareSettings';
@@ -35,7 +37,7 @@ type Volume=ComponentProps<typeof Level>['volume'];
 type Switch={value:boolean;change:(value:boolean)=>void};
 type Props={
   page:SettingsPage; onPage:(page:SettingsPage)=>void; close:()=>void;
-  avatar:ComponentProps<typeof AvatarSettings>; inRoom:boolean;
+  avatar:Omit<ComponentProps<typeof AvatarSettings>,"memory">; inRoom:boolean;
   animation:Switch; names:Switch; comments:Switch;
   live:ComponentProps<typeof NativeDanmakuSettings>['controls'];
   voice:VoicePreferencesProps['voice']; sharing:boolean;
@@ -58,15 +60,25 @@ function Mix({sound,voice}:Pick<Props,'sound'|'voice'>){
     <Level label="道具与音乐" volume={sound.sfx}/>
     <h3 className="ss-section">声场</h3>
     <Toggle label="空间语音" control={sound.spatial} hint={sound.spatial.value?'按好友的座位方向和距离播放':'普通语音，好友声音居中'}/>
+    {sound.spatial.value&&<Level label="距离衰减" volume={{value:voice.settings.distance,change:distance=>voice.updateSettings({distance})}} max={1.5}/>}
     <Toggle label="影院环绕声" control={sound.surround} hint={sound.surround.value?'由影院周围的虚拟音箱播放':'影片与投屏使用立体声'}/>
     <Toggle label="有人说话时降低影片音量" control={sound.duck}/>
     <button className="ss-reset" onClick={()=>{
       sound.movie.change(.85);sound.second?.change(.9);sound.friends.change(1);sound.sfx.change(.35);
-      sound.spatial.change(false);sound.surround.change(false);sound.duck.change(true);
-      voice.updateSettings({output:''});
+      sound.spatial.change(false);sound.surround.change(false);sound.duck.change(false);
+      voice.updateSettings({output:'',distance:.75});
     }}>恢复播放与混音默认设置</button>
   </>;
 }
+function UpdateReporting(){
+  const [enabled,setEnabled]=useState(()=>{try{return localStorage.getItem('syncstage.updateReports')==='yes'}catch{return false}});
+  const [error,setError]=useState(false);
+  return <Toggle label="分享更新结果" control={{value:enabled,change:value=>{
+    try{localStorage.setItem('syncstage.updateReports',value?'yes':'no');setEnabled(value);setError(false)}
+    catch{setError(true)}
+  }}} hint={error?'未能保存，请检查本机存储。':'仅发送渠道、版本和成功或失败。不会附带账号、设备编号和日志。'}/>;
+}
+
 function AdvancedMotion({entry}:{entry:Switch}){
   const prefs=useSyncExternalStore(listenMotion,getMotion);
   return <details className="ss-motion">
@@ -99,8 +111,9 @@ function AdvancedMotion({entry}:{entry:Switch}){
     <button type="button" className="ss-reset" onClick={()=>{entry.change(true);setMotion(motionDefaults)}}>恢复动画默认设置</button>
   </details>;
 }
-function SettingsContent(p:Props){
+function SettingsContent(p:Props&Pick<ComponentProps<typeof AvatarSettings>,'memory'>){
   const {page,sharing,onPage}=p;
+  const hidePaint=useSyncExternalStore(listenPaint,hiddenPaint,hiddenPaint);
   switch(page){
     case 'picture':case 'scene':case 'hdr':
       return <PicturePanel page={page} sharing={sharing} onComponents={()=>onPage('components')}/>;
@@ -108,8 +121,11 @@ function SettingsContent(p:Props){
     case 'audio':return <Mix sound={p.sound} voice={p.voice}/>;
     case 'watch':case 'cast':return <ShareSettings page={page}/>;
     case 'appearance':return <>
-      <AvatarSettings {...p.avatar}/>
+      <AvatarSettings key={JSON.stringify([p.avatar.session.origin,p.avatar.session.viewer,p.avatar.session.sessionId,p.avatar.session.cached])}
+        {...p.avatar} memory={p.memory}/>
       <Toggle label="头上显示昵称" control={p.names}/>
+      <Toggle label="隐藏他人手绘" control={{value:hidePaint,change:setHiddenPaint}}
+        hint="仅在本机隐藏好友头像和影院中他人的彩绘与涂鸦，恢复基础刘海。"/>
       <AdvancedMotion entry={p.animation}/>
       <h3 className="ss-section">弹幕</h3>
       <DanmakuPanel enabled={p.comments.value} onToggle={p.comments.change}/>
@@ -125,8 +141,9 @@ function SettingsContent(p:Props){
       <p className="ss-hint">协助转发需要在对应房间单独允许。退出后授权失效。</p>
     </>;
     case 'components':return <>
-      {p.update&&<div className="ss-row ss-update"><span>SyncStage 3D{!p.inRoom&&window.syncstageDesktop?.appVersion&&<small>v{window.syncstageDesktop.appVersion}</small>}</span>
+      {p.update&&<div className="ss-row ss-update"><span>SyncStage 3D{!p.inRoom&&window.syncstageDesktop?.appVersion&&<small>v{window.syncstageDesktop.appVersion} · {{preview:'预览',pilot:'试点',stable:'正式'}[window.syncstageDesktop.updateChannel??'stable']}</small>}</span>
         <UpdateButton {...p.update}/></div>}
+      {p.update&&window.syncstageDesktop?.reportUpdate&&<UpdateReporting/>}
       <PicturePanel page={page} sharing={sharing}/>
     </>;
   }
@@ -134,7 +151,16 @@ function SettingsContent(p:Props){
 
 export function PersonalSettings(props:Props){
   const dialog=useRef<HTMLDialogElement>(null);
-  const {page,onPage,close,avatar}=props;
+  const {page,onPage,avatar}=props;
+  // Display names are not identities. Never transfer a draft across logins.
+  const {origin,viewer,cached,sessionId}=avatar.session;
+  const memory=useMemo<{current:PaintDraft|undefined}>(()=>({current:undefined}),[origin,viewer,cached,sessionId]);
+  const prompt=useRef<HTMLDialogElement>(null);
+  function close(){
+    const draft=memory.current;
+    if(draft&&draft.history[draft.index]!==draft.saved)prompt.current?.showModal();
+    else props.close();
+  }
   useEffect(()=>{
     const el=dialog.current!;
     el.showModal();
@@ -146,6 +172,12 @@ export function PersonalSettings(props:Props){
     data-motion={props.animation.value} data-room={props.inRoom}
     onCancel={e=>{if(e.target===e.currentTarget){e.preventDefault();close()}}}
     onClick={e=>{if(e.target===e.currentTarget)close()}}>
+    <dialog className="art-confirm" ref={prompt} aria-label="未应用的彩绘">
+      <strong>彩绘草稿还没应用</strong>
+      <p>关闭设置会丢弃草稿。可以返回「涂鸦」继续编辑。</p>
+      <button type="button" onClick={()=>prompt.current?.close()}>保留并继续</button>
+      <button type="button" onClick={()=>{prompt.current?.close();props.close()}}>丢弃并关闭</button>
+    </dialog>
     <div className="ss-layout">
       <header className="ss-header"><Settings2 size={18}/><strong>个人设置</strong>
         {props.knocks>0&&<button className="ss-button" onClick={props.onReview}>有人敲门 · {props.knocks}</button>}
@@ -163,9 +195,10 @@ export function PersonalSettings(props:Props){
       <section className="ss-main" aria-labelledby="ss-page-title">
         <div className="ss-page-title">
           <div><h2 id="ss-page-title">{title}</h2><p>{subtitle}</p></div>
-          <span><Check size={12}/>{page==='appearance'&&props.inRoom?'造型同步至房间':page==='hdr'?'当前屏幕':page==='cast'?'投屏偏好':'本机偏好'}</span>
+          <span><Check size={12}/>{page==='appearance'&&props.inRoom?'造型同步至房间':
+            page==='appearance'&&avatar.session.viewer?(avatar.session.blocked?'造型等待同步':'账号造型'):page==='hdr'?'当前屏幕':page==='cast'?'投屏偏好':'本机偏好'}</span>
         </div>
-        <div key={page} className="ss-content" data-view={page}><SettingsContent {...props}/></div>
+        <div key={page} className="ss-content" data-view={page}><SettingsContent {...props} memory={memory}/></div>
         {props.message&&<div className="ss-message" role="status">{props.message}</div>}
       </section>
     </div>

@@ -6,6 +6,13 @@ const fill = { 远: 0.74, 标准: 0.86, 近: 0.94 };
 const elevation = { 低: -1, 居中: 0, 高: 1 };
 const storageKey = 'syncstage_cinema_view';
 
+// Lateral turns must keep a level horizon. Only looking down removes the
+// off-axis framing, so the armrest still aligns with the gaze ray.
+export function seatedLensShift(shift:number,pitch:number){
+  const down=Math.max(0,Math.min(1,(-pitch-.14)/.62));
+  return shift*(1-down*down*(3-2*down));
+}
+
 export function readCinemaView(): CinemaView {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
@@ -49,5 +56,5 @@ export function frameSeat(x:number, eyeY:number, eyeZ:number, aspect:number, fra
 export function seatNearPlane(projection: ArrayLike<number>){
   const x=(1+Math.abs(projection[8]))/projection[0];
   const y=(1+Math.abs(projection[9]))/projection[5];
-  return Math.min(.1,.17/Math.sqrt(1+x*x+y*y));
+  return Math.min(.1,.16/Math.sqrt(1+x*x+y*y));
 }

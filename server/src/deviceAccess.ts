@@ -1,3 +1,4 @@
+import {supportedSchema} from './accountUpgrade.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,15 @@ export class DeviceAccess {
 
   constructor(path: string, pilot=false) {
     this.db = new DatabaseSync(path);
+    try{
+      const schema=supportedSchema(this.db);
+      const tables=this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+      if(tables.some(t=>t.name==='grants')){
+        this.db.prepare('SELECT id,device,activated,revoked FROM grants LIMIT 0').get();
+      }else if(schema!==0||tables.some(t=>t.name!=='account_pilot')){
+        throw Error('未识别的授权库，已停止写入');
+      }
+    }catch(error){this.db.close();throw error}
     const marked=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_pilot'").get();
     if(marked!==pilot){
       this.db.close();

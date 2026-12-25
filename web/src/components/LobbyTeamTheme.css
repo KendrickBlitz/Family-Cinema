@@ -123,18 +123,9 @@
 .team-pull:focus-visible { outline: none; }
 .team-pull:focus-visible .team-pull__handle { outline: 2px solid var(--accent, #eee); outline-offset: 3px; }
 
-.favorite-team-dialog--lobby[open] {
-  border-color: #ffffff32;
-  border-radius: 20px;
-  background: linear-gradient(145deg, #ffffff1c, transparent 70%), rgb(42 42 42 / .49);
-  backdrop-filter: blur(19px);
-  box-shadow: 0 14px 44px #0006, 0 2px 8px #0004, inset 0 1px #ffffff12;
+.md-team.favorite-team-dialog--lobby[open] {
   animation: favorite-team-window-in 360ms cubic-bezier(.19, .72, .26, 1) both;
 }
-
-.favorite-team-dialog--lobby :is(label, button[aria-pressed]) { background: #ffffff0a; }
-.favorite-team-dialog--lobby button[aria-pressed='true'] { border-color: #ffffff8a; background: #ffffff22; }
-.favorite-team-dialog--lobby button[aria-pressed='true'] > svg { color: #eee; }
 
 .favorite-team-dialog--lobby::backdrop {
   background: #0006;

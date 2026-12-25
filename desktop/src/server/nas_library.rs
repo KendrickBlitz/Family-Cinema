@@ -322,11 +322,15 @@ impl NasLibrary {
             && let Ok(probe) = serde_json::from_slice::<Value>(&out.stdout)
         {
             result.duration_sec = number(&probe["format"]["duration"], 0.);
+            let mut has_primary_video = false;
             for stream in probe["streams"].as_array().into_iter().flatten() {
                 match str_value(&stream["codec_type"]) {
-                    "video" if result.video_codec == "h264" => {
-                        result.video_codec =
-                            nonempty(&stream["codec_name"], "h264").to_ascii_lowercase()
+                    "video" if !has_primary_video => {
+                        let codec = nonempty(&stream["codec_name"], "h264").to_ascii_lowercase();
+                        if stream["disposition"]["attached_pic"] != 1 {
+                            result.video_codec = codec;
+                            has_primary_video = true;
+                        }
                     }
                     "subtitle" => result.embedded_sub_count += 1,
                     "audio" => {
@@ -353,6 +357,7 @@ impl NasLibrary {
     }
 
     pub fn issue(&self, probe: Probe, wan: &str, audio: i64) -> NasMovie {
+        let audio = if audio >= 0 && (audio as usize) < probe.audio_tracks.len() { audio } else { 0 };
         let raw = format!("{}|{}|{audio}", probe.rel_path, id("", 8));
         let signature: String = livekit_api::mac(&self.secret, raw.as_bytes())
             .finalize()
@@ -367,7 +372,7 @@ impl NasLibrary {
             filename: probe.filename.clone(),
             duration_sec: probe.duration_sec,
             wan_profile: wan.into(),
-            needs_remux: probe.needs_audio_remux,
+            needs_remux: probe.needs_audio_remux || audio != 0,
             has_subtitle: probe.external_sub_rel_path.is_some() || probe.embedded_sub_count > 0,
             audio_track_index: audio,
         };
@@ -406,7 +411,11 @@ impl NasLibrary {
         };
         let path = self.safe(&ticket.probe.rel_path).await?;
         let meter = (!lan).then(|| self.meter.clone());
-        if !ticket.probe.needs_audio_remux && start <= 0.5 && (lan || wan == "original") {
+        if !ticket.probe.needs_audio_remux
+            && ticket.audio_track == 0
+            && start <= 0.5
+            && (lan || wan == "original")
+        {
             let mut file = File::open(&path).await?;
             let size = file.metadata().await?.len();
             let mut builder = Response::builder()
@@ -449,7 +458,7 @@ impl NasLibrary {
         }
         ffmpeg.arg("-i").arg(path).args([
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-map",
             &format!("0:a:{}?", ticket.audio_track),
         ]);
@@ -605,6 +614,16 @@ fn subtitle_pipe(path: &Path, ty: &str) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handles_suffix_and_invalid_media_ranges() {
+        assert_eq!(parse_range("bytes=-3", 7), Some((4, 6)));
+        assert_eq!(parse_range("bytes=4-12", 7), Some((4, 6)));
+        assert_eq!(parse_range("bytes=0-", 0), None);
+        for range in ["bytes=8-", "bytes=3-2", "bytes=-0", "bytes=1-2,4-5"] {
+            assert_eq!(parse_range(range, 7), None);
+        }
+    }
 
     #[test]
     fn local_and_private_addresses() {

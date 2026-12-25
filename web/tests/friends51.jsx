@@ -6,6 +6,7 @@ import {Theater3DStage} from '../src/components/Theater3DStage';
 import {readCinemaView} from '../src/utils/cinemaView';
 import {createAvatarModels,updateAvatarAppearance,animateAvatar} from '../src/utils/theaterAvatar';
 import {applyFavoriteTeam,findFavoriteTeam,favoriteTeams} from '../src/utils/favoriteTeams';
+import {kitFor} from '../src/utils/jerseyCuts';
 window.issues=[];
 window.onerror=m=>window.issues.push(String(m));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -110,33 +111,83 @@ window.show=async name=>{
     camera.updateProjectionMatrix();
     return;
   }
-  if(name==='kits'){
+  if(name==='kits'||name==='divisions'||name.includes('-')||name==='marks'){
+    const extra=name==='divisions';
+    const compare=name==='marks';
+    const original=compare?await new T.ImageLoader().loadAsync('./team-logos/cs2-steam.png'):null;
+    const [game,view]=compare?['cs2','shirts']:name.split('-');
+    const roster=compare?['furia','spirit','tyloo','furia','spirit','tyloo'].map(id=>findFavoriteTeam(id)):
+      favoriteTeams.filter(t=>view?t.game===game:(t.game!=='cs2')===extra);
+    const cols=compare?3:view?({val:5,lol:5,cs2:9})[game]:extra?6:9;
+    const width=compare?340:view?game==='cs2'?215:288:216;
+    const height=view?Math.round(width*.91):354;
+    const rows=Math.ceil(roster.length/cols);
     // Same wearer and pose for each cell. No external image editing.
     const canvas=document.createElement('canvas');
-    canvas.width=2000;canvas.height=1100;
+    canvas.width=56+width*cols;canvas.height=38+height*rows;
     canvas.style.cssText='width:100%;height:100%;display:block';
     root.replaceChildren(canvas);
     const pen=canvas.getContext('2d');
-    pen.fillStyle='#efeee8';pen.fillRect(0,0,2000,1100);
+    pen.fillStyle='#efeee8';pen.fillRect(0,0,canvas.width,canvas.height);
     camera.zoom=1;
     camera.updateProjectionMatrix();
     studio.domElement.style.display='';
-    for(let j=0;j<9;j++){
+    for(let j=0;j*3<roster.length;j++){
       for(const [i,{pivot,rig}] of cast.entries()){
-        const team=favoriteTeams[j*3+i];
-        pivot.position.x=(1-i)*.857;pivot.rotation.y=.13;
+        const team=roster[j*3+i]??roster[0];
+        pivot.position.x=(1-i)*.857;
+        pivot.rotation.y=view==='backs'?Math.PI:view?0:.13;
         updateAvatarAppearance(rig,applyFavoriteTeam({...outfit(0,true),accessory:'none'},team));
         animateAvatar(rig,3,1200,0,0,0,false);
       }
       for(let k=0;k<100&&cast.some(({rig})=>!rig.group.getObjectByName('chestLogo').material.visible);k++)await sleep(20);
       if(cast.some(({rig})=>!rig.group.getObjectByName('chestLogo').material.visible))throw Error('badge missing');
+      // Compare the previous square patch on the very same model and pose.
+      const restore=[];
+      if(compare&&j===0){
+        for(const {rig} of cast){
+          const material=rig.group.getObjectByName('chestLogo').material;
+          const saved=material.map;
+          const canvas=document.createElement('canvas');
+          canvas.width=canvas.height=256;
+          const ctx=canvas.getContext('2d');
+          ctx.drawImage(saved.image,0,0);
+          ctx.clearRect(16,20,66,66);
+          ctx.drawImage(original,20,25,56,56);
+          const map=new T.CanvasTexture(canvas);
+          map.colorSpace=saved.colorSpace;map.anisotropy=saved.anisotropy;
+          material.map=map;
+          restore.push(()=>{material.map=saved;map.dispose()});
+        }
+      }
       studio.render(scene,camera);
+      restore.forEach(fn=>fn());
       for(let i=0;i<3;i++){
         const id=j*3+i;
-        const x=28+216*(id%9),y=22+354*Math.floor(id/9);
-        pen.drawImage(studio.domElement,Math.round(1000+(i-1)*630-317),40,636,914,x,y,216,310);
+        if(id>=roster.length)break;
+        if(roster[id].game==='cs2'){
+          const image=cast[i].rig.group.getObjectByName('chestLogo').material.map.image;
+          const centre=kitFor(roster[id])[8]==='centre';
+          const ctx=image.getContext('2d');
+          const pixel=(u,v)=>ctx.getImageData(Math.floor((centre?129:48)+(u*62-30)*(centre?.76:1)),
+            Math.floor((centre?165:53)+(v*62-31)*(centre?.76:1)),1,1).data;
+          const ink=roster[id].id==='nemiga'?'#fff7ee':kitFor(roster[id])[6];
+          // The background and gap between the legs should be transparent.
+          for(const [u,v] of [[.05,.05],[.93,.92],[.29,.85]]){
+            if(pixel(u,v)[3]>5)throw Error('Opaque Steam backdrop: '+roster[id].id);
+          }
+          for(const [u,v] of [[.51,.06],[.78,.15],[.36,.34],[.16,.76],[.47,.76]]){
+            const p=pixel(u,v);
+            if(p[3]<200||[0,1,2].some(i=>Math.abs(p[i]-parseInt(ink.slice(i*2+1,i*2+3),16))>3))
+              throw Error('Incomplete Steam print: '+roster[id].id+' '+u+' '+p);
+          }
+        }
+        const x=28+width*(id%cols),y=19+height*Math.floor(id/cols);
+        if(view)pen.drawImage(studio.domElement,Math.round(1000+(i-1)*630-246),369,492,353,x,y,width,width*353/492);
+        else pen.drawImage(studio.domElement,Math.round(1000+(i-1)*630-317),40,636,914,x,y,216,310);
         pen.textAlign='center';pen.fillStyle='#313844';pen.font='bold 18px Arial';
-        pen.fillText(favoriteTeams[id].name,x+108,y+329);
+        const club=roster[id];
+        pen.fillText(compare?club.name+(j===0?' · 原应用图标':' · 新单色印花'):extra?club.tag+' · '+(club.game==='lol'?'LoL':'VALORANT'):club.name,x+width/2,y+height-25,width-8);
       }
     }
     return;
@@ -144,10 +195,35 @@ window.show=async name=>{
   root.querySelectorAll('canvas').forEach(c=>{if(!app)c.remove()});
   camera.zoom=name==='cheer'?.73:name==='side'?.86:name==='three'?.88:1;
   camera.updateProjectionMatrix();
-  if(['front','side','back','casual','three','cheer','uniform','reverse','blackgold'].includes(name)){
+  if(['front','side','back','casual','three','cheer','uniform','reverse','blackgold','blg','prestige','tyloo','clubs','clubbacks'].includes(name)){
     root.style.background='radial-gradient(ellipse at 40% 30%,#faf6eb,#edece5 60%,#d9dfda)';
     root.appendChild(studio.domElement);
     cast.forEach(({pivot,rig},i)=>{
+      if(name==='clubs'||name==='clubbacks'){
+        const team=findFavoriteTeam(['lynn-vision','val-tyloo','val-lev'][i]);
+        updateAvatarAppearance(rig,applyFavoriteTeam({...outfit(0,true),accessory:'none'},team),6,'PLAYER');
+        pivot.position.x=(1-i)*.88;
+        pivot.rotation.y=name==='clubs'?0:Math.PI;
+        animateAvatar(rig,2,1200,0,0,0,false);
+        return;
+      }
+      if(name==='tyloo'){
+        const team=findFavoriteTeam(i===1?'val-tyloo':'tyloo');
+        updateAvatarAppearance(rig,applyFavoriteTeam(outfit(0,true),team),6,'JamYoung');
+        pivot.position.x=(1-i)*.88;
+        pivot.rotation.y=i===2?Math.PI:0;
+        animateAvatar(rig,2,1200,0,0,0,false);
+        return;
+      }
+      if(name==='blg'||name==='prestige'){
+        const blg=name==='blg';
+        const a=applyFavoriteTeam(outfit(0,true),findFavoriteTeam(blg?'lol-blg':'lol-g2'));
+        updateAvatarAppearance(rig,a,6,blg?'BIN':'GAMERTAG');
+        pivot.position.x=(1-i)*.89-(i===1 ? .17 : 0);
+        pivot.rotation.y=[0,-.88,Math.PI][i];
+        animateAvatar(rig,2,1200,0,0,0,false);
+        return;
+      }
       if(name==='blackgold'){
         const a=applyFavoriteTeam({...outfit(0,true),hairStyle:6,eyewear:'square'},findFavoriteTeam('furia'));
         updateAvatarAppearance(rig,a,[6,6,23][i],i===2?'FURIA':'');

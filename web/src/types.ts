@@ -181,6 +181,42 @@ export interface AvatarTraits {
   mouth?: number;
   eyeSpacing?: number;
   eyeHeight?: number;
+  irisColor?: number;
+  beard?: number;
+  eyeSize?: number;
+  mouthHeight?: number;
+  glassesSize?: number;
+  faceWidth?: number;
+  faceLength?: number;
+  chin?: number;
+  cheek?: number;
+  eyeCut?: number;
+  eyeAspect?: number;
+  eyeTilt?: number;
+  irisSize?: number;
+  irisShade?: number;
+  shine?: number;
+  upperLash?: number;
+  lowerLash?: number;
+  lid?: number;
+  lidOffset?: number;
+  eyeShadow?: number;
+  browWidth?: number;
+  browWeight?: number;
+  browTilt?: number;
+  browHeight?: number;
+  browCurve?: number;
+  nose?: number;
+  noseSize?: number;
+  mouthWidth?: number;
+  lipColor?: number;
+  blush?: number;
+  freckles?: number;
+  beautyMark?: number;
+  headForm?: number;
+  faceCut?: number;
+  art?: string;
+  doodle?: string;
   eyewear?: 'none' | 'round' | 'square' | 'sun';
   headwear?: 'none' | 'band' | 'cap' | 'beanie';
 }
@@ -209,6 +245,7 @@ export interface AuthUser {
 }
 
 export interface AuthSessionBundle {
+  inviteStage?:string;
   roomCode?: string;
   preferDirect?: boolean;
   syncPlayout?: boolean;
@@ -226,6 +263,7 @@ export interface AuthSessionBundle {
 }
 
 export interface KnockRequestItem {
+  invitedHandle?:string;
   joinKey?: string;
   knockId: string;
   lobbySocketId: string;

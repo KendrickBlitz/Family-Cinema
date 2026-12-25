@@ -1,0 +1,115 @@
+// Run via webcodecs-room.cjs --sec in the isolated two-peer fixture.
+const assert=require('node:assert/strict');
+const {randomBytes}=require('node:crypto');
+const {setTimeout:wait}=require('node:timers/promises');
+module.exports=async({sender,viewer,join,until,signal,stop})=>{
+  const key=randomBytes(18).toString('hex');
+  const state=()=>sender('bench.security()');
+  await join(sender,'');
+  await until('missing key blocked',async()=>(await state()).failed);
+  assert(!(await state()).ready);
+  await join(sender,'',false);
+  await until('transport only room',async()=>(await state()).ready);
+  assert(!(await state()).encrypted);
+  await join(sender,key,false);
+  await join(viewer,key);
+  await until('worker confirmation',async()=>(await state()).encrypted&&await viewer('bench.security().encrypted'));
+  assert.equal(await sender('bench.cancelStart()'),false);
+  assert(!(await state()).preparing);
+  console.log('Policy, encryption acknowledgement and startup cancellation passed');
+  await sender('bench.mic()');
+  await until('remote microphone',async()=>(await viewer('bench.audio()')).microphone>0);
+  assert((await state()).tracks.microphone.encrypted);
+  await sender('bench.localTest(true)');
+  await until('local monitor unpublished',async()=>!(await state()).tracks.microphone);
+  await sender('bench.localTest(false)');
+  await until('manual mic restored',async()=>(await state()).sending);
+  await sender('bench.mode("ptt")');
+  await until('push to talk idle',async()=>{
+    const s=await state();
+    return !s.sending&&s.tracks.microphone?.enabled===false;
+  });
+  await sender('bench.hold(true)');
+  await until('key down',async()=>(await state()).sending);
+  await sender('bench.hold(false)');
+  const released=await state();
+  assert(!released.sending&&!released.tracks.microphone.enabled);
+  await sender('bench.mode("open")');
+  await until('idle mic released',async()=>!(await state()).tracks.microphone);
+  await sender('bench.mic()');
+  await until('open mic published',async()=>(await state()).sending);
+  console.log('Local mic test, push-to-talk and release passed');
+  assert((await sender("bench.start('h265')")).ok);
+  await until('remote native frames and sound',()=>viewer('bench.audio().then(a=>a.screen_share_audio>0&&bench.snapshot().revision>5)'));
+  const frame=await viewer('bench.snapshot()');
+  assert(frame.encryptedPackets>0&&!frame.clearPackets);
+  if(stop){
+    await until('global stop registered',async()=>(await state()).global);
+    stop();
+    await until('hotkey stopped native capture',async()=>{
+      const s=await state();
+      return !s.global&&!s.sharing&&!s.tracks.screen_share_audio&&s.sending;
+    });
+    await until('remote decoder released',()=>viewer('!bench.snapshot().revision'));
+    assert((await sender("bench.start('h264')")).ok);
+    await until('RTP video',async()=>(await viewer('bench.video()')).frames>2);
+    await sender('bench.allow(false)');
+    await until('permission withdrawn',async()=>{
+      const s=await state();
+      return !s.global&&!s.sharing&&!s.tracks.screen_share&&!s.tracks.screen_share_audio&&s.sending;
+    });
+    assert(!(await sender("bench.start('h264')")).ok);
+    console.log('Native hotkey registration, WM_HOTKEY shutdown and local permission loss passed');
+    return;
+  }
+  await sender('bench.muteShare(true)');
+  const muted=await state();
+  assert(muted.tracks.screen_share_audio.encrypted&&!muted.tracks.screen_share_audio.enabled);
+  assert(muted.tracks.microphone.enabled);
+  await sender('bench.mute()');
+  await until('mic released',async()=>!(await state()).tracks.microphone);
+  const previous=await sender('bench.reconnects()');
+  const interrupted=signal.interrupt();
+  await until('pause during signaling outage',async()=>{
+    const s=await state();
+    return !s.ready&&!s.encrypted&&!s.sending&&!s.tracks.screen_share_audio?.enabled;
+  },1800);
+  await interrupted;
+  await until('signaling recovery',()=>sender('bench.reconnects()>'+previous+'&&bench.security().encrypted'),25000);
+  const recovered=await state();
+  assert(!recovered.sending&&!recovered.tracks.microphone&&!recovered.tracks.screen_share_audio.enabled);
+  const before=await until('first recovered frame',()=>viewer('bench.snapshot().revision||0'));
+  await until('native frames recovered',async()=>(await viewer('bench.snapshot()')).revision>before);
+  await sender('bench.stop()');
+  await until('remote native teardown',()=>viewer('!bench.snapshot().revision&&!bench.trackEnabled("screen_share_audio")'));
+  assert(!(await state()).sharing);
+  console.log('Encrypted native video, independent mute, signaling recovery and stop passed');
+  await sender('bench.mic()');
+  assert((await sender("bench.start('h264')")).ok);
+  await until('remote RTP video',async()=>(await viewer('bench.video()')).frames>5);
+  const active=await state();
+  assert(active.sending&&active.tracks.screen_share.encrypted);
+  const loss=signal.interrupt();
+  await until('outgoing RTP suspended',async()=>{
+    const s=await state();
+    return !s.ready&&!s.sending&&!s.tracks.screen_share?.enabled&&!s.tracks.screen_share_audio?.enabled;
+  },1800);
+  await sender('bench.mute();bench.stop()');
+  await loss;
+  await until('recovery after manual stop',()=>sender('bench.security().encrypted'),25000);
+  await wait(500);
+  const stopped=await state();
+  assert(!stopped.sharing&&!stopped.sending&&!Object.keys(stopped.tracks).length);
+  console.log('Explicit stop and mute during signal loss persisted');
+  await sender('bench.mic()');
+  assert((await sender("bench.start('h264')")).ok);
+  await until('mic reopened',async()=>(await state()).sending);
+  await sender('bench.fail()');
+  await until('privacy shutdown',async()=>{
+    const s=await state();
+    return s.failed&&!s.ready&&!s.encrypted&&!s.sending&&!s.sharing&&!Object.keys(s.tracks).length;
+  });
+  await wait(600);
+  assert(!(await state()).ready);
+  console.log('Encrypted RTP and simulated encryption fault shutdown passed');
+};

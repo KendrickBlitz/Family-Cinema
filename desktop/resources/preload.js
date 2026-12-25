@@ -1,11 +1,13 @@
 (() => {
-  const { origin, token, mediaBase, appVersion } = __SYNCSTAGE_SETTINGS__;
+  const { origin, token, mediaBase, appVersion, updateChannel, recoveryMode } = __SYNCSTAGE_SETTINGS__;
   if (window !== window.top || location.origin !== origin || !['/', '/index.html'].includes(location.pathname)) return;
 
   const native = window.chrome.webview;
   const pending = new Map();
   native.addEventListener('message', ({ data }) => {
     if (data?.kind === 'displayChanged') window.dispatchEvent(new Event('syncstage-display'));
+    if (data?.kind === 'vsrError' && vsr && vsr.key === data.key) vsr.close();
+    if (data?.kind === 'vsrError' && independent && independent.key === data.key) independent.close();
     if (data?.kind === 'roomInvitation') window.dispatchEvent(new Event('syncstage-invite'));
     const call = pending.get(data?.id);
     if (!call) return;
@@ -125,7 +127,7 @@
     texture = texture && typeof native.getTextureStream === 'function' &&
       typeof native.registerTextureStream === 'function' &&
       typeof MediaStreamTrackGenerator === 'function' && typeof MediaStreamTrackProcessor === 'function';
-    let input, writer, stream, reader, output, quality = 3;
+    let input, writer, stream, reader, output, cancelFirstFrame, quality = 3;
     vsr?.close();
     const key = crypto.randomUUID();
     const session = {
@@ -150,6 +152,7 @@
         if (vsr !== session) return;
         vsr = null;
         if (input) {
+          cancelFirstFrame?.(null);
           try { Promise.resolve(native.unregisterTextureStream(key)).catch(()=>{}); } catch {}
           reader?.cancel().catch(()=>{});
           writer?.abort().catch(()=>{});
@@ -182,11 +185,12 @@
         input = new MediaStreamTrackGenerator({ kind: 'video' });
         writer = input.writable.getWriter();
         // getTextureStream resolves only after the host presents the first frame.
-        stream = native.getTextureStream(key).then(result => {
+        const firstFrame = native.getTextureStream(key).then(result => {
           output = result.getVideoTracks()[0];
           if (vsr !== session) output?.stop();
           return output;
         }).catch(()=>null);
+        stream = Promise.race([firstFrame, new Promise(resolve => { cancelFirstFrame = resolve; })]);
         await native.registerTextureStream(key, input);
         return null;
       }
@@ -207,7 +211,7 @@
     const engine = codec === 'av1' ? 'av1-d3d11va' : 'hevc-d3d11va';
     texture=texture && !probe && typeof native.getTextureStream==='function' &&
       typeof MediaStreamTrackProcessor==='function';
-    let stream,output,reader;
+    let stream,output,reader,cancelFirstFrame;
     const session = independent = {
       key, probe, buffer: null,
       async frame(level) {
@@ -226,6 +230,7 @@
       close() {
         if (independent !== session) return;
         independent = null;
+        cancelFirstFrame?.(null);
         reader?.cancel().catch(()=>{});
         output?.stop();
         native.postMessage({ id: '', method: 'vsrClose', params: { key, independent: true } });
@@ -242,11 +247,12 @@
         if(independent!==session)throw Error('Decoder superseded');
         const enabled=await invoke('vsrOpen',{key,engine,size:[width,height,width,height],independent:true,texture});
         if(texture&&enabled&&independent===session){
-          stream=native.getTextureStream(key).then(result=>{
+          const firstFrame=native.getTextureStream(key).then(result=>{
             output=result.getVideoTracks()[0];
             if(independent!==session)output?.stop();
             return output;
           }).catch(()=>null);
+          stream=Promise.race([firstFrame,new Promise(resolve=>{cancelFirstFrame=resolve;})]);
         }else texture=false;
         if (independent !== session || !session.buffer) throw new Error('Decoder unavailable');
         return session.buffer;
@@ -368,6 +374,10 @@
   Object.defineProperty(window, 'syncstageDesktop', { value: Object.freeze({
     isDesktop: true,
     appVersion,
+    updateChannel,
+    reportUpdate: (version,result) => invoke('reportUpdate', {version,result}),
+    recoveryMode,
+    profileUpgrade: (action, values) => invoke("profileUpgrade", {action, values}),
     windowsDisplayCapture: true,
     viewerDisplay: () => invoke('viewerDisplay', {}),
     viewerHdr: (action) => invoke('viewerHdr', {action}),
@@ -384,7 +394,11 @@
     videoExtensions: () => invoke('videoExtensions', {}),
     openHdrDecoder: (width, height, codec) => openRtxVideo([width,height,width,height],
       codec === 'av1' ? 'av1-p010' : 'hevc-p010'),
+    seatMouse: (action, session) => invoke('seatMouse', { action, session }),
+    onSeatMouse: callback => subscribe('seatMouse', callback),
     configureVoiceKey: key => invoke('configureVoiceKey', { key }),
+    shareHotkey: enabled => invoke('shareHotkey', { enabled }),
+    onStopShare: callback => subscribe('stopShare', callback),
     onVoiceKey: callback => subscribe('voiceKey', event => callback(event.key, event.down)),
     setRefererRule(rule) {
       if (!rule || typeof rule.url !== 'string' || !/^https?:\/\//i.test(rule.url.trim())) return;
@@ -450,14 +464,16 @@
     roomInvitation: action => invoke('roomInvitation', { action }),
     roomDevice: params => invoke('roomDevice', params),
     cinemaAccount: params => invoke('cinemaAccount', params),
+    cinemaFriends: params => invoke('cinemaFriends', params),
+    cinemaChat: params => invoke('cinemaChat', params),
     getLocalServerStatus: () => invoke('getLocalServerStatus', {}),
     startLocalServer: (params = {}) => invoke('startLocalServer', params),
     stopLocalServer: () => invoke('stopLocalServer', {}),
     checkForUpdate: () => invoke('checkForUpdate', {}),
     downloadAndInstallUpdate: () => invoke('downloadAndInstallUpdate', {}),
     confirmStartup: () => invoke('confirmStartup'),
-    prepareUpdate: version => invoke('prepareUpdate', { version }),
-    installPreparedUpdate: (version, reopen) => invoke('installPreparedUpdate', { version, reopen }),
+    prepareUpdate: (version, packageId, background, fresh) => invoke('prepareUpdate', { version, packageId, background, fresh }),
+    installPreparedUpdate: (version, reopen, automatic, snapshot) => invoke('installPreparedUpdate', { version, reopen, automatic, snapshot }),
     onUpdateProgress: callback => subscribe('updateProgress', callback),
     networkProfile: () => invoke('networkProfile', {}),
     detectPublicIp: () => invoke('detectPublicIp', {}),

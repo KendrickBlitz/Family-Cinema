@@ -1,3 +1,4 @@
+import {DeckSelect} from './MediaDeck';
 import {useEffect, useState, useSyncExternalStore} from 'react';
 import {ArrowUpRight, Cat, Ellipsis, Fish, Loader2, LogIn, Music2, RefreshCw, ShieldCheck,
   TvMinimalPlay, Twitch, UserRoundCheck, Youtube} from 'lucide-react';
@@ -46,7 +47,7 @@ export function ViewerLoginButton({platform,manage,onNotify}:{
   if(!window.syncstageDesktop?.openPlatformLogin)return null;
   const name=PLATFORM_LABELS[platform];
   const text=canLogin?action+' '+name:name+' · '+label;
-  return <button type="button" disabled={!!data.busy}
+  return <button type="button" data-cursor disabled={!!data.busy}
     title={canLogin?text:text+' · 管理平台账号'} aria-label={text}
     onClick={async()=>{
       if(!canLogin)return manage();
@@ -63,12 +64,11 @@ export function PlatformSelector({ value, onChange }: {
   onChange: (value: PlatformSelection) => void;
 }) {
   return (
-    <select aria-label="直播平台" value={value}
-      onChange={(event) => onChange(event.target.value as PlatformSelection)}
-      className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100">
+    <DeckSelect aria-label="直播平台" value={value}
+      onValue={next=> onChange(next as PlatformSelection)}>
       <option value="">自动</option>
       {Object.entries(PLATFORM_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-    </select>
+    </DeckSelect>
   );
 }
 
@@ -83,15 +83,15 @@ export function PlatformLoginBar({preferredPlatform,manage,onChange}:{
   const platform=preferredPlatform||'bilibili';
   const {label,state,canLogin,action}=presentation(data,platform);
   if(!window.syncstageDesktop?.getPlatformLoginStatus)return null;
-  return <div className="platform-compact" aria-label="平台登录状态">
+  return <div className="platform-compact" data-room-modal={data.busy?.action==='login'?'picker':undefined} aria-label="平台登录状态">
     <span>{PLATFORM_LABELS[platform]}</span>
     <span data-session={data.failed?'unknown':state}>{label}</span>
-    {canLogin&&<button type="button" disabled={!!data.busy} onClick={async()=>{
+    {canLogin&&<button data-cursor type="button" disabled={!!data.busy} onClick={async()=>{
       setFailed(undefined);
       const error=await accounts.run(platform,'login');
       if(error)setFailed({platform,error});
     }}>{action}</button>}
-    <button type="button" onClick={manage}>管理账号<ArrowUpRight size={13}/></button>
+    <button type="button" data-cursor onClick={manage}>管理账号<ArrowUpRight size={13}/></button>
     {failed?.platform===platform&&canLogin&&<small role="alert">{failed.error}</small>}
   </div>;
 }

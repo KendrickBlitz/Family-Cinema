@@ -16,6 +16,8 @@ use zip::ZipArchive;
 
 #[derive(Deserialize)]
 struct Pin {
+    #[serde(default, rename = "bundledWorkerSha256")]
+    bundled_worker: Option<String>,
     #[serde(default)]
     previous: Option<Box<Pin>>,
     size: usize,
@@ -58,18 +60,25 @@ fn plain(path: &Path, dir: bool) -> bool {
     })
 }
 fn valid(dir: &Path, pin: &Pin) -> bool {
+    validate_files(dir, pin, false)
+}
+fn validate_files(dir: &Path, pin: &Pin, bundled: bool) -> bool {
     plain(dir, true)
         && fs::read_dir(dir).is_ok_and(|e| e.count() == pin.files.len())
         && pin.files.iter().all(|(name, hash)| {
             let f = dir.join(name);
             plain(&f, false)
                 && fs::metadata(&f).is_ok_and(|m| m.len() <= pin.limit())
-                && fs::read(f).is_ok_and(|bytes| sha(&bytes) == *hash)
+                && fs::read(f).is_ok_and(|bytes| {
+                    let digest = sha(&bytes);
+                    digest == *hash || (bundled && name == "SyncStageDecode.exe"
+                        && pin.bundled_worker.as_ref() == Some(&digest))
+                })
         })
 }
 pub(crate) fn locate(root: &Path) -> Option<PathBuf> {
     let bundled = root.join("resources/bin/codec");
-    if valid(&bundled, &PIN) {
+    if validate_files(&bundled, &PIN, true) {
         return Some(bundled);
     }
     cache().filter(|d| valid(d, &PIN))
@@ -476,12 +485,29 @@ mod tests {
         z.write_all(b"sample")?;
         let data = z.finish()?.into_inner();
         let pin = Pin {
+            bundled_worker: None,
             previous: None,
             size: data.len(),
             sha256: sha(&data),
             files: BTreeMap::from([("decoder".into(), sha(b"sample"))]),
         };
         Ok((data, pin))
+    }
+    #[test]
+    fn updated_decoder_digest_only_applies_to_bundled_worker() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (_, mut pin) = archive("SyncStageDecode.exe")?;
+        pin.files = BTreeMap::from([("SyncStageDecode.exe".into(), sha(b"original"))]);
+        pin.bundled_worker = Some(sha(b"updated"));
+        let worker = temp.path().join("SyncStageDecode.exe");
+        fs::write(&worker, b"updated")?;
+        assert!(validate_files(temp.path(), &pin, true));
+        assert!(!valid(temp.path(), &pin));
+        fs::write(&worker, b"unexpected")?;
+        assert!(!validate_files(temp.path(), &pin, true));
+        fs::write(&worker, b"original")?;
+        assert!(valid(temp.path(), &pin));
+        Ok(())
     }
     #[test]
     fn validates_all_files_and_keeps_previous_install() -> Result<()> {

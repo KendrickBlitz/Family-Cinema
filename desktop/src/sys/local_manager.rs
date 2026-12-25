@@ -377,6 +377,26 @@ impl LocalManager {
         })
     }
 
+    // Hold the same gate used by start() until the file swap commits.
+    // A host may leave the auditorium and still be serving other viewers.
+    pub fn idle_for_update(&self) -> Result<impl Drop + '_> {
+        let state = self.state.try_lock().context("本机服务忙，请稍后再安装")?;
+        if state.running()
+            || state.livekit.is_some()
+            || self.starting.load(Ordering::Acquire)
+            || self.closing.load(Ordering::Acquire)
+        {
+            bail!("本机房间仍在运行，请先确认观影已结束并停止服务");
+        }
+        Ok(state)
+    }
+
+    // Called before releasing the update guard so queued starts cannot slip
+    // in between a successful swap and the window processing its close event.
+    pub fn update_committed(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
     pub async fn stop(&self) -> Result<Value> {
         let mut state = self.state.lock().await;
         state.stop().await;
@@ -594,6 +614,25 @@ impl LiveKitProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn installation_excludes_local_start_and_respects_shutdown() -> Result<()> {
+        let manager = LocalManager::new(Client::new(), PathBuf::new())?;
+        manager.starting.store(true, Ordering::Release);
+        assert!(manager.idle_for_update().is_err());
+        manager.starting.store(false, Ordering::Release);
+        let guard = manager.idle_for_update()?;
+        assert!(manager.state.try_lock().is_err());
+        drop(guard);
+        let guard = manager.idle_for_update()?;
+        let queued = manager.clone();
+        let start = tokio::spawn(async move { queued.start(&Value::Null).await });
+        manager.update_committed();
+        drop(guard);
+        assert!(start.await?.is_err());
+        assert!(manager.idle_for_update().is_err());
+        Ok(())
+    }
 
     #[test]
     fn livekit_public_config_advertises_node_and_turn() -> Result<()> {

@@ -190,8 +190,7 @@ export class SoundboardStore {
     await fs.mkdir(this.soundsDir, { recursive: true });
 
     const assetsDir = findBuiltinAssetsDir();
-    const existing = await this.list();
-    const customOnly = existing.filter((item) => !item.builtin);
+    await this.list(); // Refuse to replace an unreadable catalog.
     const builtinList: SoundItem[] = [];
 
     for (const starter of STARTER_SOUNDS) {
@@ -250,15 +249,22 @@ export class SoundboardStore {
       } catch {}
     }
 
-    await this.saveList([...builtinList, ...customOnly]);
+    await this.serialize(async () => {
+      const custom = (await this.list()).filter(item => !item.builtin);
+      await this.saveList([...builtinList, ...custom]);
+    });
   }
 
   async list(): Promise<SoundItem[]> {
     try {
       const raw = await fs.readFile(this.metaPath, 'utf-8');
-      return JSON.parse(raw) as SoundItem[];
-    } catch {
-      return [];
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items) || items.some(item => !item || typeof item.id !== 'string' || typeof item.url !== 'string'))
+        throw new Error('Invalid sound catalog');
+      return items as SoundItem[];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
     }
   }
 
@@ -267,8 +273,34 @@ export class SoundboardStore {
     return items.find((i) => i.id === id);
   }
 
+  // Only index mutations share the queue. Slow media processing stays outside.
+  private tail = Promise.resolve();
+  private serialize<T>(change: () => Promise<T>) {
+    const result = this.tail.then(change);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+
   private async saveList(items: SoundItem[]) {
-    await fs.writeFile(this.metaPath, JSON.stringify(items, null, 2), 'utf-8');
+    const tmp = this.metaPath + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(tmp, JSON.stringify(items, null, 2), {flag:'wx'});
+      await fs.rename(tmp, this.metaPath);
+    } finally {
+      await fs.unlink(tmp).catch(() => {});
+    }
+  }
+
+  private append(item: SoundItem, file: string) {
+    return this.serialize(async () => {
+      try {
+        await this.saveList([...(await this.list()), item]);
+        return item;
+      } catch (error) {
+        await fs.unlink(file).catch(() => {});
+        throw error;
+      }
+    });
   }
 
   async addUploadedAudio(params: {
@@ -303,26 +335,25 @@ export class SoundboardStore {
         uploadedByUserId: params.uploadedByUserId,
         createdAt: Date.now(),
       };
-      const items = await this.list();
-      items.push(item);
-      await this.saveList(items);
-      return item;
+      return this.append(item, outPath);
     }
 
     const outFile = `${id}.mp3`;
     const outPath = path.join(this.soundsDir, outFile);
 
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i', params.tempFilePath,
-      '-vn',
-      '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
-      '-codec:a', 'libmp3lame',
-      '-b:a', '128k',
-      outPath,
-    ]);
-
-    await fs.unlink(params.tempFilePath).catch(() => {});
+    try {
+      await execFileAsync('ffmpeg', [
+        '-y', '-nostdin', '-loglevel', 'error',
+        '-i', params.tempFilePath,
+        '-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-codec:a', 'libmp3lame', '-b:a', '128k', outPath,
+      ], {timeout:120_000, windowsHide:true});
+    } catch (error) {
+      await fs.unlink(outPath).catch(() => {});
+      throw error;
+    } finally {
+      await fs.unlink(params.tempFilePath).catch(() => {});
+    }
 
     const item: SoundItem = {
       id,
@@ -337,19 +368,18 @@ export class SoundboardStore {
       createdAt: Date.now(),
     };
 
-    const items = await this.list();
-    items.push(item);
-    await this.saveList(items);
-    return item;
+    return this.append(item, outPath);
   }
 
   async remove(id: string): Promise<boolean> {
-    const items = await this.list();
-    const target = items.find((i) => i.id === id);
-    if (!target || target.builtin) return false;
+    return this.serialize(async () => {
+      const items = await this.list();
+      const target = items.find((i) => i.id === id);
+      if (!target || target.builtin) return false;
 
-    await this.saveList(items.filter((i) => i.id !== id));
-    await fs.unlink(path.join(this.soundsDir, path.basename(target.url))).catch(() => {});
-    return true;
+      await this.saveList(items.filter((i) => i.id !== id));
+      await fs.unlink(path.join(this.soundsDir, path.basename(target.url))).catch(() => {});
+      return true;
+    });
   }
 }

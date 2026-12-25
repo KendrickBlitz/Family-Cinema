@@ -33,6 +33,7 @@ export class HdrCinema {
   private id=-1;
   private src='';
   private version=-1;
+  private probedVersion=-1;
   private display:DisplayInfo|null=null;
   private displayEpoch=0;
   private polling=false;
@@ -72,6 +73,7 @@ export class HdrCinema {
     this.recipe='';
     this.jointTarget=undefined;this.combined=this.lastCandidate=false;this.targetKey='';
     this.version=-1;
+    this.probedVersion=-1;
     this.rtxEpoch++;this.rtx?.close();this.rtx=undefined;this.processing=false;
     this.cadence=new RtxCadence();
   };
@@ -167,6 +169,7 @@ export class HdrCinema {
     this.measureAt=0;this.cadence=new RtxCadence();
     this.starting=false;
     this.version=-1;
+    this.probedVersion=-1;
     if(this.gpu?.canvas.parentNode)this.front.style.position=this.position;
     this.gpu?.dispose();
     this.gpu=undefined;
@@ -365,7 +368,7 @@ export class HdrCinema {
     let owned:VideoFrame|undefined;
     try{
       if(video&&!this.detected&&!enhance&&now<this.checkSignal)return false;
-      if(video&&(!this.detected||(fallback?now>=this.checkSignal:this.version!==texture.version)||this.sdr&&
+      if(video&&(!this.detected||(fallback?now>=this.checkSignal:this.probedVersion!==texture.version)||this.sdr&&
         this.recipe!==recipe)){
         this.checkSignal=now+(this.firstProbe?100:1500);
         this.firstProbe=false;
@@ -375,6 +378,7 @@ export class HdrCinema {
           if(enhance)reportHdr('无法读取视频色彩 · 保留原片');
           return false;
         }
+        this.probedVersion=texture.version;
       }
       const frame=owned??raw;
       if(frame||!video){

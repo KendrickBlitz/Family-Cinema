@@ -85,7 +85,7 @@ pub fn register(app: &App) {
         if crate::updater::supports_client_version(str_value(&auth.unwrap_or_default()["clientVersion"])) {
             Ok(())
         } else {
-            Err(CLIENT_UPGRADE)
+            Err(CLIENT_UPGRADE.as_str())
         }
     }));
 
@@ -126,7 +126,7 @@ pub fn register(app: &App) {
                 let app = auth.upgrade().ok_or("UNAUTHORIZED_NO_TOKEN")?;
                 let auth_data = auth_data.unwrap_or_default();
                 if !crate::updater::supports_client_version(str_value(&auth_data["clientVersion"])) {
-                    return Err(CLIENT_UPGRADE);
+                    return Err(CLIENT_UPGRADE.as_str());
                 }
                 let token = str_value(&auth_data["token"]);
                 if token.is_empty() {
@@ -484,7 +484,8 @@ fn change_room(room: &mut RoomStore, session: &Session, event: &str, p: &Value) 
         }
         "sync:set_secondary_offset" if host => room.offset(number(&p["offsetSec"], 0.)),
         "player:control" if host => room.playback(p),
-        "screenshare:announce" if session.user.can_screen_share => {
+        "screenshare:announce" if session.user.can_screen_share && p["active"].is_boolean()
+            && state.screen_sharer_identity.as_ref().is_none_or(|id| id == &session.user.user_id) => {
             room.share(&session.user, p["active"] == true)
         }
         "room:set_screen_transform"

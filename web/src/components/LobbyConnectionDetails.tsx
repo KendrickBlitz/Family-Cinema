@@ -60,7 +60,7 @@ export function LobbyConnectionDetails({ status, busy, onOpenFirewall, onPickMov
         <code className="break-all">{status.lanUrl}</code>
         <CopyButton key={status.lanUrl} text={status.lanUrl} label="复制房间地址" />
       </div>
-      {status.hostPassword && <div className="lobby-detail">
+      {!status.external && status.hostPassword && <div className="lobby-detail">
         <button type="button" className="lobby-button" aria-expanded={showPassword}
           onClick={() => setShowPassword(value => !value)}>{showPassword ? '隐藏房主管理口令' : '查看房主管理口令'}</button>
         {showPassword && <>

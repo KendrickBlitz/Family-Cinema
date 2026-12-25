@@ -1,3 +1,6 @@
+import {Face} from './FriendPortrait';
+import {portrait as resolvePortrait} from '../utils/avatarTones';
+import {detailKeys} from '../utils/avatarPreferences';
 import {useLayoutEffect, useRef, useState} from 'react';
 import {MoveHorizontal, Sparkles} from 'lucide-react';
 import * as THREE from 'three';
@@ -9,7 +12,7 @@ const views=['正面','侧面','背面'] as const;
 
 // Seat and character rotate about the same axis. The real room's rig owns
 // the uniform, emblems, accessories and gesture, including asynchronous art.
-function studio(host:HTMLDivElement, renderer:THREE.WebGLRenderer, poseDone:()=>void,portrait:boolean) {
+function studio(host:HTMLDivElement, renderer:THREE.WebGLRenderer, poseDone:()=>void,portrait:boolean,kitView:boolean) {
   const scene=new THREE.Scene();
   const camera=new THREE.OrthographicCamera(-1,1,1,-1,.1,16);
   const pivot=new THREE.Group();
@@ -58,8 +61,8 @@ function studio(host:HTMLDivElement, renderer:THREE.WebGLRenderer, poseDone:()=>
     const focus=THREE.MathUtils.damp(zoom,goal,16,dt);
     zoom=Math.abs(focus-goal)<.002?goal:focus;
     const tight=zoom*(1-lift);
-    const y=THREE.MathUtils.lerp(.305,.715,tight)+.126*lift;
-    const halfHeight=Math.max(THREE.MathUtils.lerp(.741,.32,tight)+.165*lift,
+    const y=THREE.MathUtils.lerp(.305,kitView ? .505 : .715,tight)+.126*lift;
+    const halfHeight=Math.max(THREE.MathUtils.lerp(.741,kitView ? .51 : .32,tight)+.165*lift,
       (.275+.26*lift)*host.clientHeight/host.clientWidth);
     camera.top=halfHeight;
     camera.bottom=-halfHeight;
@@ -146,7 +149,7 @@ function studio(host:HTMLDivElement, renderer:THREE.WebGLRenderer, poseDone:()=>
   };
 }
 
-export function AvatarPreview({avatar,identity,portrait,seat,printName}:{avatar:FanAvatar;identity:string;portrait:boolean;seat?:number;printName?:string}){
+export function AvatarPreview({avatar,identity,portrait,seat,printName,kitView=false}:{kitView?:boolean;avatar:FanAvatar;identity:string;portrait:boolean;seat?:number;printName?:string}){
   const host=useRef<HTMLDivElement>(null);
   const stage=useRef<ReturnType<typeof studio>|null>(null);
   const drag=useRef<{id:number;x:number}|null>(null);
@@ -160,7 +163,7 @@ export function AvatarPreview({avatar,identity,portrait,seat,printName}:{avatar:
     let renderer:THREE.WebGLRenderer;
     try{renderer=new THREE.WebGLRenderer({alpha:true,antialias:true})}
     catch{setFailed(true);return}
-    const active=studio(host.current,renderer,()=>setGesture('idle'),near);
+    const active=studio(host.current,renderer,()=>setGesture('idle'),near,kitView);
     stage.current=active;
     return ()=>{stage.current=null;active.dispose()};
   },[]);
@@ -169,7 +172,8 @@ export function AvatarPreview({avatar,identity,portrait,seat,printName}:{avatar:
   // Only changes to the visible outfit or identity should wake the studio.
   useLayoutEffect(()=>{stage.current?.dress(avatar,identity,seat,printName)},[identity,seat,printName,avatar.teamId,avatar.accessory,
     avatar.hairStyle,avatar.jacketColor,avatar.glowstickColor,avatar.badgeText,avatar.skinTone,avatar.faceShape,
-    avatar.hairColor,avatar.eyes,avatar.brows,avatar.mouth,avatar.eyeSpacing,avatar.eyeHeight,avatar.eyewear,avatar.headwear]);
+    avatar.hairColor,avatar.eyes,avatar.brows,avatar.mouth,avatar.eyeSpacing,avatar.eyeHeight,
+    avatar.art,avatar.doodle,avatar.irisColor,avatar.beard,avatar.eyeSize,avatar.mouthHeight,avatar.glassesSize,avatar.eyewear,avatar.headwear,...detailKeys.map(key=>avatar[key])]);
   return <div className="av-preview" aria-label="人物预览" role="group">
     <div className="av-stage">
       <div ref={host} role="img" aria-label="影院中的人物造型"
@@ -187,9 +191,12 @@ export function AvatarPreview({avatar,identity,portrait,seat,printName}:{avatar:
       onLostPointerCapture={e=>{
         if(drag.current?.id===e.pointerId){drag.current=null;e.currentTarget.style.cursor='grab'}
       }}/>
-      {failed?<div className="av-fallback">当前设备无法预览，仍可更换造型</div>:<>
+      {failed?<div className="av-fallback">
+        <Face {...resolvePortrait(avatar)} jacket={avatar.jacketColor} accent={avatar.glowstickColor} art={avatar.art} doodle={avatar.doodle}/>
+        <span>静态头像预览 · 仍可调整造型</span>
+      </div>:<>
         <div className="av-crop" role="group" aria-label="取景">
-          <button type="button" aria-pressed={near} onClick={()=>setNear(true)}>特写</button>
+          <button type="button" aria-pressed={near} onClick={()=>setNear(true)}>{kitView?'队服':'特写'}</button>
           <button type="button" aria-pressed={!near} onClick={()=>setNear(false)}>全身</button>
         </div>
         <button type="button" className="av-cheer" disabled={gesture==='playing'}

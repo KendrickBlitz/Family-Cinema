@@ -11,3 +11,12 @@ export function normalizeServerAddress(raw: string, slot: 'lan' | 'home_wan' | '
     return '';
   }
 }
+
+export function localHostCredential(status: Pick<LocalServerStatus, 'localUrl' | 'hostPassword' | 'external' | 'running'>) {
+  const url = normalizeServerAddress(status.localUrl, 'lan');
+  return { url, value: url && status.running && !status.external ? status.hostPassword : '' };
+}
+
+export function passwordForServer(credential: {url: string; value: string}, normalizedUrl: string) {
+  return normalizedUrl && credential.url === normalizedUrl ? credential.value : '';
+}

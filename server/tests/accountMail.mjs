@@ -1,55 +1,45 @@
 import {seedLegacy} from './legacyAccountFixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {createHash,randomBytes} from 'node:crypto';
 import {DatabaseSync,backup} from 'node:sqlite';
-import {DeviceAccess} from '../dist/deviceAccess.js';
 import {createCoordinator} from '../dist/coordinator.js';
-import {encryptJsonPayload,generateRandomPassphrase} from '../../web/src/utils/e2eeCrypto.ts';
+import {fixture} from './helpers/accountFixture.mjs';
 
 const random=()=>randomBytes(32).toString('hex');
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const profile={nickname:'晚场',teamId:'furia',avatar:{hairStyle:6,role:'host'}};
 const a='guest@example.test',b='other@example.test',c='third@example.test';
-async function fixture(t){
-  const root=mkdtempSync(join(tmpdir(),'ss-mail-'));
-  const dbPath=join(root,'grants.sqlite'),access=random(),letters=[];
-  const transport={key:randomBytes(32),async send(m){letters.push(m)}};
-  const opts={access,deviceDb:dbPath,accountMode:'closed'};
-  const open=()=>createCoordinator({...opts,accountMail:transport});
-  let app=await open();
-  const db=new DatabaseSync(dbPath),grants=new DeviceAccess(dbPath);
-  t.after(async()=>{await app.close();db.close();grants.close();rmSync(root,{recursive:true,force:true})});
-  const keyCheck=await encryptJsonPayload(generateRandomPassphrase(),{lab:1});
-  const post=(url,payload,s)=>app.inject({method:'POST',url,payload,headers:{'x-syncstage-version':'5.3.0',...(s?{authorization:'Bearer '+s}:{})}});
-  const call=(action,p={},s)=>post('/api/account',{action,...p},s);
-  const room=(s,p={})=>post('/api/rooms',{...profile,keyCheck,...p},s);
-  function back(){db.exec('UPDATE account_mail_usage SET at=at-61000')}
-  async function code(purpose,email,s){
-    back();
-    const r=await call('sendCode',{purpose,email},s);
-    assert.equal(r.statusCode,200);
-    const value=letters.at(-1).text.match(/[0-9]{6}/)[0];
-    assert(!r.body.includes(value));
-    return value;
-  }
-  function invite(ms=86400000){
-    const ticket='SSA-'+random();
-    db.prepare('INSERT INTO account_invites VALUES(?,?)').run(hash(ticket),Date.now()+ms);
-    return ticket;
-  }
-  async function login(email,invitation,extra={}){
-    const pin=await code('emailLogin',email);
-    return call('emailLogin',{email,code:pin,invitation,...profile,...extra});
-  }
-  const enable=()=>db.exec("UPDATE account_policy SET mode='invite'");
-  return {opts,call,room,grants,db,code,login,enable,invite,letters,access,transport,
-    restart:async()=>{await app.close();app=await open()}};
-}
-
+test('invitation preview, atomic redemption, source, duplicate denial and privacy revisions',async t=>{
+  const {enable,login,invite,room,db,call,code,grants}=await fixture(t);
+  enable();
+  const ticket=invite(),digest=hash(ticket);
+  db.prepare("INSERT INTO account_tickets(id,digest,label,expires,host_days) SELECT 'abc',digest,'private',expires,30 FROM account_invites WHERE digest=?").run(digest);
+  const preview=async()=>(await call('policy',{invitation:ticket})).json().ticket;
+  assert.equal((await preview()).hostDays,30);
+  assert.deepEqual(Object.keys(await preview()).sort(),['expires','hostDays']);
+  assert.equal((await login(a,ticket,{privacy:{presence:'public'}})).statusCode,400);
+  assert.equal((await preview()).hostDays,30);
+  assert.equal(db.prepare('SELECT count(*) n FROM accounts').get().n,0);
+  const privacy={requests:'none',invites:'friends',presence:'none'};
+  const {account,token}=(await login(a,ticket,{privacy,signature:'周末放映'})).json();
+  assert.equal(await preview(),null);
+  assert.equal((await login(b,ticket)).statusCode,403);
+  assert.equal(account.links[0].source,'combined');
+  assert.equal(account.links[0].active,1);
+  assert(Math.abs(account.links[0].expires-account.links[0].linked-30*86400000)<1000);
+  assert.equal((await room(token)).statusCode,200);
+  const old=(await call('profile',{...profile,revision:1},token)).json().account;
+  assert.equal(old.profile.signature,'周末放映');
+  assert.deepEqual(old.profile.privacy,privacy);
+  assert.equal((await call('profile',{...profile,privacy:{...privacy,requests:'all'},revision:2},token)).statusCode,400);
+  assert.equal((await call('profile',{...profile,signature:'x'.repeat(61),revision:2},token)).statusCode,400);
+  const grant=grants.issue('unused');
+  assert.equal((await call('link',{invitation:grant.code,code:await code('link',a,token)},token)).statusCode,409);
+  assert.equal(grants.list().find(g=>g.id===grant.id).status,'pending');
+  assert.equal(grants.revoke(account.links[0].id),true);
+  assert.equal((await room(token)).statusCode,403);
+});
 test('closed by default, one-use signup, no legacy bypass and no grant on registration',async t=>{
   const {call,login,enable,invite,db,room,access,grants}=await fixture(t);
   assert.equal((await login(a)).statusCode,403);
@@ -86,7 +76,8 @@ test('system-issued identity survives duplicate nicknames, rename and recovery',
   assert.notEqual(handle,second.account.handle);
   assert.equal(first.account.profile.nickname,second.account.profile.nickname);
   assert.throws(()=>db.prepare("UPDATE accounts SET handle='other' WHERE id=?").run(id),/immutable/);
-  const next=(await call('profile',{...profile,nickname:'夜场',revision,id:second.account.id,handle:'other'},first.token)).json();
+  const traits={hairStyle:8,irisColor:5,beard:2,glassesSize:-1,mouthHeight:2,eyeSize:-2};
+  const next=(await call('profile',{...profile,avatar:traits,nickname:'夜场',revision,id:second.account.id,handle:'other'},first.token)).json();
   assert.equal(next.account.id,id);
   assert.equal(next.account.handle,handle);
   assert.equal(next.account.profile.nickname,'夜场');
@@ -94,6 +85,7 @@ test('system-issued identity survives duplicate nicknames, rename and recovery',
   assert.equal(recovered.account.id,id);
   assert.equal(recovered.account.handle,handle);
   assert.equal(recovered.account.profile.nickname,'夜场');
+  for(const [key,value] of Object.entries(traits))assert.equal(recovered.account.profile.avatar[key],value);
 });
 test('host follows UID across sessions, revoked, expired or stolen grants cannot open rooms',async t=>{
   const {enable,login,invite,grants,room,call,code,db}=await fixture(t);enable();
@@ -246,4 +238,35 @@ test('legacy password migration, two-address verification, recovery rotation and
   assert(!JSON.stringify(db.prepare('SELECT * FROM accounts').all()).includes(restored.recovery));
   assert(letters.some(x=>x.to===b&&x.text.includes('账号已恢复')));
   enable();assert.equal((await login(a,invite())).statusCode,200);
+});
+
+test('rotation response loss, new installation notices, recent logins and owner-only sign out',async t=>{
+  const {db,call,enable,login,invite,letters,grants,code}=await fixture(t);
+  enable();
+  const clientTag=random();
+  const me=(await login(a,invite(),{clientTag,trusted:true})).json();
+  const another=(await login(b,invite(),{clientTag})).json();
+  const other=(await login(a,null,{clientTag:random()})).json();
+  assert.match(letters.at(-1).text,/新设备登录/);
+  const host=grants.issue('host');
+  assert.equal((await call('link',{invitation:host.code,code:await code('link',a,other.token)},other.token)).statusCode,200);
+  assert.doesNotMatch(letters.at(-1).text,/新设备登录/);
+  const same=(await login(a,null,{clientTag})).json();
+  assert.equal(same.account.logins[0].unfamiliar,0);
+  assert.equal(same.account.logins[1].unfamiliar,1);
+  assert(!JSON.stringify(same).includes(clientTag));
+  const nonce=random();
+  const expiry=db.prepare('SELECT expires FROM account_sessions WHERE id=?').get(me.account.current).expires;
+  await call('me',{rotate:true,rotationNonce:nonce},me.token);
+  const next=hash('syncstage-resume-v1:'+me.token+':'+nonce);
+  assert.equal((await call('me',{},me.token)).statusCode,401);
+  const session=(await call('me',{},next)).json().account;
+  assert.equal(session.logins.length,3);
+  assert.equal(session.sessions.find(x=>x.id===session.current).expires,expiry);
+  const result=await call('dismissOthers',{id:another.account.id},next);
+  assert.equal(result.json().account.sessions.length,1);
+  assert.equal(result.json().account.logins.length,3);
+  for(const old of [same,other])assert.equal((await call('me',{},old.token)).statusCode,401);
+  assert.equal((await call('me',{},another.token)).statusCode,200);
+  assert.equal((await call('me',{},next)).statusCode,200);
 });

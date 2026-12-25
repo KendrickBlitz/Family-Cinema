@@ -28,6 +28,9 @@ use windows::Win32::{
 };
 use zip::ZipArchive;
 
+mod rollout;
+pub(crate) use rollout::{channel as update_channel, report};
+
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PUBLIC_KEY: &str = "NxzwBxii7RqACcbPEDPszmLXmGEa24sm1aOtx0PP5Wc=";
 const MANIFEST_URLS: [&str; 2] = [
@@ -44,9 +47,25 @@ const MAX_UNPACKED_BYTES: u64 = 105_818_059;
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u64, u64, u64);
 
+pub(crate) fn minimum_client() -> &'static str {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Policy<'a> {
+        min_supported_version: &'a str,
+    }
+    static FLOOR: std::sync::LazyLock<&str> = std::sync::LazyLock::new(|| {
+        serde_json::from_str::<Policy>(include_str!("../../server/src/clientPolicy.json"))
+            .expect("invalid client policy")
+            .min_supported_version
+    });
+    *FLOOR
+}
+
 pub(crate) fn supports_client_version(input: &str) -> bool {
-    input.len() <= 29 && input.split('.').all(|s| s.len() <= 9)
-        && Version::parse(input).is_ok_and(|v| v >= Version(5, 3, 0))
+    static FLOOR: std::sync::LazyLock<Version> = std::sync::LazyLock::new(|| {
+        Version::parse(minimum_client()).expect("invalid client version")
+    });
+    Version::parse(input).is_ok_and(|v| v >= *FLOOR)
 }
 
 impl Version {
@@ -55,7 +74,8 @@ impl Version {
         let (major, rest) = value.split_once('.').ok_or_else(invalid)?;
         let (minor, patch) = rest.split_once('.').ok_or_else(invalid)?;
         let number = |part: &str| {
-            if !part.bytes().all(|byte| byte.is_ascii_digit())
+            if part.len() > 9
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
                 || (part != "0" && part.starts_with('0'))
             {
                 return Err(invalid());
@@ -72,6 +92,7 @@ struct Manifest {
     version: String,
     min_supported_version: String,
     published_at: String,
+    policy_signature: Option<String>,
     notes: String,
     patch: Option<Package>,
     full: Option<Package>,
@@ -97,16 +118,54 @@ struct Update {
 pub(crate) fn http_client() -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .https_only(env::var_os("SYNCSTAGE_UPDATE_URL").is_none())
+        .https_only(!mock_source())
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // The control endpoint and primary feed have no redirects.
+            if attempt.previous().len() < 5
+                && attempt.previous().first().is_some_and(github_asset)
+                && github_asset(attempt.url())
+            {
+                attempt.follow()
+            } else {
+                attempt.error("更新源不允许此重定向")
+            }
+        }))
         .user_agent(concat!("SyncStage3D/", env!("CARGO_PKG_VERSION")))
         .build()?)
+}
+
+fn mock_source() -> bool {
+    cfg!(any(test, debug_assertions)) && env::var_os("SYNCSTAGE_UPDATE_URL").is_some()
+}
+
+fn github_asset(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && match url.host_str() {
+            Some("github.com") => url
+                .path()
+                .starts_with("/KendrickBlitz/Family-Cinema/releases/"),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
+            _ => false,
+        }
 }
 
 fn update_url(value: &str, allow_http: bool) -> Result<Url> {
     let url = crate::relay::http_url(value)?;
     ensure!(
-        allow_http || url.scheme() == "https",
-        "更新源必须使用 HTTPS"
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && ((allow_http
+                && cfg!(any(test, debug_assertions))
+                && url.host_str() == Some("127.0.0.1"))
+                || (url.origin() == Url::parse(MANIFEST_URLS[0])?.origin()
+                    && url.path().starts_with("/updates/"))
+                || github_asset(&url)),
+        "不受信任的更新地址"
     );
     Ok(url)
 }
@@ -127,7 +186,11 @@ async fn fetch_update(client: &Client, source: &str, allow_http: bool) -> Result
         );
         bytes.extend_from_slice(&chunk);
     }
-    let mut manifest: Manifest = serde_json::from_slice(&bytes).context("更新清单格式无效")?;
+    let manifest = serde_json::from_slice(&bytes).context("更新清单格式无效")?;
+    validate_manifest(manifest, source, allow_http)
+}
+
+fn validate_manifest(mut manifest: Manifest, source: &str, allow_http: bool) -> Result<Update> {
     let current = Version::parse(CURRENT_VERSION)?;
     let latest = Version::parse(&manifest.version)?;
     let minimum = Version::parse(&manifest.min_supported_version)?;
@@ -156,6 +219,15 @@ async fn fetch_update(client: &Client, source: &str, allow_http: bool) -> Result
                 .is_ok_and(|sig| sig.len() == 64),
         "更新包校验信息无效"
     );
+    if let Some(signature) = &manifest.policy_signature {
+        verify_policy(
+            &manifest.version,
+            &manifest.min_supported_version,
+            package_kind,
+            &package,
+            signature,
+        )?;
+    }
     Ok(Update {
         manifest,
         package,
@@ -167,9 +239,25 @@ async fn fetch_update(client: &Client, source: &str, allow_http: bool) -> Result
 }
 
 async fn find_update(client: &Client) -> Result<Update> {
-    if let Ok(source) = env::var("SYNCSTAGE_UPDATE_URL") {
-        return fetch_update(client, &source, true).await;
+    lookup(client).await?.map_err(|notice| anyhow!(notice))
+}
+
+async fn lookup(client: &Client) -> Result<std::result::Result<Update, &'static str>> {
+    if mock_source() {
+        return Ok(Ok(fetch_update(
+            client,
+            &env::var("SYNCSTAGE_UPDATE_URL")?,
+            true,
+        )
+        .await?));
     }
+    if let Some(decision) = rollout::lookup(client).await? {
+        return Ok(decision);
+    }
+    Ok(Ok(legacy(client).await?))
+}
+
+async fn legacy(client: &Client) -> Result<Update> {
     let mut errors = Vec::new();
     for source in MANIFEST_URLS {
         match fetch_update(client, source, false).await {
@@ -181,8 +269,11 @@ async fn find_update(client: &Client) -> Result<Update> {
 }
 
 pub(crate) async fn check_for_update(client: &Client) -> Value {
-    match find_update(client).await {
-        Ok(update) => json!({
+    match lookup(client).await {
+        Ok(Err(notice)) => {
+            json!({"ok":true,"available":false,"currentVersion":CURRENT_VERSION,"forceUpdate":false,"notice":notice})
+        }
+        Ok(Ok(update)) => json!({
             "ok": true,
             "available": update.available,
             "currentVersion": CURRENT_VERSION,
@@ -194,6 +285,8 @@ pub(crate) async fn check_for_update(client: &Client) -> Value {
             "packageKind": update.package_kind,
             "downloadSize": update.package.size,
             "sourceUrl": update.source_url,
+            "automatic": update.manifest.policy_signature.is_some(),
+            "packageId": update.package.sha256,
         }),
         Err(error) => json!({
             "ok": false,
@@ -221,6 +314,24 @@ fn install_lock(updates: &Path) -> Result<File> {
         .context("无法锁定更新目录，可能已有更新正在进行")
 }
 
+pub(crate) fn require_space(dir: &Path, bytes: u64) -> Result<()> {
+    let mut free = 0;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            &windows::core::HSTRING::from(dir.as_os_str()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    }
+    .context("无法检查更新所需的可用磁盘空间")?;
+    ensure!(
+        free >= bytes.saturating_add(4 * 1024 * 1024),
+        "磁盘空间不足，请释放空间后重试"
+    );
+    Ok(())
+}
+
 fn probe_writable(dir: &Path) -> Result<()> {
     let probe = dir.join(format!(".update-write-test-{}", uuid::Uuid::new_v4()));
     File::create_new(&probe)?;
@@ -245,7 +356,7 @@ async fn download(
     package: &Package,
     path: &Path,
 ) -> Result<(File, [u8; 32])> {
-    let allow_http = env::var_os("SYNCSTAGE_UPDATE_URL").is_some();
+    let allow_http = mock_source();
     let total = package.size;
     let mut downloaded = 0;
     let mut last_percent = 0;
@@ -322,6 +433,26 @@ fn verify_package(package: &Package, digest: &[u8; 32]) -> Result<()> {
         .map_err(|_| anyhow!("更新包 Ed25519 签名验证失败"))
 }
 
+// Mirrors may change the URL. Automatic installs require an authenticated
+// binding between both versions and the exact signed archive.
+fn verify_policy(
+    version: &str,
+    minimum: &str,
+    kind: &str,
+    package: &Package,
+    signature: &str,
+) -> Result<()> {
+    let policy = format!(
+        "SyncStage-Update-v1\n{version}\n{minimum}\n{kind}\n{}\n{}",
+        package.size, package.sha256
+    );
+    let key = STANDARD.decode(public_key())?;
+    let signature = STANDARD.decode(signature)?;
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(policy.as_bytes(), &signature)
+        .map_err(|_| anyhow!("版本策略签名验证失败"))
+}
+
 fn windows_path_segment(segment: &str) -> bool {
     let stem = segment
         .split('.')
@@ -369,7 +500,13 @@ fn entry_path(name: &str, directory: bool) -> Result<&str> {
 fn extract_archive(mut file: File, staged: &Path) -> Result<()> {
     file.rewind()?;
     let mut archive = ZipArchive::new(file)?;
+    let mut unpacked = 0u64;
+    for i in 0..archive.len() {
+        unpacked = unpacked.saturating_add(archive.by_index_raw(i)?.size());
+    }
+    ensure!(unpacked <= MAX_UNPACKED_BYTES, "更新包解压后超出大小限制");
     fs::create_dir(staged)?;
+    require_space(staged, unpacked)?;
     let mut remaining = MAX_UNPACKED_BYTES;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
@@ -505,14 +642,24 @@ impl Drop for Replacement {
     }
 }
 
+// Persist intent before the first rename. On interruption the next launch
+// restores any .old component before normal startup can clean backups.
+const SWAPPING: &str = ".syncstage-swapping";
+
 fn atomic_swap(base: &Path, staged: &Path, finish: impl FnOnce() -> Result<()>) -> Result<()> {
-    let mut replacements = [EXE, WEB_DIST]
+    ensure!(
+        !base.join(SWAPPING).try_exists()?,
+        "上次替换尚未恢复，请重新启动播放器"
+    );
+    let mut replacements = [WEB_DIST, EXE]
         .into_iter()
         .filter(|name| staged.join(name).exists())
         .map(|name| {
             Replacement::prepare(base, staged, name).with_context(|| format!("无法准备替换 {name}"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let journal = base.join(SWAPPING);
+    File::create_new(&journal)?.sync_all()?;
     let result = (|| {
         for replacement in &mut replacements {
             replacement
@@ -531,8 +678,10 @@ fn atomic_swap(base: &Path, staged: &Path, finish: impl FnOnce() -> Result<()>) 
         if !failures.is_empty() {
             bail!("{error:#}；回滚失败：{}", failures.join("；"));
         }
+        let _ = fs::remove_file(&journal);
         return Err(error);
     }
+    let _ = fs::remove_file(&journal);
     Ok(())
 }
 
@@ -581,10 +730,21 @@ pub(crate) fn wait_for_previous_process() -> Result<()> {
     Ok(())
 }
 
-// Keep the verified, exclusively opened archive until the user explicitly
-// installs it. Closing the web dialog never stops a room or swaps files.
+// Never trust an on-disk ready flag. Rehash and reverify the same exclusive
+// handle that will eventually be extracted, including across restarts.
+fn cached_archive(path: &Path, package: &Package) -> Result<File> {
+    let mut file = OpenOptions::new().read(true).share_mode(0).open(path)?;
+    ensure!(file.metadata()?.len() == package.size, "缓存大小不符");
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    verify_package(package, &digest.finalize().into())?;
+    Ok(file)
+}
+
 struct Prepared {
     version: String,
+    digest: String,
+    policy: Option<String>,
     file: File,
     total: u64,
 }
@@ -594,12 +754,23 @@ pub(crate) async fn prepare_update(
     client: &Client,
     queue: &Queue,
     expected: Option<&str>,
+    expected_id: Option<&str>,
+    background: bool,
+    fresh: bool,
 ) -> Result<Value> {
     let updates = updates_dir()?;
     let _lock = install_lock(&updates)?;
     let update = find_update(client).await?;
     ensure!(update.available, "当前已是最新版本 v{CURRENT_VERSION}");
-    let version = update.manifest.version;
+    let version = update.manifest.version.clone();
+    ensure!(
+        !background || update.manifest.policy_signature.is_some(),
+        "此更新需要手动确认"
+    );
+    ensure!(
+        expected_id.is_none_or(|id| id == update.package.sha256),
+        "更新包已变化，请重新检查"
+    );
     ensure!(
         expected.is_none_or(|v| v == version),
         "版本已变化，请重新检查更新"
@@ -608,13 +779,36 @@ pub(crate) async fn prepare_update(
     fs::create_dir_all(&dir)?;
     PREPARED.lock().unwrap().take();
     let total = update.package.size;
-    let (file, digest) = download(client, queue, &update.package, &dir.join("update.zip"))
-        .await
-        .context("下载更新包失败")?;
-    progress(queue, "verifying", 90, total, total, "正在验证更新包签名…");
-    verify_package(&update.package, &digest)?;
+    let path = dir.join("update.zip");
+    let (update, cached) = tokio::task::spawn_blocking(move || {
+        let cached = if fresh {
+            None
+        } else {
+            cached_archive(&path, &update.package).ok()
+        };
+        (update, cached)
+    })
+    .await?;
+    let reused = cached.is_some();
+    let file = if let Some(file) = cached {
+        file
+    } else {
+        require_space(&dir, total)?;
+        let (file, digest) = download(client, queue, &update.package, &dir.join("update.zip"))
+            .await
+            .context("下载更新包失败")?;
+        progress(queue, "verifying", 90, total, total, "正在验证更新包签名…");
+        verify_package(&update.package, &digest)?;
+        file
+    };
+    let attempted = dir
+        .join(format!("attempted-{}", update.package.sha256))
+        .try_exists()?;
+    let automatic = update.manifest.policy_signature.is_some() && !attempted;
     *PREPARED.lock().unwrap() = Some(Prepared {
         version: version.clone(),
+        digest: update.package.sha256,
+        policy: update.manifest.policy_signature,
         file,
         total,
     });
@@ -626,14 +820,46 @@ pub(crate) async fn prepare_update(
         total,
         "校验通过，可在观影结束后安装",
     );
-    Ok(json!({"ok":true, "version":version}))
+    Ok(json!({"ok":true, "version":version, "reused":reused,"automatic":automatic}))
+}
+
+async fn confirm_target(
+    client: &Client,
+    updates: &Path,
+    version: &str,
+    digest: &str,
+    policy: Option<&str>,
+    automatic: bool,
+) -> Result<PathBuf> {
+    let attempt = updates.join(version).join(format!("attempted-{digest}"));
+    if automatic {
+        ensure!(
+            policy.is_some() && !attempt.try_exists()?,
+            "请手动确认本次安装"
+        );
+    }
+    {
+        let current = find_update(client)
+            .await
+            .context("无法重新确认更新，请稍后重试")?;
+        ensure!(
+            current.available
+                && current.manifest.version == version
+                && current.manifest.policy_signature.as_deref() == policy
+                && current.package.sha256 == digest,
+            "发布版本已变化，请重新检查更新"
+        );
+    }
+    Ok(attempt)
 }
 
 pub(crate) async fn install_prepared(
+    client: &Client,
     queue: &Queue,
     local: &LocalManager,
     version: &str,
     reopen: bool,
+    automatic: bool,
 ) -> Result<Value> {
     let updates = updates_dir()?;
     let _lock = install_lock(&updates)?;
@@ -647,10 +873,18 @@ pub(crate) async fn install_prepared(
     probe_writable(&base)
         .context("应用目录不可写。请将 SyncStage 3D 移到有写入权限的目录后再更新（例如桌面）")?;
     ensure!(
-        !base.join(TRIAL).exists() && !base.join(PENDING).exists(),
+        !base.join(TRIAL).try_exists()?
+            && !base.join(PENDING).try_exists()?
+            && !base.join(SWAPPING).try_exists()?,
         "上次更新尚未确认启动成功"
     );
-    let Prepared { file, total, .. } = PREPARED
+    let Prepared {
+        file,
+        total,
+        digest,
+        policy,
+        ..
+    } = PREPARED
         .lock()
         .unwrap()
         .take_if(|p| p.version == version)
@@ -659,11 +893,53 @@ pub(crate) async fn install_prepared(
     remove_path(&staged)?;
     progress(queue, "staging", 92, total, total, "正在解压更新文件…");
     let extract_dir = staged.clone();
-    tokio::task::spawn_blocking(move || extract_archive(file, &extract_dir))
-        .await?
-        .context("无法解压更新包")?;
+    let install_dir = base.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        extract_archive(file, &extract_dir)?;
+        let mut bytes = 0u64;
+        let mut dirs = vec![extract_dir.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                ensure!(!kind.is_symlink(), "解压目录包含异常链接");
+                if kind.is_dir() {
+                    dirs.push(entry.path())
+                } else {
+                    bytes = bytes.saturating_add(entry.metadata()?.len())
+                }
+            }
+        }
+        require_space(&install_dir, bytes)?;
+        if automatic {
+            ensure!(
+                extract_dir.join(EXE).is_file()
+                    && extract_dir.join(WEB_DIST).join("index.html").is_file(),
+                "自动安装需要完整的播放器和界面资源"
+            );
+        }
+        Ok(())
+    })
+    .await?
+    .context("无法解压更新包")?;
+    let attempt = confirm_target(
+        client,
+        &updates,
+        version,
+        &digest,
+        policy.as_deref(),
+        automatic,
+    )
+    .await?;
     progress(queue, "installing", 95, total, total, "正在安装更新…");
-    local.stop().await.context("无法停止本地服务")?;
+    let _idle = local.idle_for_update()?;
+    // Survives the provisional restart and any rollback. A failed build
+    // must never automatically reinstall itself in a loop.
+    if automatic {
+        File::create_new(&attempt)?;
+    } else if policy.is_some() && !attempt.try_exists()? {
+        File::create_new(&attempt)?;
+    }
     let queue = queue.clone();
     tokio::task::spawn_blocking(move || {
         atomic_swap(&base, &staged, || {
@@ -690,9 +966,13 @@ pub(crate) async fn install_prepared(
                 let _ = fs::remove_file(marker);
             }
             result
-        })
+        })?;
+        // The activated files and their sibling backups suffice for trial and rollback.
+        let _ = remove_path(&staged);
+        Ok::<_, anyhow::Error>(())
     })
     .await??;
+    local.update_committed();
     Ok(json!({"ok":true}))
 }
 
@@ -710,8 +990,9 @@ pub(crate) fn confirm_startup() -> Result<Value> {
         fs::remove_file(base.join(TRIAL))?;
         TRIAL_ACTIVE.store(false, Ordering::Release);
         clean_backups(base);
+        return Ok(json!({"updated":true}));
     }
-    Ok(Value::Null)
+    Ok(json!({"updated":false}))
 }
 
 fn restore_trial(base: &Path) -> Result<()> {
@@ -719,11 +1000,14 @@ fn restore_trial(base: &Path) -> Result<()> {
     // skips any component already restored if a file was temporarily locked.
     for name in [WEB_DIST, EXE] {
         let old = base.join(format!("{name}.old"));
+        let failed = base.join(format!("{name}.new"));
         if !old.try_exists()? {
+            if base.join(name).try_exists()? {
+                let _ = remove_path(&failed);
+            }
             continue;
         }
         let active = base.join(name);
-        let failed = base.join(format!("{name}.new"));
         remove_path(&failed)?;
         let moved = active.try_exists()?;
         if moved {
@@ -744,21 +1028,40 @@ fn restore_trial(base: &Path) -> Result<()> {
 pub(crate) fn begin_startup(base: &Path) -> Result<bool> {
     let pending = base.join(PENDING);
     let trial = base.join(TRIAL);
-    if !pending.exists() && !trial.exists() {
+    let swapping = base.join(SWAPPING);
+    if !pending.try_exists()? && !trial.try_exists()? && !swapping.try_exists()? {
         clean_backups(base);
         return Ok(false);
     }
     let _lock = install_lock(&updates_dir()?)?;
-    if trial.exists() {
-        restore_trial(base)?;
+    if recover_interrupted(base)? {
         Command::new(base.join(EXE))
-            .args(["--updated-from", CURRENT_VERSION])
+            .args(["--updated-from", CURRENT_VERSION, "--recovered"])
             .env(PARENT_PID, process::id().to_string())
             .spawn()?;
         return Ok(true);
     }
     fs::rename(pending, trial)?;
     TRIAL_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(false)
+}
+
+fn recover_interrupted(base: &Path) -> Result<bool> {
+    let pending = base.join(PENDING);
+    let trial = base.join(TRIAL);
+    let swapping = base.join(SWAPPING);
+    if swapping.try_exists()? {
+        if pending.try_exists()? || trial.try_exists()? {
+            fs::remove_file(&swapping)?;
+        } else {
+            fs::rename(&swapping, &trial)?;
+        }
+    }
+    if trial.try_exists()? {
+        restore_trial(base)
+            .context("升级恢复未完成，已保留可用的回退文件，请关闭占用的程序后重新启动")?;
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -798,6 +1101,8 @@ mod tests {
 
     #[test]
     fn account_version_floor() {
+        assert!(supports_client_version(CURRENT_VERSION));
+        assert!(supports_client_version(minimum_client()));
         for v in ["", "5.2.99", "5.03.0", "5.3.0-dev", "5.3", "1000000000.3.0"] {
             assert!(!supports_client_version(v));
         }
@@ -842,6 +1147,29 @@ mod tests {
             size: 9,
         };
         verify_package(&package, digest.as_ref())?;
+        let message = format!("SyncStage-Update-v1\n6.0.1\n6.0.0\npatch\n9\n{digest:x}");
+        let signature = STANDARD.encode(key.sign(message.as_bytes()).as_ref());
+        verify_policy("6.0.1", "6.0.0", "patch", &package, &signature)?;
+        for (version, minimum, kind) in [
+            ("6.0.2", "6.0.0", "patch"),
+            ("6.0.1", "6.0.1", "patch"),
+            ("6.0.1", "6.0.0", "full"),
+        ] {
+            assert!(verify_policy(version, minimum, kind, &package, &signature).is_err());
+        }
+        package.size += 1;
+        assert!(verify_policy("6.0.1", "6.0.0", "patch", &package, &signature).is_err());
+        package.size -= 1;
+        let root = tempdir()?;
+        let path = root.path().join("update.zip");
+        fs::write(&path, b"zip bytes")?;
+        let held = cached_archive(&path, &package)?;
+        assert!(File::create(&path).is_err());
+        drop(held);
+        fs::write(&path, b"bad bytes")?;
+        assert!(cached_archive(&path, &package).is_err());
+        fs::write(&path, b"zip")?;
+        assert!(cached_archive(&path, &package).is_err());
         let altered = Sha256::digest(b"altered zip bytes");
         assert!(
             verify_package(&package, altered.as_ref())
@@ -949,25 +1277,43 @@ mod tests {
             }
             Ok(())
         };
-        fs::create_dir_all(base.join(WEB_DIST))?;
-        fs::write(base.join(EXE), b"old")?;
-        fs::write(base.join(WEB_DIST).join("index.html"), b"old")?;
+        if let Some(source) = env::var_os("SYNCSTAGE_TEST_PREVIOUS_PATCH_ZIP") {
+            let previous = root.path().join("previous");
+            extract_archive(File::open(source)?, &previous)?;
+            fs::rename(previous.join(EXE), base.join(EXE))?;
+            fs::rename(previous.join(WEB_DIST), base.join(WEB_DIST))?;
+        } else {
+            fs::create_dir_all(base.join(WEB_DIST))?;
+            fs::write(base.join(EXE), b"old")?;
+            fs::write(base.join(WEB_DIST).join("index.html"), b"old")?;
+        }
+        let fingerprints = |dir: &Path| -> Result<_> {
+            Ok((
+                Sha256::digest(fs::read(dir.join(EXE))?),
+                Sha256::digest(fs::read(dir.join(WEB_DIST).join("index.html"))?),
+            ))
+        };
+        let baseline = fingerprints(&base)?;
         let patch = match env::var_os("SYNCSTAGE_TEST_PATCH_ZIP") {
             Some(path) => File::open(path)?,
             None => zip_file(&[(EXE, b"new"), ("resources/web-dist/index.html", b"new")])?,
         };
         extract_archive(patch, &staged)?;
+        let candidate = fingerprints(&staged)?;
+        assert_ne!(candidate, baseline);
         verify()?;
         assert!(atomic_swap(&base, &staged, || bail!("relaunch failed")).is_err());
+        assert_eq!(fingerprints(&base)?, baseline);
         verify()?;
         atomic_swap(&base, &staged, || Ok(()))?;
         fs::write(base.join(TRIAL), [])?;
         restore_trial(&base)?;
+        assert_eq!(fingerprints(&base)?, baseline);
         verify()?;
         atomic_swap(&base, &staged, || Ok(()))?;
         clean_backups(&base);
         assert!(!base.join(format!("{EXE}.old")).exists());
-        assert_ne!(fs::read(base.join(EXE))?, b"old");
+        assert_eq!(fingerprints(&base)?, candidate);
         verify()
     }
 
@@ -1055,6 +1401,29 @@ mod tests {
     }
 
     #[test]
+    fn interruption_between_components_preserves_original_pair() -> Result<()> {
+        let root = tempdir()?;
+        let dir = root.path();
+        let staged = dir.join("patch");
+        for (base, bytes) in [(dir, b"old"), (&staged, b"new")] {
+            fs::create_dir_all(base.join(WEB_DIST))?;
+            fs::write(base.join(EXE), bytes)?;
+            fs::write(base.join(WEB_DIST).join("index.html"), bytes)?;
+        }
+        assert!(require_space(dir, u64::MAX).is_err());
+        let mut web = Replacement::prepare(dir, &staged, WEB_DIST)?;
+        File::create_new(dir.join(SWAPPING))?;
+        web.activate()?;
+        assert!(atomic_swap(dir, &staged, || Ok(())).is_err());
+        assert!(recover_interrupted(dir)?);
+        assert!(!recover_interrupted(dir)?);
+        assert_eq!(fs::read(dir.join(WEB_DIST).join("index.html"))?, b"old");
+        assert_eq!(fs::read(dir.join(EXE))?, b"old");
+        assert!(!dir.join(TRIAL).exists());
+        Ok(())
+    }
+
+    #[test]
     fn swaps_and_rolls_back_both_components() -> Result<()> {
         let root = tempdir()?;
         let base = root.path().join("installed");
@@ -1094,6 +1463,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_background_update_lifecycle() -> Result<()> {
+        const CHILD: &str = "SYNCSTAGE_STAGING_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "updater::tests::signed_background_update_lifecycle",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            ensure!(status.success(), "staging test failed");
+            return Ok(());
+        }
+        let root = tempdir()?;
+        let _isolated = EnvOverride::new("LOCALAPPDATA", root.path().to_str().unwrap());
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let _pubkey = EnvOverride::new(
+            "SYNCSTAGE_UPDATE_PUBKEY_B64",
+            &STANDARD.encode(key.public_key()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let bytes = b"test-data";
+        let digest = Sha256::digest(bytes);
+        let id = format!("{digest:x}");
+        let version = "99.0.1";
+        let message = format!("SyncStage-Update-v1\n{version}\n5.3.0\npatch\n9\n{id}");
+        let signature = STANDARD.encode(key.sign(message.as_bytes()).as_ref());
+        let mut mock = json!({"version":version, "minSupportedVersion":"5.3.0",
+            "publishedAt":"2026-12-09", "notes":"test", "policySignature":signature,
+            "patch":{"url":format!("{origin}/patch.zip"),"size":bytes.len(),"sha256":id,
+                "signature":STANDARD.encode(key.sign(&digest).as_ref())}});
+        let mut lane = json!({"paused":false,"target":mock,"percent":5});
+        let offer = rollout::select(&lane, 4)?.unwrap();
+        assert!(
+            offer
+                .package
+                .url
+                .ends_with("/updates/SyncStage3D-patch-99.0.1.zip")
+        );
+        assert!(rollout::select(&lane, 5)?.is_err());
+        lane["previous"] = mock.clone();
+        assert!(rollout::select(&lane, 5)?.is_ok());
+        lane["target"]["minSupportedVersion"] = json!("99.0.1");
+        assert!(rollout::select(&lane, 0).is_err());
+        let signed = mock.clone();
+        mock["policySignature"] = Value::Null;
+        let routes = Router::new()
+            .route("/release", get(move || async move { Json(signed) }))
+            .route("/legacy", get(move || async move { Json(mock) }))
+            .route("/patch.zip", get(|| async { &b"test-data"[..] }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = Client::builder().no_proxy().build()?;
+        let queue = Queue::disconnected();
+        let _url = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &format!("{origin}/release"));
+        let prepare = || prepare_update(&client, &queue, Some(version), Some(&id), true, false);
+        assert!(
+            prepare_update(&client, &queue, Some(version), Some("wrong"), true, false)
+                .await
+                .is_err()
+        );
+        let first = prepare().await?;
+        assert_eq!(first["automatic"], true);
+        assert_eq!(first["reused"], false);
+        assert_eq!(prepare().await?["reused"], true);
+        assert_eq!(
+            prepare_update(&client, &queue, Some(version), Some(&id), false, true).await?["reused"],
+            false
+        );
+        PREPARED.lock().unwrap().take();
+        let dir = updates_dir()?;
+        fs::write(dir.join(version).join("update.zip"), b"bad data!")?;
+        assert_eq!(prepare().await?["reused"], false);
+        let confirm = || confirm_target(&client, &dir, version, &id, Some(&signature), true);
+        let marker = confirm().await?;
+        {
+            let _withdrawn = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &format!("{origin}/legacy"));
+            assert!(confirm().await.is_err());
+            assert!(prepare().await.is_err());
+            assert_eq!(
+                prepare_update(&client, &queue, Some(version), None, false, false).await?["automatic"],
+                false
+            );
+        }
+        File::create_new(marker)?;
+        assert!(!prepare().await?["automatic"].as_bool().unwrap());
+        assert!(confirm().await.is_err());
+        confirm_target(&client, &dir, version, &id, Some(&signature), false).await?;
+        PREPARED.lock().unwrap().take();
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn checks_updates_over_mock_http() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
@@ -1123,7 +1587,7 @@ mod tests {
                 "ok": true, "available": true, "currentVersion": CURRENT_VERSION,
                 "latestVersion": "99.0.1", "minSupportedVersion": "99.0.0", "forceUpdate": true,
                 "notes": "测试更新", "publishedAt": "2026-12-09T11:00:00Z", "packageKind": "patch",
-                "downloadSize": 125, "sourceUrl": source
+                "downloadSize": 125, "sourceUrl": source, "automatic":false, "packageId":"00".repeat(32)
             })
         );
         let _env = EnvOverride::new("SYNCSTAGE_UPDATE_URL", &format!("{origin}/full.json"));

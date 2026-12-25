@@ -25,7 +25,7 @@
   padding-inline: var(--rp-edge);
   transition: opacity 220ms ease-out, transform 220ms var(--rp-ease);
 }
-.rp-top, .rp-tools, .rp-start, .rp-end, .rp-brand, .rp-mic, .rp-meta {
+.rp-top, .rp-tools, .rp-start, .rp-brand, .rp-mic, .rp-meta {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -52,6 +52,8 @@
 .rp-brand > span i:nth-child(2) { height:20px; }
 .rp-brand small { display:flex; align-items:center; gap:6px; font-size:11px; color:#c6c6cf; font-weight:400; }
 .rp-brand small i { height:6px; width:6px; border-radius:50%; background:#7dddb0; }
+.rp-brand small[data-security="idle"] i { background:#eac88e; }
+.rp-brand small[data-security="blocked"] i { background:#ff938e; }
 .rp-controls button {
   display:inline-flex;
   align-items:center;
@@ -73,12 +75,6 @@
 .rp-top button { background:#22232be8; border-radius:22px; font-size:12px; padding-inline:14px; }
 .rp-top button:last-child { padding-inline:10px; background:transparent; color:#c7c8cf; }
 .rp-top .rp-knock { color:var(--rp-warm); background:#332920; }
-.rp-bottom {
-  bottom:0;
-  padding-top:50px;
-  padding-bottom:18px;
-  background:linear-gradient(transparent,#07080bc9 41%,#07080bfa);
-}
 .rp-meta { color:#c5c6cd; font-size:12px; gap:10px; margin-bottom:6px; }
 .rp-meta strong { color:var(--rp-ink); font-size:16px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-right:auto; }
 .rp-meta small { color:var(--rp-warm); }
@@ -86,10 +82,10 @@
 .rp-meta [role=group] { background:transparent; border:0; font-size:12px; }
 .rp-meta [role=group] button svg { width:14px; height:14px; }
 .rp-tools { justify-content:space-between; gap:8px; }
-.rp-start input { width:clamp(60px,8vw,112px); margin:0 14px 0 0; accent-color:var(--rp-warm); height:4px; }
+.rp-start .sc-volume { width:clamp(60px,8vw,112px); margin:0 14px 0 0; }
 .rp-start > button:first-child { padding-left:0; }
-.rp-start .rp-primary { color:#221b18; background:var(--rp-warm); padding-inline:16px; }
-.rp-start .rp-primary:hover { background:#ffdbb8; }
+.rp-meta .rp-primary { color:#221b18; background:var(--rp-warm); padding-inline:16px; }
+.rp-meta .rp-primary:hover { background:#ffdbb8; }
 .rp-mic { gap:0; background:#ffffff0e; border-radius:11px; }
 .rp-mic button + button { padding:6px; }
 .rp-mic button + button svg { width:14px; }
@@ -97,45 +93,20 @@
 .rp-controls button[aria-expanded=true] { background:#ffcb9920; color:var(--rp-warm); }
 .rp-controls button[aria-pressed=true] { color:#88e7bd; background-color:#204137; }
 .rp-controls button:disabled { opacity:.45; }
-.rp-transport > div { margin:0 0 8px; padding:0; border:0; min-height:32px; font-size:12px; }
-.rp-transport button { min-height:30px; padding:4px 8px; }
-.rp-transport > div > button:first-child { background:#f4f3f1; color:#18191b; border-radius:50%; width:31px; height:31px; }
-.rp-transport > div > button:first-child svg { fill:currentColor; }
-.rp-transport :is(.bg-sky-500,.bg-emerald-500) { background:var(--rp-warm); }
-.rp-transport .border-sky-500 { border-color:var(--rp-warm); }
-.rp-transport .group { cursor:pointer; }
-.rp-transport .animate-pulse { animation:none; }
-.rp-transport span { font-variant-numeric: tabular-nums; }
 .rp-controls :focus-visible, .rp-sheet :focus-visible { outline:2px solid var(--rp-warm); outline-offset:1px; }
-.room-shell[data-cinema-idle]:not([data-panel],[data-pending],:has(.rp-pop,dialog[open],[data-recording],.rp-controls :focus-visible,.rp-controls :active,.rp-controls button:hover,.rp-controls input:hover,.rp-transport .group:hover)) .rp-controls {
+.room-shell[data-cinema-idle]:not([data-panel],[data-pending],:has(.rp-pop,dialog[open],[data-recording],.rp-controls :focus-visible,.rp-controls :active,.rp-controls button:hover,.rp-controls input:hover,.sc-shelf:hover,.sc-shelf[data-expanded=true],.sc-track[data-dragging=true],.rp-tools:hover)) .rp-controls {
   visibility:hidden;
   transition:visibility 0s 230ms;
 }
-.room-shell[data-cinema-idle]:not([data-panel],[data-pending],:has(.rp-pop,dialog[open],[data-recording],.rp-controls :focus-visible,.rp-controls :active,.rp-controls button:hover,.rp-controls input:hover,.rp-transport .group:hover)) .rp-controls :is(.rp-top,.rp-bottom) {
+.room-shell[data-cinema-idle]:not([data-panel],[data-pending],:has(.rp-pop,dialog[open],[data-recording],.rp-controls :focus-visible,.rp-controls :active,.rp-controls button:hover,.rp-controls input:hover,.sc-shelf:hover,.sc-shelf[data-expanded=true],.sc-track[data-dragging=true],.rp-tools:hover)) .rp-controls :is(.rp-top,.rp-bottom) {
   opacity:0;
   transform:translateY(6px);
 }
 .room-shell[data-cinema-idle]:not([data-panel],[data-pending]) .room-stage-main canvas { cursor:none; }
-@media(max-width:1000px){
-  .rp-start,.rp-end { gap:2px; }
-  .rp-controls .rp-tools button { padding-inline:8px; }
-  .rp-controls .rp-tools button:first-child { padding-left:7px; }
-  .rp-start input { margin-right:3px; }
-}
-@media(max-width:860px){
-  .rp-end > button > span,.rp-mic span { display:none; }
-  .rp-tools button { min-width:33px; }
-  .rp-transport > div { gap:4px; }
-  .rp-transport > div > span.font-mono:not(.min-w-\[44px\]) { font-size:10px; }
-}
 @media(max-width:650px){
   .rp-top { padding-top:10px; gap:3px; }
   .rp-top button { padding-inline:9px; }
-  .rp-top button[title*="邀请"] span,.rp-brand > span,.rp-start button span,.rp-start input { display:none; }
-  .rp-bottom { padding-bottom:10px; }
-  .rp-tools { flex-wrap:wrap; gap:3px; }
-  .rp-transport > div { flex-wrap:wrap; }
-  .rp-transport .group { min-width:86px; }
+  .rp-brand > span { display:none; }
   .rp-meta { gap:3px; }
   .rp-meta strong { font-size:13px; }
   .rp-top { flex-wrap:wrap; }
@@ -144,21 +115,11 @@
 @media(max-width:470px){
   .rp-top .rp-brand { font-size:12px; }
   .rp-top .rp-brand small { font-size:10px; }
-  .rp-tools > div { flex:1 0 100%; justify-content:space-between; }
-  .rp-tools .rp-start input { display:block; flex:1; }
-  .rp-tools .rp-start button span { display:inline; }
 }
 
 .rp-meta .rp-watch { display:flex; gap:2px; flex:none; align-items:center; white-space:nowrap; }
 .rp-watch button[aria-pressed=true] { background:#ffdaa724; color:var(--rp-warm); }
 .rp-viewers { color:var(--rp-warm); white-space:nowrap; }
-.rp-watch-resume {
-  position:absolute; top:44%; left:50%; transform:translate(-50%,-50%); z-index:6;
-  background:#101014df; border:1px solid #ffffff24; border-radius:14px;
-  padding:12px 24px; color:#ffdbb8; font-size:14px; text-align:center;
-}
-.rp-watch-resume span { display:block; color:#cccbd1; font-size:12px; margin-bottom:6px; }
-.rp-watch-resume:hover { border-color:#ffdbb877; }
 .rp-sheet .rp-toggle select { background:#252529; color:inherit; padding:5px 8px; border-radius:7px; }
 @media(max-width:540px) {
   .rp-meta:has(.rp-watch) { flex-wrap:wrap; }
@@ -178,7 +139,7 @@
 .rp-pop {
   position:absolute; top:calc(100% + 12px); right:0; z-index:4; padding:14px; width:min(304px,90vw);
   max-height:calc(100dvh - 100px); overflow:auto; font-size:13px; font-weight:400; letter-spacing:normal;
-  background:#191a20fa; border:1px solid #ffffff1c; border-radius:18px; box-shadow:0 14px 44px #0007;
+  --sc-frost:#181d2bef; border-radius:21px;
 }
 .rp-brand .rp-pop { top:calc(100% + 28px); right:auto; left:-42px; }
 .rp-pop strong,.rp-top .rp-pop button,.rp-top .rp-pop button:last-child {
@@ -205,7 +166,10 @@
 /* The room type and actual transport stay separate, even on a small display. */
 .rp-latency em,.rp-route-line em {font-style:normal;color:var(--rp-sub);font-size:11px;}
 .rp-latency em {border-left:1px solid #ffffff24;padding-left:8px;margin-left:2px;}
-.rp-top .rp-pop:has(.rp-routes) {width:min(348px,calc(100vw - 32px));background:linear-gradient(145deg,#242427fa,#141418fd);overscroll-behavior:contain;}
+.sc-network-detail {width:100%;min-width:0;overflow-wrap:anywhere}
+.sc-network-detail .rp-routes>strong {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 4px 10px}
+.sc-network-detail .rp-routes>strong small {margin-left:auto}
+.sc-network-detail p {color:var(--rp-sub);font-size:12px;line-height:1.6;padding:5px 8px}
 .rp-routes {white-space:normal; text-align:left; font-variant-numeric:tabular-nums;}
 .rp-routes .rp-net-grid {gap:5px;margin-bottom:13px;}
 .rp-routes .rp-net-grid div {padding:9px 12px;}

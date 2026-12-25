@@ -42,7 +42,7 @@ export class EnvironmentCache {
 // at 60 and 280 Hz. Test the residual to the target instead, and snap only
 // the final subpixel tail so that an idle pose stays exactly reproducible.
 export function settleCamera(camera:PerspectiveCamera, position:Vector3, rotation:Quaternion,
-  fov:number, dt:number, height:number, shift=0){
+  fov:number, dt:number, height:number, shift=0,directShift=false){
   const pixels=Math.max(1,height)/(2*Math.tan(camera.fov*Math.PI/360));
   const eps=.025/pixels;
   const angle=1-Math.abs(camera.quaternion.dot(rotation));
@@ -54,7 +54,7 @@ export function settleCamera(camera:PerspectiveCamera, position:Vector3, rotatio
     camera.fov=df*Math.PI/180<eps ? fov : fov+(camera.fov-fov)*Math.exp(-9*dt);
   // Use a normalized view so a resize doesn't change the lens offset.
   if(delta!==0){
-    const next=Math.abs(delta)*height<.025 ? shift : shift-delta*Math.exp(-7.7*dt);
+    const next=directShift||Math.abs(delta)*height<.025 ? shift : shift-delta*Math.exp(-7.7*dt);
     if(next===0)camera.clearViewOffset();
     else camera.setViewOffset(camera.aspect,1,0,-next,camera.aspect,1);
   }else if(df>0)camera.updateProjectionMatrix();

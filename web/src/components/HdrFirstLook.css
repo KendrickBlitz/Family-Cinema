@@ -21,7 +21,7 @@
 .hdr-signal dd{text-align:right;color:var(--rp-ink,#fff);margin:0}
 
 /* Don't filter the room root, video or a parent of the projection canvas. */
-:root[style*="--cinema-ui-filter"] :is(.rp-top,.rp-bottom,.rp-sheet,.ss-settings,.hdr-look--overlay,.rp-watch-resume) {
+:root[style*="--cinema-ui-filter"] :is(.rp-top,.rp-bottom,.rp-sheet,.ss-settings,.hdr-look--overlay) {
   filter:var(--cinema-ui-filter,none);
 }
 

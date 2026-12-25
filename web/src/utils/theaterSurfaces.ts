@@ -412,8 +412,11 @@ export function numberSurface() {
     for (let i = 0; i < 21; i++) {
       const x = i % 7 * 128, y = Math.floor(i / 7) * 64;
       c.textAlign = 'center';
-      c.font = '600 37px Segoe UI, sans-serif';
-      c.fillStyle = '#e2d2bc';
+      c.fillStyle='#172128';
+      c.beginPath();c.roundRect(x+9,y+7,110,50,22);c.fill();
+      c.strokeStyle='#b49871';c.lineWidth=2;c.stroke();
+      c.font = '600 35px Segoe UI, sans-serif';
+      c.fillStyle = '#ffe2b8';
       c.fillText(String(i + 1).padStart(2, '0'), x + 64, y + 42);
     }
   });
@@ -421,6 +424,36 @@ export function numberSurface() {
 
 // Independent masks in RGB. The shader illuminates symbols without
 // regenerating glyphs or changing the type during a camera movement.
+export function receiverSurface(audio:boolean) {
+  return paint(1024,576,c=>{
+    const glow=c.createRadialGradient(512,350,0,512,350,550);
+    glow.addColorStop(0,'#223345');
+    glow.addColorStop(.65,'#111a29');
+    glow.addColorStop(1,'#090d16');
+    c.fillStyle=glow;
+    c.fillRect(0,0,1024,576);
+    c.lineCap='round';
+    c.lineWidth=5;
+    c.strokeStyle='#edcead';
+    if(audio){
+      [8,24,36,18,28,12,8].forEach((h,i)=>{
+        const x=512+(i-3)*10;
+        c.beginPath();c.moveTo(x,217-h/2);c.lineTo(x,217+h/2);c.stroke();
+      });
+    }else{
+      c.beginPath();c.roundRect(485,199,54,34,7);c.stroke();
+      c.beginPath();c.moveTo(500,243);c.lineTo(524,243);c.stroke();
+    }
+    c.textAlign='center';
+    c.font='500 32px "Microsoft YaHei UI", sans-serif';
+    c.fillStyle='#eef2f7';
+    c.fillText(audio?'仅收听投屏':'已停止观看',512,302);
+    c.font='20px "Microsoft YaHei UI", sans-serif';
+    c.fillStyle='#afbfce';
+    c.fillText('在银幕下方或控制中心恢复观看',512,352);
+  });
+}
+
 export function idleSurface() {
   const texture=paint(1536,864,c=>{
     const random=randomSequence();

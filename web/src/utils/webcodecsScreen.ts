@@ -26,6 +26,7 @@ export interface AccessUnit {
   height: number;
 }
 export interface DecodedScreen {
+  codec?:ScreenCodec;
   // Requested only by the local viewer on an eligible HDR display.
   retainSdr?:boolean;
   hdrInput?:boolean;
@@ -316,6 +317,7 @@ export class ScreenDecoder {
   }
   private measureInput(codec:ScreenCodec,frame:AccessUnit){
     this.meter.add(performance.now(),frame.bytes.byteLength,frame.width,frame.height,codec);
+    this.surface.codec=codec;
     this.surface.sample=this.meter.sample;
   }
   push(codec: ScreenCodec, frame: AccessUnit) {
@@ -511,7 +513,8 @@ export function receiveScreen(
   passphrase: string,
   expectedSender: () => string | null,
   present: (surface: DecodedScreen | null) => void,
-  notice: (message: string) => void
+  notice: (message: string) => void,
+  onAuthenticationFailure?:()=>void
 ) {
   let owner = '',
     stream = -1,
@@ -788,14 +791,20 @@ export function receiveScreen(
         }
         let bytes = assembled;
         if (passphrase) {
-          const key = await deriveRoomCryptoKey(passphrase);
-          bytes = new Uint8Array(
-            await crypto.subtle.decrypt(
+          try {
+            const key = await deriveRoomCryptoKey(passphrase);
+            bytes = new Uint8Array(await crypto.subtle.decrypt(
               { name: 'AES-GCM', iv: assembled.subarray(0, 12), additionalData: header },
               key,
               assembled.subarray(12)
-            )
-          );
+            ));
+          } catch {
+            if(epoch!==generation || owner!==expectedSender() || authError)return;
+            authError=true;
+            if(onAuthenticationFailure)return onAuthenticationFailure();
+            notice('投屏帧认证失败，请确认双方的 E2EE 暗语一致。');
+            return;
+          }
         }
         // Check a sequence header only after authenticating/decrypting the frame.
         // On delta frames use the depth of the last supported key for this stream.
@@ -849,12 +858,8 @@ export function receiveScreen(
           }
         }
       })
-      .catch((error) => {
+      .catch(() => {
         if (epoch !== generation) return;
-        if (passphrase && error?.name === 'OperationError' && !authError) {
-          authError = true;
-          notice('投屏帧认证失败，请确认双方的 E2EE 暗语一致。');
-        }
         request();
       })
       .finally(() => {

@@ -27,7 +27,8 @@ export const DanmakuOverlay: React.FC<DanmakuOverlayProps> = ({
   const [bullets, setBullets] = useState<ActiveBullet[]>([]);
 
   useEffect(() => {
-    if (!latestMessage || !latestMessage.danmaku || !enabled) return;
+    if (!enabled) {setBullets([]);return;}
+    if (!latestMessage?.danmaku) return;
 
     const row = Math.floor(Math.random() * Math.max(1, maxRows));
     const durationSec = Math.max(7, Math.min(12, 11 - latestMessage.text.length * 0.04));
@@ -40,13 +41,7 @@ export const DanmakuOverlay: React.FC<DanmakuOverlayProps> = ({
       durationSec,
     };
 
-    setBullets((prev) => [...prev.slice(-45), item]);
-
-    const timer = window.setTimeout(() => {
-      setBullets((prev) => prev.filter((b) => b.id !== item.id));
-    }, durationSec * 1000 + 300);
-
-    return () => window.clearTimeout(timer);
+    setBullets(prev => prev.some(b => b.id === item.id) ? prev : [...prev.slice(-45), item]);
   }, [latestMessage, enabled, maxRows]);
 
   if (!enabled) return null;
@@ -61,6 +56,7 @@ export const DanmakuOverlay: React.FC<DanmakuOverlayProps> = ({
       {bullets.map((b) => (
         <div
           key={b.id}
+          onAnimationEnd={() => setBullets(prev => prev.filter(item => item.id !== b.id))}
           style={{
             top: `${b.row * 34 + 8}px`,
             color: b.color,

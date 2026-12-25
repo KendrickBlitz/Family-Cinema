@@ -40,7 +40,29 @@ export function Trust({m}:{m:AccountModel}){
 
 export function MailLogin({m,nickname,password,done}:{m:AccountModel;nickname:string;password:()=>void;done:()=>void}){
   const [recover,setRecover]=useState(false);
-  const [invited,setInvited]=useState(false);
+  const [ticket,setTicket]=useState('');
+  const invited=!!ticket;
+  const [hint,setHint]=useState('');
+  const valid=/^SSA-[A-Za-z0-9_-]{20,76}$/.test(ticket);
+  function paste(value:string){
+    const found=value.match(/(?:^|[^A-Za-z0-9_-])(SSA-[A-Za-z0-9_-]{20,76})(?![A-Za-z0-9_-])/g);
+    setTicket(found?.length===1?found[0].slice(found[0].indexOf('SSA-')):value.trim().slice(0,80));
+  }
+  useEffect(()=>{
+    setHint('');
+    if(!valid||recover)return;
+    let active=true;
+    const timer=setTimeout(async()=>{
+      try{
+        const r=await m.inspectInvite(ticket);
+        if(!active)return;
+        const t=r?.ticket;
+        setHint(t?((t.hostDays==null?'普通注册':t.hostDays?'含 '+t.hostDays+' 天开房权限':'含长期开房权限')+' · '+new Date(t.expires).toLocaleString('zh-CN')+' 前使用'):
+          r?.ticket===null?'邀请已过期、已使用或无效。已有账号可清空后登录。':'暂时无法核对邀请，提交时将再次验证。');
+      }catch{if(active)setHint('暂时无法核对邀请，提交时将再次验证。')}
+    },450);
+    return ()=>{active=false;clearTimeout(timer)};
+  },[ticket,recover]);
   const mode=m.policy?.registration;
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();
@@ -63,8 +85,10 @@ export function MailLogin({m,nickname,password,done}:{m:AccountModel;nickname:st
       {recover&&<label>影院恢复码<input name="recovery" type="password" required placeholder="SSR-…" autoComplete="off" maxLength={64}/></label>}
       <Email title={recover?'可用邮箱 · 可沿用原邮箱':'邮箱地址'}/>
       {!recover&&mode==='invite'&&<>
-        <label>注册邀请码 · 已有账号可留空<input name="invitation" autoComplete="off" maxLength={80} placeholder="SSA- 开头，仅限注册"
-          onChange={e=>setInvited(!!e.currentTarget.value.trim())}/></label>
+        <label>注册邀请码 · 已有账号可留空<span className="ac-code"><input name="invitation" value={ticket} autoComplete="off" maxLength={80} placeholder="SSA- 开头，可粘贴邀请消息"
+          onPaste={e=>{e.preventDefault();paste(e.clipboardData.getData('text'))}} onChange={e=>setTicket(e.currentTarget.value.trim())}/>
+          <button type="button" onClick={async()=>{try{paste(await navigator.clipboard.readText())}catch{setHint('请在输入框内按 Ctrl + V 粘贴')}}}>粘贴</button></span>
+          <small className="ac-hint" role="status">{invited&&!valid?(ticket.startsWith('SS-')?'这是开房授权码，请在登录后到设备管理绑定。':'请填写完整的 SSA- 注册邀请。'):hint||'仅新账号使用邀请。注册后请保存一次性恢复码。'}</small></label>
         {invited&&<label>影院昵称 · 可选<input name="nickname" autoComplete="nickname" maxLength={20} defaultValue={nickname.trim().slice(0,20)} placeholder="留空自动取名，可重名"/></label>}
       </>}
       <CodeInput m={m} purpose={recover?'recoverEmail':'emailLogin'}/>
@@ -72,7 +96,7 @@ export function MailLogin({m,nickname,password,done}:{m:AccountModel;nickname:st
       <button className="ac-primary" disabled={m.busy}>{recover?'恢复并退出其他设备':'继续'}<ArrowRight/></button>
     </form>
     <div className="ac-alternatives"><button disabled={m.busy} onClick={password}>账号密码登录</button>
-      <button disabled={m.busy} onClick={()=>{setInvited(false);setRecover(!recover);m.resetError()}}>{recover?'返回邮箱登录':'找回账号'}</button></div>
+      <button disabled={m.busy} onClick={()=>{setTicket('');setRecover(!recover);m.resetError()}}>{recover?'返回邮箱登录':'找回账号'}</button></div>
     {!recover&&<small className="ac-help">忘记密码？直接用已绑定邮箱登录。</small>}
   </>
 }

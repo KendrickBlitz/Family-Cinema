@@ -1,3 +1,9 @@
+import {AudienceBudget,sameLook} from '../utils/audienceBudget';
+import {displayedAvatar,hiddenPaint,listenPaint} from '../utils/avatarPreferences';
+import {bindSpatialAim} from '../utils/spatialAim';
+import {ChevronRight,LogOut} from 'lucide-react';
+import {approachRadius,createHallFixtures,type Fixture,type SeatControls} from '../utils/hallFixtures';
+import {aimPage,bindSeatLook,headYaw,seatedTurn,rotateSeat,SeatMotion,SteadyMouse,type SeatLook} from '../utils/seatLook';
 import {emptyScreen, getMotion} from '../utils/animationSettings';
 import {HdrFirstLook} from './HdrFirstLook';
 import {hdrTrace} from '../utils/hdrTrace';
@@ -15,8 +21,10 @@ import { ScreenFootprint } from '../utils/screenFootprint';
 import { screenFrame, frameRatio, broadcastHeight } from '../utils/screenTransport';
 import { createPicturePass, screenSampler } from '../utils/picturePass';
 import type { DecodedScreen } from '../utils/webcodecsScreen';
-import React, { useEffect, useRef } from 'react';
-import { frameCinema, frameSeat, seatEye, seatNearPlane, type CinemaView } from '../utils/cinemaView';
+import {sceneAnchors,neutralRail,stageRail} from '../utils/sceneAnchors';
+import {AudienceCard,type AudienceActions} from './AudienceCard';
+import React, { useEffect, useRef, useState } from 'react';
+import { frameCinema, frameSeat, seatedLensShift, seatEye, seatNearPlane, type CinemaView } from '../utils/cinemaView';
 import * as THREE from 'three';
 import { bindCinemaTexture, CinemaCanvasTexture, CinemaVideoTexture } from '../utils/cinemaVideoTexture';
 import { createScreenLight } from '../utils/screenLight';
@@ -29,7 +37,7 @@ import { availableLanes, reflowComments, takeLane } from '../utils/danmakuLayout
 import { getDanmakuPreferences } from '../hooks/useDanmakuPreferences';
 import { danmakuGeometry } from '../utils/danmakuPreferences';
 import type { Socket } from 'socket.io-client';
-import { animateAvatar, createAvatarModels, updateAvatarAppearance, updateAvatarName, type AvatarReaction } from '../utils/theaterAvatar';
+import { animateAvatar, createAvatarModels, placeProp, propReleaseMs, updateAvatarAppearance, updateAvatarName, type AvatarReaction } from '../utils/theaterAvatar';
 import {
   DEFAULT_SCREEN_TRANSFORM,
   getSeatPosition3D,
@@ -43,9 +51,14 @@ import {
 } from '../types';
 
 interface Theater3DStageProps {
+  screenControls?:React.RefObject<HTMLDivElement>;
+  seatLook?:SeatLook;
+  seatControls?:SeatControls;
+  audienceActions?:AudienceActions;
   view: CinemaView;
   renderPaused: boolean;
   screenIdle?: boolean;
+  receiverIdle?: 'audio'|'off';
   publishingScreen?: boolean;
   decodedScreenRef?: React.RefObject<DecodedScreen | null>;
   activeVideoRef: React.RefObject<HTMLVideoElement | null>;
@@ -109,10 +122,20 @@ const THROWABLE_PROP_CONFIG: Partial<
   throw_house: { emoji: '🏠', splatColor: '#fbbf88', count: 4, scale: 0.78, spin: 3 },
 };
 
+interface ThrowOrigin {
+  position: THREE.Vector3;
+  userId:string;
+  seatId?:number|null;
+  released:boolean;
+  startedAt:number;
+}
+
 interface ThrownProjectile {
   object: THREE.Object3D;
   spriteMaterial?: THREE.SpriteMaterial;
-  start: THREE.Vector3;
+  origin: ThrowOrigin;
+  lead:boolean;
+  scale:number;
   end: THREE.Vector3;
   arcHeight: number;
   bornAt: number;
@@ -131,9 +154,10 @@ function createHouseProp() {
   const roof = new THREE.Shape().moveTo(-0.47, 0.13).lineTo(0.47, 0.13).lineTo(0, 0.48).closePath();
   addPart(new THREE.ExtrudeGeometry(roof, { depth: 0.76, bevelEnabled: false }), 0xd84c3f, 0, 0, -0.38);
   addPart(new THREE.BoxGeometry(0.8, 0.55, 0.62), 0xffdc9f, 0, -0.145, 0);
-  addPart(new THREE.BoxGeometry(0.15, 0.28, 0.025), 0x793b27, 0, -0.27, 0.32);
+  // A single through-depth inset reads from both sides during the spin.
+  addPart(new THREE.BoxGeometry(0.15, 0.28, 0.64), 0x793b27, 0, -0.27, 0);
   for (const x of [-0.24, 0.24]) {
-    addPart(new THREE.BoxGeometry(0.15, 0.14, 0.025), 0x32708c, x, -0.09, 0.32);
+    addPart(new THREE.BoxGeometry(0.15, 0.14, 0.64), 0x32708c, x, -0.09, 0);
   }
   return house;
 }
@@ -148,10 +172,10 @@ interface ParticleBurst {
 
 export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   view,
-  activeVideoRef, decodedScreenRef,
-  renderPaused, screenIdle, publishingScreen,
+  activeVideoRef, decodedScreenRef, screenControls, audienceActions, seatLook, seatControls,
+  renderPaused, screenIdle, receiverIdle, publishingScreen,
   roomState,
-  members,
+  members:audience,
   myUserId,
   socket,
   activeSpeakers,
@@ -166,15 +190,48 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   onPickSeat,
   entryWakeRef,
 }) => {
+  const hidePaint=React.useSyncExternalStore(listenPaint,hiddenPaint,hiddenPaint);
+  const members=React.useMemo(()=>hidePaint?audience.map(member=>{
+    if(member.userId===myUserId)return member;
+    const avatar=displayedAvatar(member.avatar,true);
+    return avatar===member.avatar?member:{...member,avatar};
+  }):audience,[audience,myUserId,hidePaint]);
   const setRenderPausedRef = useRef<((paused: boolean) => void) | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fixtureHint=useRef<HTMLButtonElement>(null);
+  const activateFixture=useRef<()=>void>();
+  const returnButton=useRef<HTMLButtonElement>(null);
+  const memberCard=useRef<HTMLDivElement>(null);
+  const [lookHint,setLookHint]=useState('');
+  const mouseLook=useRef<ReturnType<typeof bindSeatLook>>();
+  const [selected,select]=useState('');
+  const person=selected?members.find(m=>m.userId===selected&&m.seatId):undefined;
+  useEffect(()=>{
+    if(!selected)return;
+    if(!person||renderPaused){select('');return}
+    const close=()=>select('');
+    function outside(e:PointerEvent){
+      if(e.target instanceof Node&&!containerRef.current?.contains(e.target))close();
+    }
+    function escape(e:KeyboardEvent){
+      if(e.key==='Escape'&&!e.defaultPrevented&&!document.querySelector('dialog[open]'))close();
+    }
+    document.addEventListener('pointerdown',outside,true);
+    document.addEventListener('keydown',escape);
+    window.addEventListener('blur',close);
+    return ()=>{
+      document.removeEventListener('pointerdown',outside,true);
+      document.removeEventListener('keydown',escape);
+      window.removeEventListener('blur',close);
+    };
+  },[selected,!!person,renderPaused]);
   const lowLoad = useLowLoad();
   const suspended = useBackgroundWindow() || renderPaused;
   // 用 Ref 持有全部动态状态（含活跃 videoRef 与回调），供 60fps 渲染循环热读取，彻底杜绝切源时重建 WebGL 上下文
   const state = {
     view,
-    activeVideoRef, decodedScreenRef, screenIdle,
-    onPickSeat, socket,
+    activeVideoRef, decodedScreenRef, screenIdle, receiverIdle,
+    onPickSeat, socket, selected,seatControls,seatLook:seatLook&&{...seatLook,blocked:seatLook.blocked||suspended},interactive:!!audienceActions,
     members,
     myUserId,
     activeSpeakers,
@@ -196,6 +253,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const poseYawRef=useRef(0);
   const lookOffsetRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
   const lookTimerRef = useRef<number | null>(null);
   const remoteLookRef = useRef(new Map<string, TheaterLook>());
@@ -228,13 +286,14 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, [nativeDanmaku]);
 
   function queueLook() {
+    poseYawRef.current=headYaw(lookOffsetRef.current.yaw,poseYawRef.current);
     if (lookTimerRef.current !== null) return;
     lookTimerRef.current = window.setTimeout(() => {
       lookTimerRef.current = null;
       const connection = stateRef.current.socket;
       if (!connection?.connected) return;
-      const { yaw, pitch } = lookOffsetRef.current;
-      connection.emit('theater:look', { yaw, pitch });
+      const { pitch } = lookOffsetRef.current;
+      connection.emit('theater:look', { yaw:poseYawRef.current, pitch:Math.min(.6,Math.max(-.55,pitch)) });
     }, 100);
   }
 
@@ -257,6 +316,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, [socket]);
 
   useEffect(() => {
+    select('');
     const look = lookOffsetRef.current;
     look.dragging = false;
     if (look.yaw || look.pitch) {
@@ -308,6 +368,12 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const gl = renderer.getContext();
     const interior = createTheaterInterior(scene, lightField, gl.getParameter(gl.SAMPLES) > 1);
 
+    const fixtures=createHallFixtures(scene);
+    const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
+    let seenCue=stateRef.current.seatControls?.cue;
+    let nearby:Fixture|undefined;
+    let lastArmX=-1,lastArmY=-1;
+    const armPoint=new THREE.Vector3();
     const screenMat = new THREE.MeshBasicMaterial({
       color: '#ffffff',
       fog: false,
@@ -376,7 +442,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     const avatarsRoot = new THREE.Group();
     scene.add(avatarsRoot);
     const avatarModels = createAvatarModels(lightField);
+    const parallel=renderer.extensions.has('KHR_parallel_shader_compile');
+    let warmAudience=parallel,warmLayers=parallel;
     const avatarRigs = new Map<string, ReturnType<typeof avatarModels.create>>();
+    const avatarBudget=new AudienceBudget();
     let avatarMembers: TheaterMember[] | null = null;
 
     // ==================== 6. 3D 烟花、纯享投掷物抛物线与座位头顶发光气泡 ====================
@@ -410,8 +479,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if (!cfg) return;
       const originSeat = ev.seatId ? getSeatPosition3D(ev.seatId) : [0, 0.9, 0.5];
       const tex = ev.type === 'throw_house' ? undefined : getEmojiTexture(cfg.emoji);
-      const now = Date.now();
-
+      const now = reactionMapRef.current.get(ev.userId)?.startedAt??Date.now();
+      const origin:ThrowOrigin={
+        userId:ev.userId,seatId:ev.seatId,startedAt:now,released:false,
+        position:new THREE.Vector3(originSeat[0],originSeat[1]+.69,originSeat[2]-.5)
+      };
       for (let i = 0; i < cfg.count; i++) {
         const spriteMaterial = tex && new THREE.SpriteMaterial({
           map: tex,
@@ -419,28 +491,21 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           depthWrite: false,
         });
         const object = spriteMaterial ? new THREE.Sprite(spriteMaterial) : (houseProp ??= createHouseProp()).clone();
-        const start = new THREE.Vector3(
-          originSeat[0] + (Math.random() - 0.5) * 0.45,
-          originSeat[1] + 0.95 + Math.random() * 0.25,
-          originSeat[2] - 0.2
-        );
         const end = new THREE.Vector3(
           (Math.random() - 0.5) * 7.6,
           1.2 + Math.random() * 3.7,
           -8.62
         );
-        object.position.copy(start);
-        object.scale.setScalar(cfg.scale);
         object.visible = false;
         scene.add(object);
 
         activeProjectiles.push({
           object,
           spriteMaterial,
-          start,
+          origin,lead:i===0,scale:cfg.scale,
           end,
           arcHeight: 1.4 + Math.random() * 1.4,
-          bornAt: now + 150 + i * 55,
+          bornAt: now + propReleaseMs + i * 55,
           flightMs: 560 + Math.random() * 240,
           spinSpeed: (Math.random() > 0.5 ? 1 : -1) * cfg.spin,
           splatColor: cfg.splatColor,
@@ -558,26 +623,281 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     // ==================== 7. 鼠标转头环顾 & 点击空座位换座 ====================
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
-    let pointerDownPos = { x: 0, y: 0 };
+    const anchors=sceneAnchors(container,screenControls?.current??null,memberCard.current!);
+    const shell=container.closest<HTMLElement>('.room-shell');
+    const head=new THREE.Vector3();
+    const blocker=new THREE.Raycaster();
+    let lastOcclusion=0;
+    const neutral=new THREE.Vector2();
+    let centerDetached=false;
+    const railEye=new THREE.Vector3(Infinity,0,0);
+    const railRay=new THREE.Raycaster();
+    const silhouette=new THREE.Sphere();
+    let nextRailTest=0,seatBlocked=false,guestBlocked=false;
+    function railBlocked(){
+      // The line from the eye to the rail is invariant under camera rotation.
+      // Check the detailed chairs only when the eye actually changes.
+      const now=performance.now();
+      if(now<nextRailTest)return seatBlocked||guestBlocked;
+      nextRailTest=now+140;
+      if(railEye.distanceToSquared(camera.position)>.000001){
+        railEye.copy(camera.position);
+        railRay.ray.origin.copy(railEye);
+        railRay.ray.direction.subVectors(stageRail,railEye);
+        railRay.far=railRay.ray.direction.length()-.025;
+        railRay.ray.direction.normalize();
+        seatBlocked=!!interior.pickSeat(railRay);
+      }
+      guestBlocked=false;
+      if(!seatBlocked)for(const rig of avatarRigs.values()){
+        if(!rig.group.visible||!rig.group.parent)continue;
+        rig.head.getWorldPosition(silhouette.center);
+        silhouette.radius=.162;
+        if(railEye.distanceToSquared(silhouette.center)<railRay.far**2&&railRay.ray.intersectsSphere(silhouette)){
+          guestBlocked=true;break;
+        }
+        silhouette.center.set(0,.22,0);
+        rig.torso.localToWorld(silhouette.center);
+        silhouette.radius=.21;
+        if(railEye.distanceToSquared(silhouette.center)<railRay.far**2&&railRay.ray.intersectsSphere(silhouette)){
+          guestBlocked=true;break;
+        }
+      }
+      return seatBlocked||guestBlocked;
+    }
+    let pointerDownPos = { x:0,y:0,id:-1,moved:false };
+    function hitAvatar(){
+      let nearest=Infinity;
+      let selected='';
+      const hits:THREE.Intersection[]=[];
+      for(const [id,rig] of avatarRigs){
+        if(!rig.group.visible||!rig.group.parent)continue;
+        rig.group.traverseVisible(obj=>{
+          if(!(obj instanceof THREE.Mesh)||obj===rig.halo)return;
+          hits.length=0;
+          raycaster.intersectObject(obj,false,hits);
+          if(hits.length&&hits[0].distance<nearest){nearest=hits[0].distance;selected=id}
+        });
+      }
+      return {selected,nearest};
+    }
 
+    const seatMotion=new SeatMotion();
+    function turnMouse(dx:number,dy:number){
+      const now=performance.now();
+      const gain=(stateRef.current.seatLook?.sensitivity??100)*.006*(aim?.gain(now)??1);
+      if(rotateSeat(lookOffsetRef.current,dx,dy,gain,true)){
+        seatMotion.input(now,lookOffsetRef.current,stateRef.current.seatLook?.inertia);
+        queueLook();
+      }
+    }
+    const steady=new SteadyMouse(turnMouse);
+    const clearMouse=()=>{
+      steady.clear();
+      const look=lookOffsetRef.current;
+      if(stateRef.current.cameraMode==='seat'&&seatMotion.active(performance.now())){
+        seatMotion.stop(look);
+        queueLook();
+      }
+    };
+    shell?.addEventListener('syncstage-unlock',clearMouse);
+    if(shell&&stateRef.current.seatLook){
+      mouseLook.current=bindSeatLook(renderer.domElement,shell,()=>stateRef.current.seatLook,(dx,dy)=>{
+        if(reducedMotion.matches||stateRef.current.seatLook?.response==='直接')turnMouse(dx,dy);
+        else steady.push(dx,dy,performance.now());
+      },setLookHint,()=>{
+        steady.clear();
+        aim?.clear();
+        if(aimPage(shell.dataset.panel))stateRef.current.seatControls?.closePanel();
+        lookOffsetRef.current.yaw=lookOffsetRef.current.pitch=0;
+        seatMotion.reset(lookOffsetRef.current);
+        restDue=0;
+        queueLook();
+      });
+    }
+
+    const fixtureRay=new THREE.Raycaster();
+    const hint=fixtureHint.current!;
+    const arm=stateRef.current.seatControls?.armControls.current;
+    if(arm)arm.inert=true;
+    let width=container.clientWidth,height=container.clientHeight;
+    let cursorX=0,cursorY=0,tracking=false,overGlass=false,outside=false,nextCheck=0;
+    const clearFixture=()=>{
+      if(!nearby)return;
+      nearby=undefined;
+      if(arm){arm.dataset.visible='false';arm.inert=true}
+      hint.dataset.visible='false';
+      renderer.domElement.style.cursor='';
+    };
+    function visibleFixture(x:number,y:number){
+      const cur=stateRef.current;
+      if(!cur.seatControls||cur.seatLook?.blocked||cur.cameraMode!=='seat'||cur.selected||cur.renderPaused||shell?.dataset.panel)return;
+      pointer.set(2*x/width-1,1-2*y/height);
+      fixtureRay.setFromCamera(pointer,camera);
+      const seat=cur.members.find(m=>m.userId===cur.myUserId)?.seatId||0;
+      const target=fixtures.hit(fixtureRay,seat);
+      if(!target)return;
+      raycaster.ray.copy(fixtureRay.ray);
+      raycaster.far=target.distance-.002;
+      const blocked=interior.pickSeat(raycaster)||hitAvatar().selected;
+      raycaster.far=Infinity;
+      if(!blocked)return target.fixture;
+    }
+    const fixtureAt=(e:PointerEvent)=>visibleFixture(e.offsetX,e.offsetY);
+    function act(target:Fixture){
+      const controls=stateRef.current.seatControls;
+      if(!controls)return;
+      if(target.kind==='arm')controls.inspectArm();
+      else controls.leave();
+    }
+    const projected=new THREE.Vector3();
+    const centerOf=(target:Fixture)=>projected.copy(target.center).project(camera);
+    activateFixture.current=()=>{
+      if(!nearby||shell?.dataset.freeLook)return;
+      const p=centerOf(nearby);
+      if(visibleFixture((p.x+1)*width/2,(1-p.y)*height/2)===nearby)act(nearby);
+    };
+    let aimedBeforeMove=false;
+    function samplePanel(dx:number,dy:number){
+      aim?.update(performance.now(),false,dx,dy);
+      aimedBeforeMove=true;
+    }
+    let centerSheet:HTMLElement|null=null;
+    const aim=shell&&bindSpatialAim(shell,container,confirm=>{
+      const cur=stateRef.current;
+      if(cur.cameraMode!=='seat'||!cur.seatLook?.ready||cur.seatLook.blocked||cur.selected||
+          cur.renderPaused)return;
+      if(confirm&&document.querySelector('dialog[open],[data-room-modal],.rp-pop'))return;
+      if(shell.dataset.panel){
+        if(aimPage(shell.dataset.panel)&&shell.dataset.pinned){
+          if(!centerSheet?.isConnected)centerSheet=shell.querySelector<HTMLElement>('#room-side-panel');
+          if(centerSheet?.dataset.center==='true'&&!centerSheet.hidden)return centerSheet;
+        }
+        return;
+      }
+      if(nearby){
+        if(confirm){
+          const p=centerOf(nearby);
+          if(visibleFixture((p.x+1)*width/2,(1-p.y)*height/2)!==nearby)return;
+        }
+        return nearby.kind==='arm'?arm??undefined:hint;
+      }
+      const rail=screenControls?.current;
+      if(rail?.dataset.placement==='world'&&rail.dataset.gaze==='true'&&!rail.inert){
+        if(confirm){nextRailTest=0;if(railBlocked())return}
+        return rail;
+      }
+    },()=>mouseLook.current?.release(),()=>{
+      const cur=stateRef.current;
+      if(cur.cameraMode!=='seat'||cur.seatLook?.blocked||cur.renderPaused||cur.selected||
+          document.querySelector('dialog[open],[data-room-modal],.rp-pop'))return;
+      steady.clear();
+      seatMotion.stop(lookOffsetRef.current);
+      queueLook();
+      cur.seatControls?.toggleControls();
+    },()=>mouseLook.current?.suspend());
+    function hover(e:PointerEvent){
+      overGlass=hint.contains(e.target as Node)||!!arm?.contains(e.target as Node);
+      tracking=e.target===renderer.domElement&&e.pointerType==='mouse'&&!shell?.dataset.freeLook;
+      outside=!tracking&&!overGlass&&!shell?.dataset.freeLook;
+      if(tracking){cursorX=e.offsetX;cursorY=e.offsetY}
+      if(outside)clearFixture();
+    }
+    function checkApproach(now:number,seat:number){
+      const cur=stateRef.current;
+      const free=!!shell?.dataset.freeLook;
+      const holding=!free&&(overGlass||!!arm?.matches(':focus-within')||hint.matches(':focus-visible'));
+      if(!cur.seatControls||cur.cameraMode!=='seat'||cur.seatLook?.blocked||lookOffsetRef.current.dragging||
+          cur.selected||shell?.dataset.panel||!width||!height||
+          (!free&&!holding&&(outside||shell?.dataset.cinemaIdle))){
+        clearFixture();return;
+      }
+      const gaze=free||!tracking;
+      camera.updateMatrixWorld();
+      let candidate:Fixture|undefined,x=0,y=0,best=Infinity;
+      const mx=gaze?width/2:cursorX,my=gaze?height/2:cursorY;
+      for(const f of fixtures.fixtures){
+        if(f.kind==='arm'&&(f.seat!==seat||!arm))continue;
+        const p=centerOf(f);
+        if(Math.abs(p.z)>1||Math.abs(p.x)>1||Math.abs(p.y)>1)continue;
+        const px=(1+p.x)*width/2,py=(1-p.y)*height/2;
+        const active=nearby===f;
+        const distance=active&&holding?0:Math.hypot(px-mx,py-my);
+        let near=distance<=approachRadius(f.kind,active,height);
+        if(f.kind==='arm'){
+          // The centre of the glass is a point above this seat's physical pad.
+          armPoint.copy(f.center);armPoint.y+=.095;armPoint.project(camera);
+          if(Math.abs(armPoint.z)>1||Math.abs(armPoint.x)>1||Math.abs(armPoint.y)>1)continue;
+          const ax=(1+armPoint.x)*width/2,ay=(1-armPoint.y)*height/2;
+          const pad=(active?36:10)+(free?30:0);
+          // Keep the arm in reach when the system cursor returns away from it.
+          near=near||(!free&&Math.abs(ax-width/2)<120&&Math.abs(ay-height/2)<85)||
+            (Math.abs(ax-mx)<=Math.min(150,width/2)+pad&&Math.abs(ay-my)<=100+pad);
+        }
+        if(distance<best&&near){candidate=f;x=px;y=py;best=distance}
+      }
+      if(!candidate){clearFixture();return}
+      if(nearby!==candidate||now>=nextCheck){
+        nextCheck=now+65;
+        if(visibleFixture(x,y)!==candidate){clearFixture();return}
+        if(nearby!==candidate){
+          clearFixture();
+          nearby=candidate;
+          if(candidate.kind==='arm'&&arm){
+            arm.inert=false;
+            arm.dataset.visible='true';
+          }else hint.dataset.visible='true';
+        }
+        renderer.domElement.style.cursor=tracking&&best<=75&&visibleFixture(cursorX,cursorY)===candidate?'pointer':'';
+      }
+      if(candidate.kind==='arm'&&arm){
+        const left=Math.round((armPoint.x+1)*width*4)/8,top=Math.round((1-armPoint.y)*height*4)/8;
+        if(lastArmX!==left||lastArmY!==top){
+          lastArmX=left;lastArmY=top;
+          arm.style.setProperty('--arm-x',left+'px');
+          arm.style.setProperty('--arm-y',top+'px');
+        }
+      }else{
+        const left=Math.max(104,Math.min(width-104,Math.round(x)));
+        const top=Math.max(80,Math.min(height-85,Math.round(y)-(y>148?58:-58)));
+        if(hint.style.left!==left+'px')hint.style.left=left+'px';
+        if(hint.style.top!==top+'px')hint.style.top=top+'px';
+      }
+    }
+    const leaveStage=(event:Event)=>{
+      if(event instanceof PointerEvent&&event.relatedTarget instanceof Node&&arm?.contains(event.relatedTarget))return;
+      outside=true;overGlass=false;clearFixture();
+    };
+    window.addEventListener('pointermove',hover);
+    container.addEventListener('pointerleave',leaveStage);
+    window.addEventListener('blur',leaveStage);
+    let pressedFixture:Fixture|undefined;
+    let draggingPanel=false;
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0) return;
+      if(document.pointerLockElement||shell?.dataset.freeLook)return;
+      clearFixture();
+      // A docked sheet also allows dragging the uncovered scene. Only
+      // dismiss it on a tap, and never pass that tap through to a seat.
+      draggingPanel=aimPage(shell?.dataset.panel);
+      if(e.button!==0||!e.isPrimary||(shell?.dataset.panel&&!draggingPanel)||document.querySelector('dialog[open],[data-room-modal],.rp-pop'))return;
+      pressedFixture=fixtureAt(e);
       lookOffsetRef.current.dragging = true;
       lookOffsetRef.current.lastX = e.clientX;
       lookOffsetRef.current.lastY = e.clientY;
-      pointerDownPos = { x: e.clientX, y: e.clientY };
+      pointerDownPos = {x:e.clientX,y:e.clientY,id:e.pointerId,moved:false};
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if(e.pointerId!==pointerDownPos.id||!lookOffsetRef.current.dragging)return;
+      if(Math.hypot(e.clientX-pointerDownPos.x,e.clientY-pointerDownPos.y)>6)pointerDownPos.moved=true;
+      if(!pointerDownPos.moved)return;
       const mode = stateRef.current.cameraMode;
-      if (!lookOffsetRef.current.dragging || (mode !== 'seat' && mode !== 'cinema')) return;
+      if (mode !== 'seat' && mode !== 'cinema' && mode !== 'audience') return;
       const dx = e.clientX - lookOffsetRef.current.lastX;
       const dy = e.clientY - lookOffsetRef.current.lastY;
       lookOffsetRef.current.lastX = e.clientX;
       lookOffsetRef.current.lastY = e.clientY;
-      lookOffsetRef.current.yaw = Math.max(-1.3, Math.min(1.3, lookOffsetRef.current.yaw - dx * 0.0045));
-      lookOffsetRef.current.pitch = Math.max(-0.55, Math.min(0.6, lookOffsetRef.current.pitch - dy * 0.004));
-      queueLook();
+      if(rotateSeat(lookOffsetRef.current,dx,dy,1,mode!=='cinema'&&!!stateRef.current.seatControls))queueLook();
     };
 
     const cancelLookDrag = () => {
@@ -589,18 +909,39 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       }
     };
     const onPointerUp = (e: PointerEvent) => {
-      if (!lookOffsetRef.current.dragging) return;
+      if (!lookOffsetRef.current.dragging||pointerDownPos.id!==e.pointerId) return;
       cancelLookDrag();
-      if (stateRef.current.cameraMode === 'cinema') return;
+      if(draggingPanel){
+        if(!pointerDownPos.moved)stateRef.current.seatControls?.closePanel();
+        return;
+      }
+      if(pointerDownPos.moved||e.target!==renderer.domElement)return;
+      const cur=stateRef.current;
+      if (cur.selected){select('');return}
+      if (cur.cameraMode==='focus'||cur.cameraMode==='cinema'||cur.cameraMode==='audience'&&cur.seatControls?.closeUp)return;
       const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (moved > 6) return;
 
+      const target=fixtureAt(e);
+      if(target!==pressedFixture)return;
+      if(target&&cur.seatControls){
+        act(target);
+        return;
+      }
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const seat = interior.pickSeat(raycaster);
-      if (seat) stateRef.current.onPickSeat(seat);
+      const hit=cur.interactive?hitAvatar():undefined;
+      // A seat back in front of a more distant head wins the hit test.
+      raycaster.far=hit?.nearest??Infinity;
+      const seat=interior.pickSeat(raycaster);
+      raycaster.far=Infinity;
+      const who=seat?cur.members.find(m=>m.seatId===seat)?.userId:hit?.selected;
+      if(who&&cur.interactive){
+        if(who!==cur.myUserId)select(who);
+      }else if(seat)cur.onPickSeat(seat);
+      else if(e.pointerType==='mouse'&&cur.cameraMode==='seat')mouseLook.current?.request();
     };
 
     const retryDriver=()=>{
@@ -616,6 +957,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
 
     const onResize = () => {
       if (!container) return;
+      width=container.clientWidth;height=container.clientHeight;
       camera.aspect = container.clientWidth / Math.max(1, container.clientHeight);
       const ratio = stateRef.current.lowLoad ? scaleForBudget() : Math.min(window.devicePixelRatio, 1.5);
       if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
@@ -657,7 +999,10 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       // Only pace a settled, solitary, empty hall. A new video or an
       // interaction wakes it on the first rAF, including high-Hz mice.
       const cur = stateRef.current;
-      const resting=cur.vacant && !cur.screenIdle && !cur.publishingScreen && !cur.sharingLocally &&
+      const freeLook=cur.cameraMode==='seat'&&!!shell?.dataset.freeLook;
+      if(freeLook&&steady.pending)steady.flush(performance.now());
+      const turning=freeLook&&(steady.pending||seatMotion.active(nowPerf));
+      const resting=!turning&&cur.vacant && !cur.screenIdle && !cur.publishingScreen && !cur.sharingLocally &&
         !cur.decodedScreenRef?.current && !cur.activeVideoRef.current?.srcObject &&
         !cur.activeVideoRef.current?.currentSrc && !cur.activeVideoRef.current?.getAttribute('src') &&
         cur.curtainOpen && cur.members.length<=1 && !cur.activeSpeakers.length &&
@@ -678,7 +1023,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const dt = Math.min(0.05, elapsed);
       lastFrameTime = nowPerf;
       const nowMs = Date.now();
-      const zones = houseFade.update(cur.houseLightsOn, cur.animateLights, elapsed);
+      const smoothMotion=cur.animateLights&&!reducedMotion.matches;
+      const zones = houseFade.update(cur.houseLightsOn, smoothMotion, elapsed);
       const lightLevel = zones.ambient;
       houseLights.intensity = 1.9 * lightLevel;
 
@@ -737,12 +1083,15 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       if(!cur.vacant || hasActiveSignal || cur.screenIdle || cur.publishingScreen || cur.sharingLocally){
         artAfter=nowPerf+1500;
       }
+      // Local opt-out uses a quiet, static screen. Never reuse a captured frame.
+      const receiverRest=cur.screenIdle && !cur.publishingScreen && cur.receiverIdle;
       screenMesh.material = hasActiveSignal ? screenMat :
+        receiverRest ? standbyScreen.receiver(receiverRest) :
         (nowPerf>=artAfter && (cur.curtainOpen || !interior.curtainStable))
           ? standbyScreen.present(elapsed, getMotion(), economy || document.hidden || sceneMode==='performance',
               getScreenLight().reduceFlashes,renderer,cur.members,cur.activeSpeakers)
           : standbyScreen.waiting;
-      if(screenMesh.material===screenMat || screenMesh.material===standbyScreen.waiting)standbyScreen.sleep(elapsed);
+      if(receiverRest || screenMesh.material===screenMat || screenMesh.material===standbyScreen.waiting)standbyScreen.sleep(elapsed);
 
       // OBS 风格动态比例与四边裁剪映射（彻底消除 21:9 / 4:3 / 竖屏窗口拉伸变形，同时联动银幕弹幕层）
       const width = canvas?.width ?? activeVideoEl?.videoWidth ?? 0;
@@ -883,21 +1232,48 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         }
       }
 
-      for (const member of cur.members) {
-        if (!member.seatId) continue;
-        let rig = avatarRigs.get(member.userId);
-        if (!rig) {
-          rig = avatarModels.create(member.nickname || member.userId);
-          avatarRigs.set(member.userId, rig);
-          avatarsRoot.add(rig.group);
+      const first=avatarBudget.begin(cur.members.length);
+      const reducedDetail=economy||sceneMode==='performance'||cur.publishingScreen||cur.sharingLocally;
+      for(let offset=0;offset<cur.members.length;offset++){
+        const index=(first+offset)%cur.members.length;
+        const member=cur.members[index];
+        if(!member.seatId)continue;
+        let rig=avatarRigs.get(member.userId);
+        const mine=member.userId===cur.myUserId;
+        const printName=cur.showAvatarNames?member.nickname:'';
+        const relocating=rig&&rig.seat!==member.seatId;
+        const reactionActive=reactionMapRef.current.has(member.userId);
+        if(rig&&sameLook(rig.appearance,member.avatar))rig.appearance=member.avatar;
+        const changed=!rig||rig.appearance!==member.avatar||relocating||rig.printName!==printName;
+        const apply=changed&&avatarBudget.allow(index,rig?.appearance,member.avatar,
+          mine||!!relocating||!rig&&reactionActive||!!rig?.printName&&!printName,performance.now());
+        if(!rig){
+          if(!apply)continue;
+          rig=avatarModels.create(member.nickname||member.userId);
+          avatarRigs.set(member.userId,rig);
         }
-        updateAvatarAppearance(rig,member.avatar,member.seatId,cur.showAvatarNames?member.nickname:'');
-        const [x, y, z] = getSeatPosition3D(member.seatId);
-        const mine = member.userId === cur.myUserId;
-        rig.group.visible = !(mine && (cur.cameraMode === 'seat' || cur.cameraMode === 'cinema'));
-        updateAvatarName(rig, member.nickname, cur.showAvatarNames && rig.group.visible);
-        rig.group.position.set(x, y, z);
-        if (rig.group.visible) rig.setDetail(camera.position.distanceToSquared(rig.group.position), economy || sceneMode==='performance' || cur.publishingScreen || cur.sharingLocally);
+        const [x,y,z]=getSeatPosition3D(member.seatId);
+        rig.group.position.set(x,y,z);
+        rig.group.visible=!(mine&&(cur.cameraMode==='seat'||cur.cameraMode==='cinema'));
+        const distance=camera.position.distanceToSquared(rig.group.position);
+        if(apply)updateAvatarAppearance(rig,member.avatar,member.seatId,printName,distance,reducedDetail);
+        else if(rig.group.visible)rig.setDetail(distance,reducedDetail);
+        updateAvatarName(rig,member.nickname,cur.showAvatarNames&&rig.group.visible);
+        // Submit the first rig even if its body starts outside the frame.
+        if(apply&&(warmAudience||warmLayers&&member.avatar.art)){
+          warmAudience=false;
+          if(member.avatar.art)warmLayers=false;
+          renderer.compile(rig.group,camera,scene);
+        }
+        // Hidden idle poses are still advanced at 30 Hz. Gestures and
+        // speech retain the full cadence, including off-camera prop releases.
+        const speaking=cur.activeSpeakers.includes(member.userId);
+        if(!rig.group.parent&&!apply&&!reactionActive&&!speaking&&rig.skipped+dt<1/30){
+          rig.skipped+=dt;
+          continue;
+        }
+        const step=Math.min(.05,rig.skipped+dt);
+        rig.skipped=0;
         rig.group.rotation.y = Math.atan2(x, z-screenFrame.z);
         const screenPitch = Math.atan2(screenFrame.y - (y + 0.68), Math.hypot(x, z-screenFrame.z));
         const liveLook = remoteLookRef.current.get(member.userId);
@@ -908,8 +1284,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
           reactionMapRef.current.delete(member.userId);
           reaction = undefined;
         }
-        animateAvatar(rig, dt, nowMs, look?.yaw ?? 0, look?.pitch ?? 0, screenPitch,
-          cur.activeSpeakers.includes(member.userId), reaction);
+        animateAvatar(rig, step, nowMs, seatedTurn(mine?poseYawRef.current:look?.yaw ?? 0), Math.min(.6,Math.max(-.55,look?.pitch ?? 0)), screenPitch,
+          speaking, reaction, smoothMotion);
       }
 
       // 消费新触发的快捷键和投掷道具，播放飞行与撞击效果。
@@ -965,14 +1341,16 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       for (let i = activeProjectiles.length - 1; i >= 0; i--) {
         const p = activeProjectiles[i];
         const age = nowMs - p.bornAt;
-        if (age < 0) {
-          p.object.visible = false;
-          continue;
+        const origin=p.origin;
+        if(!origin.released&&p.lead){
+          const rig=avatarRigs.get(origin.userId);
+          const sameGesture=reactionMapRef.current.get(origin.userId)?.startedAt===origin.startedAt;
+          if(rig&&rig.seat===origin.seatId&&sameGesture)rig.arms[1].prop.getWorldPosition(origin.position);
+          origin.released=age>=0||!sameGesture;
         }
-        p.object.visible = true;
-        const t = Math.min(1, age / p.flightMs);
-        p.object.position.lerpVectors(p.start, p.end, t);
-        p.object.position.y += 4 * p.arcHeight * t * (1 - t);
+        const t=placeProp(p.object,origin.position,p.end,age,p.flightMs,p.arcHeight,p.scale,
+          p.lead&&(age>=0||(!origin.released&&!!avatarRigs.get(origin.userId)?.group.visible)));
+        if(age<0)continue;
         if (p.spriteMaterial) {
           p.spriteMaterial.rotation += p.spinSpeed * dt;
         } else {
@@ -1031,6 +1409,8 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       const me = cur.members.find((m) => m.userId === cur.myUserId);
       const mySeatPos = getSeatPosition3D(me?.seatId || 11);
 
+      const closeUp=cur.cameraMode==='audience'&&cur.seatControls?.closeUp&&me?.seatId;
+      const eyeHeight=seatEye.height+(cur.seatControls?.offset??0);
       let viewFov = 56, lensShift = 0;
       const look = lookOffsetRef.current;
       if (cur.cameraMode === 'cinema') {
@@ -1054,25 +1434,57 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         targetCamPos.set(...overviewEye);
         targetLookAt.set(...overviewTarget);
         viewFov = overviewFov(camera.aspect);
+      } else if(closeUp){
+        const [x,y,z]=mySeatPos;
+        const angle=Math.atan2(x,z-screenFrame.z);
+        targetCamPos.set(x-1.38*Math.sin(angle),y+.68,z-1.38*Math.cos(angle));
+        targetLookAt.set(x,y+.43,z-.18);
+        viewFov=THREE.MathUtils.clamp(2*Math.atan2(.68,1.2*Math.min(1,camera.aspect))*180/Math.PI,59,100);
       } else if (cur.cameraMode === 'audience') {
         targetCamPos.set(0, 2.32, -8.32);
         targetLookAt.set(0, 3.10, 0.35);
       } else {
-        targetCamPos.set(mySeatPos[0], mySeatPos[1]+seatEye.height, mySeatPos[2]+seatEye.depth);
+        targetCamPos.set(mySeatPos[0], mySeatPos[1]+eyeHeight, mySeatPos[2]+seatEye.depth);
         const seat = frameSeat(targetCamPos.x, targetCamPos.y, targetCamPos.z, camera.aspect,screenFrame);
         viewFov = seat.fov;
         lensShift = seat.shift;
+        neutralRail(targetCamPos,viewFov,lensShift,neutral);
         baseDir.subVectors(screenMesh.position, targetCamPos);
-        baseDir.y = 0;
-        baseDir.normalize();
+        const forwardYaw=Math.atan2(-baseDir.x,-baseDir.z);
         const wakeLag = Math.max(0, 1 - (cur.entryWakeRef?.current ?? 1));
-        const { pitch, yaw } = lookOffsetRef.current;
-        baseDir.applyEuler(lookRotation.set(pitch - wakeLag * 0.16, yaw, 0));
+        const cue=cur.seatControls?.cue;
+        if(cue&&cue!==seenCue){
+          seenCue=cue;
+          tracking=overGlass=outside=false;
+          if(cue.target==='arm'&&me?.seatId){
+            const target=fixtures.fixtures[me.seatId-1];
+            const delta=armPoint.subVectors(target.center,targetCamPos);
+            delta.y+=.095;
+            const angle=Math.atan2(-delta.x,-delta.z)-forwardYaw;
+            look.yaw=Math.atan2(Math.sin(angle),Math.cos(angle));
+            look.pitch=Math.atan2(delta.y,Math.hypot(delta.x,delta.z));
+          }else look.pitch=look.yaw=0;
+          steady.clear();
+          aim?.clear();
+          seatMotion.reset(look);
+          queueLook();
+        }
+        // Match the clock used by input callbacks. rAF's timestamp can be
+        // older than the most recent packet delivered in this frame.
+        const response=reducedMotion.matches?'直接':cur.seatLook?.response??'柔和';
+        const {pitch,yaw}=freeLook?seatMotion.sample(look,performance.now(),dt,response):look;
+        lensShift=seatedLensShift(lensShift,pitch);
+        if(cur.seatControls&&returnButton.current){
+          const hide=!!(shell?.dataset.freeLook||shell?.dataset.panel||cur.selected||Math.abs(yaw)<.8&&pitch>-.5);
+          if(returnButton.current.hidden!==hide)returnButton.current.hidden=hide;
+        }
+        baseDir.set(0,0,-1).applyEuler(lookRotation.set(pitch - wakeLag * 0.16, forwardYaw+yaw, 0));
         targetLookAt.copy(targetCamPos).add(baseDir.multiplyScalar(8));
       }
 
+      if(cur.cameraMode!=='seat'&&returnButton.current&&!returnButton.current.hidden)returnButton.current.hidden=true;
       const wakeFovBoost = Math.max(0, 1 - (cur.entryWakeRef?.current ?? 1)) * 7;
-      const targetFov = (cur.cameraMode === 'audience'
+      const targetFov = (cur.cameraMode === 'audience'&&!closeUp
         ? THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * Math.atan2(4.8, 6.2 * camera.aspect)), 63, 100)
         : viewFov) + wakeFovBoost;
       targetCamBasis.lookAt(targetCamPos, targetLookAt, camera.up);
@@ -1082,7 +1494,15 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         // swap both position and field of view with the physical seat.
         targetCamRotation.multiply(turn.setFromEuler(turnEuler.set(look.pitch,look.yaw,0)));
       }
-      const moving=settleCamera(camera,targetCamPos,targetCamRotation,targetFov,dt,renderer.domElement.height,lensShift);
+      // Apply mouse rotation without the cinematic interpolation used for camera transitions.
+      if(!freeLook)seatMotion.reset(look);
+      const direct=cur.cameraMode==='seat'&&(!smoothMotion||freeLook);
+      const rotated=direct&&!camera.quaternion.equals(targetCamRotation);
+      if(direct)camera.quaternion.copy(targetCamRotation);
+      if(!smoothMotion&&cur.cameraMode==='seat')camera.position.copy(targetCamPos);
+      // Direct rotation was already copied above, so settleCamera alone
+      // cannot tell the idle and repeated-frame budgets that we moved.
+      const moving=settleCamera(camera,targetCamPos,targetCamRotation,targetFov,dt,renderer.domElement.height,lensShift,freeLook)||rotated||turning;
       restCamera=cur.cameraMode;
       restLights=cur.houseLightsOn;
       if(resting && !hasActiveSignal && !moving && interior.curtainStable && zones.settled &&
@@ -1091,7 +1511,7 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         const interval=1000/(getMotion().standby && !economy && sceneMode!=='performance'?60:30);
         restDue=(nowPerf-restDue>=interval?nowPerf:restDue)+interval;
       }else restDue=0;
-      const insideSeat=lightField.setSeatEye(camera.position,seatEye.height,cur.cameraMode==='seat'?mySeatPos:undefined);
+      const insideSeat=lightField.setSeatEye(camera.position,eyeHeight,cur.cameraMode==='seat'?mySeatPos:undefined);
       const near=insideSeat?seatNearPlane(camera.projectionMatrix.elements):.1;
       if(Math.abs(camera.near-near)>1e-6){
         camera.near=near;
@@ -1104,6 +1524,51 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         if(self)self.group.visible=false;
       }
 
+      // Evaluate the CURRENT camera, including the latest mouse sample.
+      // A detached root avoids Three's recursive matrix updates even for
+      // invisible children. Both parents have the identity transform.
+      audience.update(camera);
+      for(const rig of avatarRigs.values()){
+        const actor=rig.group;
+        if(actor.visible&&audience.intersects(actor.position)){
+          if(!actor.parent)avatarsRoot.add(actor);
+        }else if(actor.parent)avatarsRoot.remove(actor);
+      }
+      aimedBeforeMove=false;
+      checkApproach(nowPerf,me?.seatId||0);
+      fixtures.update(cur.cameraMode==='seat'?me?.seatId||0:0,lightLevel,nearby);
+      if(cur.selected||screenControls?.current){
+        const page=shell?.dataset.panel;
+        const seated=cur.cameraMode==='seat';
+        const centerOpen=aimPage(page);
+        // Don't pin to a camera flying from the audience back to the seat.
+        if(!centerOpen)centerDetached=false;
+        else if(!seated)centerDetached=true;
+        if(!anchors.panel(camera,centerOpen&&!centerDetached,lightLevel,me?.seatId??0,freeLook?samplePanel:undefined)){
+          cur.seatControls?.closePanel();
+        }
+        if(seated)anchors.world(camera,neutral,railBlocked);
+        else anchors.screen(camera,screenMesh,cur.cameraMode==='focus'||cur.cameraMode==='audience');
+      }
+      if(freeLook&&!aimedBeforeMove)aim?.update(performance.now());
+      if(cur.selected){
+        const rig=avatarRigs.get(cur.selected);
+        let visible=!!rig?.group.visible;
+        if(rig&&visible){
+          rig.head.getWorldPosition(head);
+          const distance=camera.position.distanceTo(head);
+          head.project(camera);
+          visible=anchors.person(head);
+          if(visible&&nowPerf-lastOcclusion>200){
+            lastOcclusion=nowPerf;
+            blocker.setFromCamera(pointer.set(head.x,head.y),camera);
+            blocker.far=distance;
+            const seat=interior.pickSeat(blocker);
+            if(seat&&seat!==rig.seat)visible=false;
+          }
+        }
+        if(!visible)select('');
+      }
       const prefs = getPicture();
       const smart=prefs.mode==='smart';
       if(surface)surface.retainSdr=!economy&&!cur.publishingScreen&&!cur.sharingLocally&&
@@ -1226,19 +1691,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         !activeBillboards.length && interior.curtainStable &&
         !zones.changed && zones.settled &&
         Math.abs(projection-Number(litScreen))<.0001;
-      if(stable && avatarsRoot.children.length){
-        audience.update(camera);
-        for(const actor of avatarsRoot.children){
-          if(actor.visible && audience.intersects(actor.position)){
-            stable=false;
-            break;
-          }
-        }
-      }
+      if(avatarsRoot.children.length)stable=false;
       scenePass ??= createScenePass(renderer);
       exposeAtmosphere(1);
       if(scenePass.render(scene,camera,screenMesh,dmMesh,scale,nowPerf,
-          stable ? lightField.revision+interior.materialRevision : undefined,lighting,experiment)){
+          stable ? lightField.revision+interior.materialRevision+fixtures.revision : undefined,lighting,experiment)){
         hdrTrace.room=scenePass.precision==='float16'?'FP16 + 抖动':compensatedRoom?'8 位 + 抖动':'8 位';
         reportSceneQuality(scale,experiment ? scenePass.smaaState : sceneBudget.state);
       }else{
@@ -1249,9 +1706,19 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
       }
     };
 
+    // Submit the other viewing directions with the same lights while the
+    // entry transition is still covering the scene. No status reads here.
+    if(parallel){
+      renderer.compile(scene,camera);
+      renderer.compile(avatarModels.paintProgram(),camera,scene);
+    }
     setRenderPausedRef.current = (paused) => {
       cancelAnimationFrame(animId);
       if (paused) {
+        steady.clear();
+        clearFixture();
+        aim?.clear();
+        anchors.reset();
         hdr.reset();
         reportStrategy('');
         reconstruction.reset();
@@ -1271,6 +1738,17 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
     };
 
     return () => {
+      clearFixture();
+      aim?.dispose();
+      shell?.removeEventListener('syncstage-unlock',clearMouse);
+      mouseLook.current?.dispose();
+      mouseLook.current=undefined;
+      fixtures.dispose();
+      activateFixture.current=undefined;
+      container.removeEventListener('pointerleave',leaveStage);
+      window.removeEventListener('pointermove',hover);
+      window.removeEventListener('blur',leaveStage);
+      anchors.dispose();
       setRenderPausedRef.current = null;
       cancelAnimationFrame(animId);
       projector.dispose();
@@ -1301,6 +1779,11 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
         bb.texture.dispose();
         bb.material.dispose();
       }
+      for (const b of activeBursts) {
+        b.points.geometry.dispose();
+        (b.points.material as THREE.PointsMaterial).dispose();
+      }
+      activeBursts.length = 0;
       interior.dispose();
       screenMesh.geometry.dispose();
       stopRtx();
@@ -1320,12 +1803,28 @@ export const Theater3DStage: React.FC<Theater3DStageProps> = ({
   }, []);
 
   useEffect(() => {
+    mouseLook.current?.refresh();
+  },[seatLook?.enabled,seatLook?.blocked,seatLook?.ready,suspended]);
+
+  useEffect(() => {
     setRenderPausedRef.current?.(suspended);
   }, [suspended]);
 
   return (
     <div ref={containerRef} className="relative w-full h-full overflow-hidden cursor-grab active:cursor-grabbing">
       <HdrFirstLook/>
+      <button ref={fixtureHint} type="button" className="sc-fixture-hint sc-glass"
+        onClick={()=>activateFixture.current?.()} data-kind="exit">
+        <LogOut/><span>退出放映厅<small>需确认</small></span><ChevronRight/>
+      </button>
+      <button type="button" ref={returnButton} className="sc-return sc-glass" hidden onClick={()=>{
+        lookOffsetRef.current.yaw=lookOffsetRef.current.pitch=0;
+        queueLook();
+      }}>回到银幕</button>
+      {seatLook?.enabled&&!seatLook.blocked&&lookHint&&<div className="sc-look-hint sc-glass" role="status">{lookHint}</div>}
+      <div ref={memberCard} className="sc-member-anchor" hidden={!person}>
+        {person&&audienceActions&&<AudienceCard key={person.userId} person={person} actions={audienceActions} close={()=>select('')}/>}
+      </div>
     </div>
   );
 };

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import {GainRail} from './MicControls';
+import {MicCalibration} from './MicCalibration';
 import type { useVoiceInput } from '../hooks/useVoiceInput';
 import type { DenoiseMode } from '../types';
 import { defaultVoiceSettings, setVoiceOutput, virtualKey, type VoiceInputMode } from '../utils/voiceInput';
@@ -13,11 +15,14 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
   const microphone = page === 'microphone';
   const playback = useRef<HTMLAudioElement>(null);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [calibrating,calibrate]=useState(false);
   const [binding, setBinding] = useState(false);
   const [message, setMessage] = useState('');
   const [clips, setClips] = useState<{ before: string; after: string }>();
   const [activeClip, setActiveClip] = useState<'before' | 'after'>('after');
   const { graph, settings, updateSettings, testing, stopTest } = voice;
+  const finish=()=>{calibrate(false);stopTest();setMessage('')};
+  useEffect(()=>{if(!testing)calibrate(false)},[testing]);
 
   useEffect(() => {
     if (microphone) return stopTest;
@@ -36,12 +41,22 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
   }, [graph]);
 
   useEffect(() => {
-    if (!microphone || !testing || !graph || sharing || !playback.current) return;
+    const el = playback.current;
+    if (!el || !microphone || !testing || sharing) return;
+    let active = true;
+    void setVoiceOutput(el, settings.output).catch(() => {
+      if (active) setMessage('无法切换回听设备，请检查音频输出。');
+    });
+    return () => { active = false; };
+  }, [microphone, testing, sharing, settings.output]);
+
+  useEffect(() => {
+    if (!microphone || !testing || !graph || sharing || calibrating || !playback.current) return;
     const player = playback.current;
     const abort = new AbortController();
     let urls: typeof clips;
     void (async () => {
-      await setVoiceOutput(player, settings.output);
+
       const recording = await graph.recordPreview(abort.signal, () => setMessage('现在说话，3 秒后可以对比回听'));
       if (abort.signal.aborted) return;
       urls = { before: URL.createObjectURL(recording.before), after: URL.createObjectURL(recording.after) };
@@ -62,7 +77,7 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
       }
       setClips(undefined);
     };
-  }, [microphone, graph, settings.output, sharing, testing]);
+  }, [microphone, graph, sharing, testing, calibrating]);
 
   const playClip = (clip: 'before' | 'after') => {
     const player = playback.current;
@@ -124,10 +139,16 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
         </select>
       </label>
       <p className="text-xs text-zinc-400">只处理自己的麦克风，好友听到的是处理后的声音。</p>
-      <label className="grid gap-1">麦克风音量 {Math.round(settings.gain * 100)}%
-        <input type="range" min={0} max={2} step={0.05} value={settings.gain}
-          onChange={event => updateSettings({ gain: event.target.valueAsNumber })} />
+      <label className="grid gap-1">自动增益
+        <select value={settings.autoGain===null?'default':String(settings.autoGain)}
+          onChange={e=>updateSettings({autoGain:e.target.value==='default'?null:e.target.value==='true'})}>
+          <option value="default">跟随降噪模式</option>
+          <option value="true">开启</option>
+          <option value="false">关闭</option>
+        </select>
       </label>
+      <GainRail voice={voice}/>
+      <p className="text-xs text-zinc-400">增益、自动增益和激活阈值按输入设备保存。0 dB 保持原音量，最左侧静音。</p>
       <label className="grid gap-1">发话方式
         <select className="rounded border border-zinc-700 bg-zinc-950 p-2" value={settings.mode}
           onChange={event => updateSettings({ mode: event.target.value as VoiceInputMode })}>
@@ -145,10 +166,7 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
           <input type="range" min={-70} max={-15} step={1} value={settings.sensitivity}
             onChange={event => updateSettings({ sensitivity: event.target.valueAsNumber })} />
         </label>}
-        {testing && <label className="grid gap-1">语音检测电平 {Math.round(voice.detectorLevel)} dBFS
-          <meter min={-70} max={-15} low={settings.sensitivity ?? -45} optimum={-15}
-            value={voice.detectorLevel} className="w-full" />
-        </label>}
+        {testing&&<small>语音激活按增益前的声音判断，标记线表示当前阈值。</small>}
       </>}
       {settings.mode === 'ptt' && <button type="button" className="justify-self-start rounded bg-zinc-800 px-3 py-2"
         onClick={() => { setBinding(true); setMessage(''); }}
@@ -166,16 +184,28 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
       </button>}
       {settings.mode === 'ptt' && <p className="text-zinc-400">进房后麦克风待命，按住发话，松开闭麦。</p>}
       <div className="grid gap-2 border-t border-zinc-700 pt-3">
-        <button type="button" className="justify-self-start rounded bg-sky-800 px-3 py-2" onClick={() => {
-          setMessage('');
-          if (testing) stopTest();
-          else voice.startTest();
-        }}>{testing ? '结束麦克风测试' : '测试麦克风'}</button>
+        <div className="mic-buttons">
+          <button type="button" onClick={()=>{
+            if(testing&&!calibrating){finish();return}
+            setMessage('');calibrate(false);voice.startTest();
+          }}>{testing&&!calibrating?'结束麦克风测试':'测试麦克风'}</button>
+          {!calibrating&&<button type="button" onClick={()=>{
+            setMessage('');calibrate(true);voice.startTest();
+          }}>自动校准</button>}
+        </div>
+        {testing&&calibrating&&<MicCalibration voice={voice} finish={finish}/>}
+        {testing&&<p className="text-xs text-zinc-400">仅本机测试，结束后恢复原发言状态。</p>}
         {voice.captureFailed && <button type="button" className="justify-self-start text-sky-300"
-          onClick={voice.retry}>重新准备麦克风</button>}
-        {testing && <label className="grid gap-1">麦克风电平
-          <meter min={-90} max={0} value={voice.level} className="w-full" />
-        </label>}
+          onClick={voice.startTest}>重试麦克风测试</button>}
+        {testing&&<div className="mic-levels">
+          <span>语音检测　{Math.round(voice.detectorLevel)} dBFS{settings.mode==='activity'&&'　阈值 '+Math.round(voice.meter.threshold)+' dBFS'}</span>
+          <div className="mic-meter"><i style={{width:Math.min(100,(voice.detectorLevel+90)/.9)+'%'}}/>
+            {settings.mode==='activity'&&<b style={{left:(voice.meter.threshold+90)/.9+'%'}}/>}</div>
+          <span>处理后　{Math.round(voice.level)} dBFS</span>
+          <div className="mic-meter"><i style={{width:Math.min(100,(voice.level+90)/.9)+'%'}}/></div>
+          {voice.meter.peak>=-.15?<span className="mic-warning">采集接近削波，请降低设备音量</span>:
+            voice.meter.reduction<-1&&<span className="mic-warning">正在限幅，建议降低增益</span>}
+        </div>}
         {testing && voice.denoiseLevels && <p className="text-xs tabular-nums text-zinc-300">
           降噪前 {Math.round(voice.denoiseLevels.before)} dBFS　降噪后 {Math.round(voice.denoiseLevels.after)} dBFS
         </p>}
@@ -185,7 +215,7 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
           回声消除 {report(captured.echoCancellation)} · 自动增益 {report(captured.autoGainControl)} ·
           浏览器降噪 {report(captured.noiseSuppression)}
         </p>}
-        {testing && !sharing && clips && <>
+        {testing && !sharing && !calibrating && clips && <>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" aria-pressed={activeClip === 'before'} onClick={() => playClip('before')}
               className="rounded bg-zinc-800 px-2 py-1 aria-pressed:bg-sky-800">听采集直出</button>
@@ -194,14 +224,14 @@ export function VoicePreferences({ voice, sharing, page }: VoicePreferencesProps
           </div>
           <p className="text-xs text-zinc-400">采集直出仍包含设备和 WebView2 已做的处理。</p>
         </>}
-        {testing && !sharing && <audio ref={playback} controls className="h-9 w-full" />}
+        {testing && !sharing && !calibrating && <audio ref={playback} controls className="h-9 w-full" />}
         {testing && sharing && <p className="text-zinc-400">投屏时只测试电平。</p>}
         {(voice.status || message) && <p role="status" className="text-zinc-300">{voice.status} {message}</p>}
       </div>
       <button className="ss-reset" type="button" onClick={()=>{
         stopTest();
-        const {input,gain,mode,key,sensitivity,denoise}=defaultVoiceSettings;
-        updateSettings({input,gain,mode,key,sensitivity,denoise});
+        const {input,gain,mode,key,sensitivity,denoise,autoGain}=defaultVoiceSettings;
+        updateSettings({input,gain,mode,key,sensitivity,denoise,autoGain,devices:[]});
         setMessage('已恢复麦克风默认设置，并关闭发言。');
       }}>恢复麦克风默认设置</button>
       </>}

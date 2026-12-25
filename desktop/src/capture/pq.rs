@@ -20,6 +20,7 @@ unsafe extern "C" {
         force: u32,
         key: *mut u32,
     ) -> i32;
+    fn syncstage_pq_bitrate(enc: *mut c_void, rate: u32) -> i32;
     fn syncstage_pq_close(enc: *mut c_void);
 }
 pub struct Sender {
@@ -27,6 +28,7 @@ pub struct Sender {
     pub device: ID3D11Device,
     pub size: (u32, u32),
     pub output: (u32, u32),
+    pub bitrate: u32,
     pub input: ID3D11Texture2D,
     _p010: ID3D11Texture2D,
     source: ID3D11ShaderResourceView,
@@ -143,6 +145,7 @@ impl Sender {
                 device,
                 size,
                 output: (w, h),
+                bitrate: bps,
                 input,
                 _p010: p010,
                 source,
@@ -153,6 +156,16 @@ impl Sender {
                 first: true,
             })
         }
+    }
+    pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        ensure!((100_000..=100_000_000).contains(&bps), "Invalid PQ bitrate");
+        if bps == self.bitrate {
+            return Ok(());
+        }
+        let rc = unsafe { syncstage_pq_bitrate(self.enc, bps) };
+        ensure!(rc == 0, "P010 bitrate reconfigure failed {rc}");
+        self.bitrate = bps;
+        Ok(())
     }
     pub fn submit(
         &mut self,
@@ -264,11 +277,17 @@ fn pq_gray_ramp() -> Result<()> {
         let mut tx = Sender::new(&gpu, desc, video, 6_000_000, hevc)?;
         let mut data = Vec::new();
         for i in 0..10 {
+            if i == 3 && std::env::var_os("SYNCSTAGE_PQ_RATE_TEST").is_some() {
+                assert!(tx.set_bitrate(0).is_err());
+                assert_eq!(tx.bitrate, 6_000_000);
+                tx.set_bitrate(4_000_000)?;
+                assert_eq!(tx.bitrate, 4_000_000);
+            }
             let f = tx.submit(&gpu, &src, i % 5 == 0, i * 166667)?;
             if i % 5 == 0 {
                 assert!(f.keyframe)
             }
-            if i == 0 && std::env::var_os("SYNCSTAGE_PQ_DECODE_TEST").is_some() {
+            if i % 5 == 0 && std::env::var_os("SYNCSTAGE_PQ_DECODE_TEST").is_some() {
                 unsafe extern "C" {
                     fn syncstage_pq_decode_test(data: *mut u8, codec: u32) -> i32;
                 }

@@ -1,4 +1,5 @@
 import {randomBytes} from 'node:crypto';
+import {ticketDigest} from './roomTicket.js';
 import type {FastifyInstance, FastifyRequest} from 'fastify';
 import type {Server,Socket} from 'socket.io';
 import {STARTER_SOUNDS,type SoundItem} from './soundboard.js';
@@ -18,7 +19,7 @@ type Bank=Map<string,{item:SoundItem; bytes:Buffer}>;
 // Binary transfers stay off the room's latency-sensitive Socket.IO channel.
 export function labSounds(app:FastifyInstance,io:Server,rooms:Map<string,Room>){
   const banks=new Map<Room,Bank>();
-  const pending=new Set<Room>();
+  const pending=new Map<ApprovedSession,Room>();
   const nextUpload=new WeakMap<ApprovedSession,number>();
   const nextPlay=new WeakMap<ApprovedSession,number>();
   const nextMusic=new WeakMap<Room,number>();
@@ -26,8 +27,9 @@ export function labSounds(app:FastifyInstance,io:Server,rooms:Map<string,Room>){
   function auth(req:FastifyRequest){
     const token=/^Bearer ([\w-]{43})$/.exec(req.headers.authorization||'')?.[1];
     if(!token)return;
+    const digest=ticketDigest(token);
     for(const room of rooms.values()){
-      const user=room.sessions.get(token);
+      const user=room.sessions.get(digest);
       if(user?.activeSocketId)return {room,user};
     }
   }
@@ -90,13 +92,19 @@ export function labSounds(app:FastifyInstance,io:Server,rooms:Map<string,Room>){
         return reply.code(400).send({error:'缺少加密音频信息'});
       if(!Number.isSafeInteger(n)||n<=36||n>(req.query.category==='bgm'?8:2)*MiB+36)
         return reply.code(413).send({error:'音效上限 2 MiB，歌曲上限 8 MiB'});
-      if(pending.has(room)||pending.size>=4||Date.now()<(nextUpload.get(user)??0))
+      // A slow guest upload must not occupy the host's only slot.
+      const busy=[...pending].some(([owner,target])=>
+        target===room&&(owner===room.host)===(user===room.host));
+      if(busy||pending.has(user)||pending.size>=4||Date.now()<(nextUpload.get(user)??0))
         return reply.code(429).send({error:'上传繁忙，请稍后重试'});
       if(full(room,n))return reply.code(409).send({error:'音频空间已满，请先移除旧音频'});
-      pending.add(room);
+      pending.set(user,room);
       nextUpload.set(user,Date.now()+1000);
+      const deadline=setTimeout(()=>req.raw.destroy(),90_000);
+      deadline.unref();
       const release=()=>{
-        pending.delete(room);
+        clearTimeout(deadline);
+        pending.delete(user);
         reply.raw.off('finish',release);
         reply.raw.off('close',release);
       };

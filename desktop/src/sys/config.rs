@@ -322,7 +322,7 @@ pub fn status(
         "running":running || external, "starting":false, "external":external, "port":port,
         "localUrl":format!("http://127.0.0.1:{port}"), "lanUrl":format!("http://{ip}:{port}"), "lanIp":ip, "lanIps":ips,
         "publicMode":public_mode, "publicIp":public_ip, "customPublicHost":cfg.custom_public_host,
-        "publicUrl":public_url, "upnpReport":null, "hostPassword":cfg.host_password,
+        "publicUrl":public_url, "upnpReport":null, "hostPassword":if external { "" } else { &cfg.host_password },
         "moviesDir":cfg.movies_dir, "deployMode":cfg.deploy_mode, "serverBundleAvailable":true,
         "livekitAvailable":crate::find_binary("livekit-server.exe").is_some(), "livekitRunning":livekit,
         "livekitNote":"", "lastError":"", "recentLogs":[]
@@ -352,6 +352,8 @@ mod tests {
         let persisted: Value = serde_json::from_slice(&fs::read(path)?)?;
         fs::remove_dir_all(&dir)?;
         assert_eq!(reloaded.port, 3011);
+        assert_eq!(status(&reloaded, false, true, false, "")["hostPassword"], "");
+        assert_eq!(status(&reloaded, true, false, false, "")["hostPassword"], "preserved");
         assert_eq!(Path::new(&reloaded.movies_dir), folder);
         for key in [
             "hostPassword",

@@ -211,7 +211,9 @@ fn parse(source: &str, v: &Value) -> Result<Vec<Value>> {
                         &mut rows,
                         &r["room_id"],
                         &r["game_nick"],
-                        r.get("game_introduction").unwrap_or(&r["game_roomName"]),
+                        r.get("game_introduction")
+                            .filter(|value| !string(value).is_empty())
+                            .unwrap_or(&r["game_roomName"]),
                         group == "3" || yes(&r["gameLiveOn"]),
                     );
                 }
@@ -301,9 +303,10 @@ mod tests {
     use super::*;
     #[test]
     fn normalizes_public_rooms() {
-        let rows=parse("huya",&json!({"response":{"3":{"docs":[{"room_id":6657,"game_nick":"bob"},{"room_id":"../abc"}]},"1":{"docs":[{"room_id":"6657"}]}}})).unwrap();
+        let rows=parse("huya",&json!({"response":{"3":{"docs":[{"room_id":6657,"game_nick":"bob","game_introduction":"","game_roomName":"fallback"},{"room_id":"../abc"}]},"1":{"docs":[{"room_id":"6657"}]}}})).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "6657");
+        assert_eq!(rows[0]["title"], "fallback");
         assert!(parse("bilibili", &json!({"code":-412})).is_err());
         assert_eq!(label(&json!("<em class=\"keyword\">CS</em>2")), "CS2");
     }

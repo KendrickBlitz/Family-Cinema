@@ -117,7 +117,7 @@ export function LiveDiscovery({ busy, onImport }: Props) {
     {message && <p role="status" className={message.startsWith('解析失败') ? 'text-rose-300' : 'text-sky-300'}>{message}</p>}
     {tab === 'search' && <>
       <div className="flex gap-2">
-        <input autoFocus maxLength={60} className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-zinc-700 bg-zinc-900 text-white" value={query}
+        <input type="text" maxLength={60} className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-zinc-700 bg-zinc-900 text-white" value={query}
           placeholder="搜索主播、直播间或赛事名称" onChange={e => setQuery(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (!e.nativeEvent.isComposing && !busy) search(query,filter); } }}/>
         <button type="button" disabled={!query.trim() || busy} className={chip} aria-pressed onClick={() => search(query,filter)}>搜索</button>
@@ -146,7 +146,7 @@ export function LiveDiscovery({ busy, onImport }: Props) {
     </>}
     {tab === 'schedule' && <>
       <div className="flex items-center justify-between text-zinc-400 gap-2 flex-wrap">
-        <button type="button" className="hover:text-sky-300" onClick={() => void window.syncstageDesktop?.openExternalUrl?.('https://liquipedia.net/counterstrike/Liquipedia:Matches')}>Liquipedia · CS2 赛程 ↗</button>
+        <button type="button" className="hover:text-sky-300" data-cursor onClick={() => void window.syncstageDesktop?.openExternalUrl?.('https://liquipedia.net/counterstrike/Liquipedia:Matches')}>Liquipedia · CS2 赛程 ↗</button>
         <span>本地时间 · 赛事频道可能有多场比赛</span>
         <button type="button" disabled={loading || busy} onClick={() => void schedule()}>刷新</button>
       </div>

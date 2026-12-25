@@ -5,7 +5,7 @@ import type { Socket } from 'socket.io-client';
 import type { RoomStateSnapshot, StreamIdentity, StreamSlot } from '../types';
 import { streamTransport, unwrapProxyUrl } from '../utils/streamSelection';
 import { monitorStream } from '../utils/streamReconnect';
-import { observeDvrDrift, planHlsDelay } from '../utils/hlsDelay';
+import { liveRate, observeDvrDrift, planHlsDelay } from '../utils/hlsDelay';
 import { getLowLoad, useBackgroundWindow, useLowLoad } from './usePlaybackBudget';
 
 const LIVE_HLS_FORWARD_BUFFER = { primary: 105, secondary: 105 };
@@ -101,6 +101,7 @@ export function useSyncPlayer({
   const secFlvRef = useRef<Mpegts.Player | null>(null);
   const hlsDelays = useRef<Partial<Record<StreamSlot, HlsDelayState>>>({});
   const fineNudgeRef = useRef<{ remainingSec: number; timer: number; lastWallMs: number } | null>(null);
+  const fineLatencyShiftRef = useRef<number>(0);
   const primaryVolumeRef = useRef(primaryVolume);
   primaryVolumeRef.current = primaryVolume;
   const stopSource = useRef<Partial<Record<StreamSlot, () => void>>>({});
@@ -244,6 +245,8 @@ export function useSyncPlayer({
       nasPipeBaseSecRef.current = 0;
       localLiveTimeshiftRef.current = false;
       localLivePausedRef.current = false;
+      fineLatencyShiftRef.current = 0;
+      cancelFineNudge();
       setLiveTimeshift(EMPTY_LIVE_TIMESHIFT);
     }
     setDanmakuDelayMs((previous) => ({ ...previous, [slot]: null }));
@@ -517,10 +520,9 @@ export function useSyncPlayer({
 
     let resolvedUrl = rawAudioUrl;
     if (resolvedUrl.startsWith('/api/stream/proxy')) {
-      const sep = resolvedUrl.includes('?') ? '&' : '?';
-      resolvedUrl = `${serverUrl}${resolvedUrl}${
-        resolvedUrl.includes('token=') ? '' : `${sep}token=${encodeURIComponent(authToken)}`
-      }`;
+      const proxy = new URL(resolvedUrl, serverUrl || window.location.origin);
+      if (!proxy.searchParams.has('token')) proxy.searchParams.set('token', authToken);
+      resolvedUrl = proxy.href;
     }
 
     if (roomState?.referer) {
@@ -688,7 +690,10 @@ export function useSyncPlayer({
     if (videoRef.current) videoRef.current.playbackRate = 1.0;
   }, [videoRef]);
 
-  useEffect(() => () => cancelFineNudge(), [cancelFineNudge, roomState?.streamUrl, roomState?.sourceMode]);
+  useEffect(() => {
+    fineLatencyShiftRef.current = 0;
+    return () => cancelFineNudge();
+  }, [cancelFineNudge, roomState?.streamUrl, roomState?.sourceMode, roomState?.secondaryStream?.streamUrl, liveOffset]);
 
   /**
    * Smoothly eliminate sub-2s residual A/V error on primary via playbackRate without keyframe seeks.
@@ -720,6 +725,9 @@ export function useSyncPlayer({
       }
       const prevRate = el.playbackRate || 1.0;
       const shifted = dt * (prevRate - 1.0);
+      if (shifted !== 0) {
+        fineLatencyShiftRef.current = Math.max(-3, Math.min(3, fineLatencyShiftRef.current - shifted));
+      }
       const nextRemaining = state.remainingSec - shifted;
       if (
         Math.abs(nextRemaining) <= 0.025 ||
@@ -917,7 +925,7 @@ export function useSyncPlayer({
           streamTransport(roomState.streamUrl, primaryProtocol) === 'hls'
           ? Math.min(roomState.targetLiveLatencySec || 4, 4)
           : (roomState.targetLiveLatencySec || 8);
-        const targetPrimary = primaryBaseline + primaryDelay - primaryNativeDelay;
+        const targetPrimary = Math.max(1.0, primaryBaseline + primaryDelay - primaryNativeDelay + fineLatencyShiftRef.current);
         // Only apply the sliding-playlist cap to short delays.
         const seekable = video.seekable;
         const seekableSpan = seekable.length ? seekable.end(seekable.length - 1) - seekable.start(0) : 0;
@@ -960,7 +968,10 @@ export function useSyncPlayer({
           if (drift !== null) setDriftMs(Math.round(drift * 1000));
         } else {
           const primaryReleased = releaseLongHls('primary');
-          const currentLatency = hlsRef.current?.latency ?? (winEnd > 0 ? winEnd - video.currentTime : null);
+          const hlsLat = hlsRef.current?.latency;
+          const currentLatency = (typeof hlsLat === 'number' && Number.isFinite(hlsLat) && hlsLat > 0)
+            ? hlsLat
+            : (winEnd > 0 ? winEnd - video.currentTime : null);
           if (currentLatency !== null) {
             const drift = safeTargetLat - currentLatency;
             setDriftMs(Math.round(drift * 1000));
@@ -970,9 +981,7 @@ export function useSyncPlayer({
               video.playbackRate = 1.0;
             } else if (!fineNudgeRef.current && Math.abs(drift) > 0.6) {
               const forwardBuf = bufferedWindow(video).end - video.currentTime;
-              const rawAdjust = Math.max(-0.04, Math.min(0.12, -drift * 0.06));
-              const adjust = rawAdjust < 0 && forwardBuf < 2.5 ? 0 : rawAdjust;
-              video.playbackRate = Number((1.0 + adjust).toFixed(3));
+              video.playbackRate = liveRate(drift, forwardBuf);
             } else if (!fineNudgeRef.current) {
               video.playbackRate = 1.0;
             }
@@ -995,7 +1004,10 @@ export function useSyncPlayer({
           const { start: secStart, end: secEnd } = getLiveWindow(secEl, isSecFlv);
           const secSpan = secEnd - secStart;
           if (secSpan > 0) {
-            const secLatency = secHlsRef.current?.latency ?? (secEnd - secEl.currentTime);
+            const secHlsLat = secHlsRef.current?.latency;
+            const secLatency = (typeof secHlsLat === 'number' && Number.isFinite(secHlsLat) && secHlsLat > 0)
+              ? secHlsLat
+              : (secEnd - secEl.currentTime);
             // When secondary does NOT need delay (secondaryDelay === 0, e.g. Douyu commentary
             // is the slower stream), NEVER hard-seek live FLV backwards to chase targetLiveLatencySec.
             // Backward-seeking mpegts.js live FLV flushes MSE audio decoders and causes silence/stalls.
@@ -1018,9 +1030,7 @@ export function useSyncPlayer({
                 secEl.playbackRate = 1.0;
               } else if (Math.abs(secDrift) > 0.35) {
                 const secFwd = bufferedWindow(secEl).end - secEl.currentTime;
-                const rawSecAdj = Math.max(-0.08, Math.min(0.14, -secDrift * 0.08));
-                const secAdj = rawSecAdj < 0 && secFwd < 2.0 ? 0 : rawSecAdj;
-                secEl.playbackRate = Number((1.0 + secAdj).toFixed(3));
+                secEl.playbackRate = liveRate(secDrift, secFwd, true);
               } else {
                 secEl.playbackRate = 1.0;
               }
@@ -1121,6 +1131,8 @@ export function useSyncPlayer({
 
       localLiveTimeshiftRef.current = false;
       localLivePausedRef.current = false;
+      fineLatencyShiftRef.current = 0;
+      cancelFineNudge();
 
       if (curState.sourceMode !== 'direct_stream' || curState.mode !== 'live') {
         syncNow(true);
@@ -1155,16 +1167,17 @@ export function useSyncPlayer({
         primaryAudio.play().catch(() => {});
       }
 
-      // 副路解说也同步拉齐至最新实时前沿
+      // 副路解说也同步拉齐至最新实时前沿（FLV 跳过硬 seek 避免清空音频解码器导致无声）
       const secEl = secondaryAudioRef.current;
-      if (secEl && curState.secondaryStream && secEl.seekable && secEl.seekable.length > 0) {
-        const secStart = secEl.seekable.start(0);
-        const secEnd = secEl.seekable.end(secEl.seekable.length - 1);
-        const offset = primaryNativeDelay + liveOffset - secondaryNativeDelay;
-        const secTarget = Math.max(secStart + 0.2, Math.min(secEnd - 0.8, secEnd - Math.max(1.5, 1.5 + offset)));
-        secEl.currentTime = secTarget;
-        secEl.playbackRate = 1.0;
-        secEl.play().catch(() => {});
+      if (secEl && curState.secondaryStream && !secFlvRef.current) {
+        const { start: secStart, end: secEnd } = getLiveWindow(secEl, false);
+        if (secEnd > secStart) {
+          const offset = primaryNativeDelay + liveOffset - secondaryNativeDelay;
+          const secTarget = Math.max(secStart + 0.2, Math.min(secEnd - 0.8, secEnd - Math.max(1.5, 1.5 + offset)));
+          secEl.currentTime = secTarget;
+          secEl.playbackRate = 1.0;
+          secEl.play().catch(() => {});
+        }
       }
 
       setLiveTimeshift({
@@ -1177,7 +1190,7 @@ export function useSyncPlayer({
       });
       setDriftMs(0);
     },
-    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, primaryError, recoverStream, liveOffset,
+    [videoRef, primaryAudioRef, secondaryAudioRef, getLiveWindow, syncNow, cancelFineNudge, primaryError, recoverStream, liveOffset,
       primaryNativeDelay, secondaryNativeDelay, primaryLongHls, secondaryLongHls]
   );
 

@@ -1,0 +1,35 @@
+.mic-room {font-size:13px;line-height:1.45;color:var(--rp-ink)}
+.mic-status,.mic-denoise {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.mic-status {font-size:12px;color:var(--rp-sub);gap:4px;padding:0 10px 12px;overflow-wrap:anywhere}
+.mic-status span[role=status] {color:var(--rp-warm)}
+.mic-buttons {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(104px,100%),1fr));gap:8px}
+.mic-room :is(.grid,.mic-buttons)>button,.ss-settings .ss-voice .mic-buttons button {
+  display:flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:7px 9px;
+  background:rgba(255,255,255,.09);border-radius:22px;color:var(--rp-ink);font-size:13px;font-weight:500;
+  transition:background-color 150ms,color 150ms
+}
+.mic-room :is(.grid,.mic-buttons)>button:enabled:hover,.ss-settings .mic-buttons button:hover {background:#ffffff24}
+.mic-room :is(.grid,.mic-buttons)>button[aria-pressed=true],.mic-room .grid>button.animate-pulse {
+  background:#ffca8f29;color:var(--rp-warm)
+}
+.mic-room button:disabled {opacity:.6}
+.mic-mix {position:relative;margin:5px 0 8px}
+.mic-room>div>.mic-buttons {margin-top:7px}
+.mic-mix :is(.rp-toggle,.rp-level) {min-height:38px;margin:0;padding-block:4px}
+.mic-room .mic-status {padding-bottom:8px}
+.mic-mix .rp-toggle {padding-inline:10px}
+.mic-denoise {padding:3px 10px}
+.mic-denoise .rp-choice {display:flex;flex:1;max-width:210px}
+.mic-denoise .rp-choice button {flex:1;white-space:nowrap}
+.mic-gain output {min-width:62px;white-space:nowrap}
+.mic-warning {color:#ffca93;font-size:12px;margin:2px 10px}
+.mic-meter {display:block;position:relative;height:5px;border-radius:8px;background:#ffffff19}
+.mic-mix .mic-meter {position:absolute;top:34px;left:10px;right:10px;height:3px}
+.mic-meter i {display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#a3dbc6,#f8ca9a);transform-origin:left;transition:width 90ms,transform 110ms}
+.mic-meter b {position:absolute;top:-3px;width:2px;height:11px;border-radius:2px;background:currentColor}
+.mic-levels,.mic-calibrate {display:grid;gap:10px;font-size:13px;font-variant-numeric:tabular-nums}
+.mic-calibrate {padding:14px;border-radius:20px;background:#ffffff0a}
+.mic-calibrate progress {width:100%;accent-color:var(--rp-warm)}
+.mic-speaking {box-shadow:0 0 0 2px #aaf1d8a1,0 0 13px 3px #80e1bc60}
+@media (prefers-reduced-motion:reduce){.mic-meter i {transition:none}}
+[data-ui-motion=false] .mic-meter i {transition:none}

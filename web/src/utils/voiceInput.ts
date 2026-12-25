@@ -2,19 +2,21 @@ import type { DenoiseMode } from '../types';
 import { createRnnoiseNode } from './rnnoise';
 import { recordVoicePreview } from './voicePreview';
 
+import { initialTuning, parseDevices, parseTuning, type Devices, type MicTuning } from './micTuning';
+
 export type VoiceInputMode = 'open' | 'activity' | 'ptt';
-export interface VoiceSettings {
+export interface VoiceSettings extends MicTuning {
   input: string;
   output: string;
   denoise: DenoiseMode;
-  gain: number;
+  devices: Devices;
+  distance: number;
   mode: VoiceInputMode;
-  sensitivity: number | null;
   key: string;
 }
 
 export const defaultVoiceSettings: VoiceSettings = {
-  input: '', output: '', denoise: 'browser', gain: 1, mode: 'open', sensitivity: null, key: 'KeyV',
+  input: '', output: '', denoise: 'browser', ...initialTuning, devices:[], distance:.75, mode: 'open', key: 'KeyV',
 };
 
 export function readVoiceSettings(): VoiceSettings {
@@ -26,9 +28,9 @@ export function readVoiceSettings(): VoiceSettings {
       input: typeof data.input === 'string' ? data.input : '',
       output: typeof data.output === 'string' ? data.output : '',
       denoise: (['browser', 'rnnoise', 'off'] as const).find(mode => mode === denoise) ?? defaults.denoise,
-      gain: typeof data.gain === 'number' ? Math.max(0, Math.min(2, data.gain)) : defaults.gain,
+      ...parseTuning(data),devices:parseDevices(data.devices),
+      distance: typeof data.distance==='number'?Math.max(0,Math.min(1.5,data.distance)):.75,
       mode: (['open', 'activity', 'ptt'] as const).find(mode => mode === data.mode) ?? defaults.mode,
-      sensitivity: typeof data.sensitivity === 'number' ? Math.max(-70, Math.min(-15, data.sensitivity)) : null,
       key: virtualKey(data.key) ? data.key : defaults.key,
     };
   } catch {
@@ -44,13 +46,10 @@ export function virtualKey(code: unknown): number {
   return 0;
 }
 
-export function setVoiceOutput(element: HTMLMediaElement, device: string): Promise<void> {
-  if (typeof element.setSinkId === 'function') return element.setSinkId(device);
-  return device ? Promise.reject(new Error('当前 WebView2 无法指定语音输出设备')) : Promise.resolve();
-}
+export { setVoiceOutput } from './voiceOutput';
 
 export async function createVoiceInput(
-  input: string, mode: DenoiseMode, onEnded: () => void, onProcessorFailure: () => void, signal: AbortSignal,
+  input: string, mode: DenoiseMode, onEnded: () => void, onProcessorFailure: () => void, signal: AbortSignal, autoGain:boolean|null=null,
 ) {
   const ctx = new AudioContext({ sampleRate: 48000 });
   let stream: MediaStream | undefined;
@@ -78,14 +77,13 @@ export async function createVoiceInput(
       }
     }
     signal.throwIfAborted();
-    // The RNNoise dry tap must match the direct mode. Leave browser gain
-    // adaptation and noise suppression together in the browser preset.
+    // Unset preserves the original processing policy, including fallback.
     const browserProcessing = mode === 'browser';
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         ...(input ? { deviceId: { exact: input } } : {}),
         echoCancellation: true,
-        autoGainControl: browserProcessing,
+        autoGainControl: autoGain ?? browserProcessing,
         noiseSuppression: browserProcessing,
         channelCount: 1,
       },
@@ -120,11 +118,18 @@ export async function createVoiceInput(
     gate.gain.value = 0;
     meter.connect(delay).connect(gate).connect(destination);
     const samples = new Float32Array(1024);
-    function level(analyser: AnalyserNode) {
+    let resumeAt=0;
+    function reading(analyser: AnalyserNode) {
       analyser.getFloatTimeDomainData(samples);
-      let power = 0;
-      for (const sample of samples) power += sample * sample;
-      return Math.max(-90, 10 * Math.log10(power / samples.length));
+      let power=0,peak=0;
+      for(const sample of samples){power+=sample*sample;peak=Math.max(peak,Math.abs(sample))}
+      return {rms:Math.max(-90,10*Math.log10(power/samples.length)),peak:Math.max(-90,20*Math.log10(peak))};
+    }
+    function level(analyser:AnalyserNode){
+      analyser.getFloatTimeDomainData(samples);
+      let power=0;
+      for(const sample of samples) power+=sample*sample;
+      return Math.max(-90,10*Math.log10(power/samples.length));
     }
     return {
       ctx, track, mode,
@@ -133,17 +138,22 @@ export async function createVoiceInput(
       recordPreview: (abort: AbortSignal, onStart: () => void) => recordVoicePreview(mono, meter, ctx, abort, onStart),
       setGain: (value: number) => gain.gain.setTargetAtTime(value, ctx.currentTime, 0.01),
       setDelay: (value: number) => { delay.delayTime.value = value; },
+      // Keep the tail of local tests out of the delay and denoiser buffers
+      // when reopening the gate, including after a quick off/on transition.
+      endTest:()=>{resumeAt=ctx.currentTime+.18},
       setSending: (enabled: boolean, fromPtt = false) => {
         const now = ctx.currentTime;
         gate.gain.cancelScheduledValues(now);
         if (!enabled) track.enabled = false;
         // Flush audio captured before key-down from the model and playout buffers.
-        const delay = enabled && fromPtt && noise ? 0.075 : 0;
+        const delay = enabled ? Math.max(resumeAt-now,fromPtt && noise ? 0.075 : 0) : 0;
         gate.gain.setValueAtTime(enabled && !delay ? 1 : 0, now);
         if (delay) gate.gain.setValueAtTime(1, now + delay);
         if (enabled) track.enabled = true;
       },
       inputLevel: () => level(detector),
+      readInput: () => reading(detector),
+      reduction: () => limiter.reduction,
       outputLevel: () => level(meter),
       createDenoiseMeter: () => {
         const before = ctx.createAnalyser();

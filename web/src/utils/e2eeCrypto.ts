@@ -3,6 +3,7 @@ const ENVELOPE_PREFIX = 'e2ee:v1:';
 const BIN_MAGIC = new Uint8Array([0x53, 0x53, 0x33, 0x44, 0x45, 0x32, 0x45, 0x31]); // "SS3DE2E1"
 
 const keyCache = new Map<string, Promise<CryptoKey>>();
+export function forgetRoomKey(passphrase:string){keyCache.delete(passphrase)}
 
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -50,6 +51,7 @@ export function deriveRoomCryptoKey(passphrase: string): Promise<CryptoKey> {
     );
   })();
 
+  if(keyCache.size>=16)keyCache.delete(keyCache.keys().next().value!);
   keyCache.set(passphrase, promise);
   return promise;
 }

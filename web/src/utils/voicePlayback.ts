@@ -7,7 +7,7 @@ export function createVoicePlayback(ctx: BaseAudioContext, output: AudioNode) {
   let panner: PannerNode | undefined;
   input.connect(output);
 
-  function update(volume: number, position?: readonly number[]) {
+  function update(volume: number, position?: readonly number[], distance=.75) {
     input.gain.value = Math.max(0, Math.min(2, volume));
     if (position) {
       if (!panner) {
@@ -16,11 +16,11 @@ export function createVoicePlayback(ctx: BaseAudioContext, output: AudioNode) {
         panner.distanceModel = 'inverse';
         panner.refDistance = 2;
         panner.maxDistance = 25;
-        panner.rolloffFactor = 0.75;
         input.disconnect(output);
         input.connect(panner);
         panner.connect(output);
       }
+      panner.rolloffFactor=distance;
       panner.positionX.value = position[0];
       panner.positionY.value = position[1];
       panner.positionZ.value = position[2];

@@ -65,7 +65,6 @@ impl Subscriptions {
                 url.as_ref()
                     .filter(|url| url.host_str().and_then(Platform::detect) == Some(platform))
                     .and_then(stream_resolver::room_segment)
-                    .map(str::to_owned)
             });
         let supported = matches!(platform.key(), "bilibili" | "douyu" | "huya");
         let room = if supported {

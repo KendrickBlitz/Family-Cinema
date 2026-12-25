@@ -45,8 +45,8 @@ export function useFrameCapture(sourceKey: string | undefined,
       });
     } catch (error) { failure(error); }
   }
-  if (!sourceKey) return null;
-  return <div role="group" aria-label="主画面截取" data-recording={seconds !== null || undefined}
+  const capturing=!!sourceKey&&(seconds!==null||saving);
+  const controls=!sourceKey?null:<div role="group" data-aim-tools aria-label="主画面截取" data-recording={seconds !== null || undefined}
     className="inline-flex items-center rounded-full border border-zinc-700 bg-zinc-900 text-zinc-200 text-[11px] overflow-hidden">
     <button type="button" className="inline-flex items-center gap-1 px-2 py-1 hover:bg-zinc-700" title="截取原尺寸主画面 PNG" disabled={saving} onClick={snap}>
       <Camera size={13}/>截图</button>
@@ -60,4 +60,5 @@ export function useFrameCapture(sourceKey: string | undefined,
       active.current?.cancel(); active.current=null; setSeconds(null);
     }}><X size={12}/></button>}
   </div>;
+  return {capturing,controls};
 }

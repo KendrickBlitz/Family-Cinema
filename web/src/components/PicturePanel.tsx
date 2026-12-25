@@ -18,6 +18,18 @@ import {VideoEquipment} from './VideoEquipment';
 export type PicturePage='picture'|'hdr'|'scene'|'components';
 type PanelProps={sharing:boolean;page?:PicturePage;onComponents?:()=>void};
 
+export function QuickPicture({sharing,more}:{sharing:boolean;more:()=>void}){
+  const prefs=usePicture();
+  const low=useLowLoad();
+  return <section className="md-picture">
+    <p className="md-note">{sharing?'投屏预览保持原画':low?'极端流畅模式已暂停画面增强':'只调整本机画面 · 当前'+pictureModes[prefs.mode]}</p>
+    {(['original','smart','quality','balanced','detail'] as const).map(mode=>
+      <button type="button" key={mode} className="rp-action" aria-pressed={prefs.mode===mode}
+        onClick={()=>savePicture({...prefs,mode})}>{pictureModes[mode]}</button>)}
+    <button type="button" className="rp-action" data-cursor onClick={more}>高级画质设置</button>
+  </section>;
+}
+
 export function PicturePanel({sharing,page,onComponents}:PanelProps){
   if(page==='scene')return <section className="rp-picture"><SceneSettings/></section>;
   if(page==='hdr')return <section className="rp-picture"><HdrPanel/><ComponentsLink onComponents={onComponents}/></section>;

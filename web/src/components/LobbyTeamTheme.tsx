@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { ChevronDown } from 'lucide-react';
-import type { FavoriteTeam } from '../utils/favoriteTeams';
+import { teamGames, type FavoriteTeam } from '../utils/favoriteTeams';
 import './LobbyTeamTheme.css';
 
 const PULL_DISTANCE = 26;
@@ -47,7 +47,7 @@ export function FavoriteTeamPullCord({ team, onOpen }: { team?: FavoriteTeam; on
       <span className="team-pull__cord" aria-hidden="true" />
       <span className="team-pull__handle">
         {team && <img src={team.logoUrl} alt="" width={17} height={17} />}
-        <span className="team-pull__name">{team?.name ?? '主队'}</span>
+        <span className="team-pull__name">{!team?'主队':team.game==='cs2'?team.name:team.tag+' · '+teamGames[team.game]}</span>
         <ChevronDown aria-hidden="true" size={14} className="shrink-0" />
       </span>
     </button>

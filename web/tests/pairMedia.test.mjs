@@ -18,10 +18,44 @@ const resolver = registerHooks({resolve(name,context,next) {
   }).outputText;
   return {format:'module',source,shortCircuit:true};
 }});
-const {PairMedia,publishMedia,unpublishMedia} = await import('../src/utils/pairMedia.ts');
+const {PairMedia,publishMedia,unpublishMedia,DecodeStall} = await import('../src/utils/pairMedia.ts');
 const {config,decoderSupported,efficientReceiveMask,publishFrame, receiveScreen, endStream, VIDEO_TOPIC, ScreenDecoder} = await import('../src/utils/webcodecsScreen.ts');
 const {HdrDecode}=await import('../src/utils/hdrDecode.ts');
 resolver.deregister();
+
+test('a static share stays direct, only sustained input without decoding triggers fallback',()=>{
+  const watch=new DecodeStall();
+  let now=0;
+  const sample=(received,decoded,dropped=0,ssrc=1)=>watch.sample([
+    {type:'inbound-rtp',ssrc,framesReceived:received,framesDecoded:decoded,framesDropped:dropped}
+  ],now+=1000);
+  for(let i=0;i<20;i++)assert.equal(sample(10,10),false);
+  for(let i=1;i<=6;i++)assert.equal(sample(10+i,10),false);
+  assert.equal(sample(17,17),false);
+  for(let i=1;i<=7;i++)assert.equal(sample(17,17,i),false);
+  assert.equal(sample(17,17,8),true);
+  assert.equal(sample(1,0,0,2),false);
+  for(let i=2;i<=8;i++)assert.equal(sample(i,0,0,2),false);
+  assert.equal(sample(9,0,0,2),true);
+  assert.equal(watch.sample([],now+=1000),false);
+});
+
+test('silent audio with live heartbeat stays direct, connection failure still falls back',t=>{
+  const {pair,join}=setup(t);
+  join();
+  const link=pair.links.get('b');
+  link.path='direct';
+  link.peer=link.member;
+  link.pc={connectionState:'connected',close(){}};
+  link.remoteMask=1;
+  link.slots=[{receiver:{track:{},getSynchronizationSources:()=>[]}}];
+  link.lastSeen=performance.now();
+  for(let i=0;i<20;i++)link.tick();
+  assert.equal(link.path,'direct');
+  link.pc.connectionState='failed';
+  link.tick();
+  assert.equal(link.path,'relay');
+});
 
 test('software AV1 is local to its profile and does not promise hardware 60 fps',async t=>{
   const saved=globalThis.VideoDecoder;

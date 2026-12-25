@@ -86,7 +86,8 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
       // Extend only the upper back. Keep the lumbar support and the
       // contact points at the hip fixed across all detail levels.
       const lift=.096*THREE.MathUtils.smoothstep(y,.31,.67);
-      return [x*w,y+lift-arch*lateral*clamp((y-.30)*3,0,1),z+d*f-bow*lateral];
+      const flute=.016*Math.exp(-(((Math.abs(x)-.72)/.112)**2))*Math.max(0,f)*clamp(y*5,0,1);
+      return [x*w,y+lift-arch*lateral*clamp((y-.30)*3,0,1),z+d*f-bow*lateral-flute];
     });
     add(g,hex,.4);
     const {position,uv}=g.attributes;
@@ -97,7 +98,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
   const shell=roll([[-.29,0,0,.29],[-.28,.39,.085,.29],[-.18,.46,.119,.306],
     [.22,.521,.121,.366],[.515,.54,.122,.406],[.614,.54,.116,.43],
     [.657,.525,.105,.43],[.675,.505,.087,.43],[.68,.41,.052,.43],
-    [.685,0,0,.43]],'#171f27',.255,.092);
+    [.685,0,0,.43]],'#25333b',.255,.116);
   backs.add(shell);
   const pattern=tailor(add,detail,patterns?.[detail-1]);
   if(patterns)patterns[detail]=pattern;
@@ -115,7 +116,8 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
     function skin(center:number,bands:Band[],tone:string,finish:number,leather=false,count=n){
       const mesh=grid(count,bands.length-1,(u,j)=>{
         const [w,d,y,k]=bands[j],a=-tau*u;
-        return [x+w*signed(Math.cos(a),k),y,center+d*signed(Math.sin(a),k)];
+        const z=center+d*signed(Math.sin(a),k);
+        return [x+w*signed(Math.cos(a),k),y,z];
       });
       add(mesh,tone,finish);
       const {position:p,color:c,uv}=mesh.attributes;
@@ -165,7 +167,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
       [radius,radius,.187,1,1.25]],'#424653',0);
     // A turned champagne rim, with a dark undercut where it seats in the deck.
     skin(cz,[[radius,radius,.187,1,.26],[.053,.053,.194,1,.56],
-      [.054,.054,.196,1,1.32],[.060,.060,.196,1,1.06],[.061,.061,.191,1,.29]],'#b9aa8c',-1);
+      [.054,.054,.196,1,1.32],[.060,.060,.196,1,1.06],[.061,.061,.191,1,.29]],'#d7b282',-1);
     skin(cz,[[.061,.061,.191,1,.12],[.086,.102,.19,.43,.95],
       [.099,.115,.175,.42,1.04],[.098,.114,.122,.42,.64],[.087,.107,.109,.45,.38]],'#1d2b32',0);
     // Roll the hide over a shallow, sprung cushion. The two closely spaced
@@ -174,7 +176,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
       [.086,.266,.211,.34,1],[.098,.281,.194,.34,.92],
       [.099,.283,.181,.34,.51],[.097,.281,.177,.34,.19],
       [.099,.283,.172,.34,.96],[.098,.282,.138,.35,.84],
-      [.087,.269,.113,.4,.5]],'#214944',.25,true,Math.min(n,20));
+      [.087,.269,.113,.4,.5]],'#325953',.25,true,Math.min(n,20));
   }
 
   block(.872,.14,.75,0,0,-.229,-.054,'#202431');
@@ -183,7 +185,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
     const first=parts.length;
     if(!lod){
       block(.19,.452,.794,0,x,-.064,-.035,'#20242c');
-      block(.202,.094,.81,0,x,.165,-.041,'#214944',.25);
+      block(.202,.094,.81,0,x,.165,-.041,'#325953',.25);
     }else{
       armrest(x);
       block(.145,.059,.644,0,x,-.267,.002,'#171519');
@@ -242,7 +244,7 @@ export function seatGeometry(detail:0|1|2|3,patterns?:SeatPattern[]){
     band.setAttribute('grainUV',new THREE.Float32BufferAttribute(coords,2));
     band.setIndex(indices);
     band.computeVertexNormals();
-    add(band,'#a49e8e',-2);
+    add(band,'#ceaa79',-2);
     backs.add(band);
   }
   for(const g of parts){

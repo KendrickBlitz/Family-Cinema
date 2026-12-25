@@ -26,6 +26,8 @@ services:
       LAB_DEVICE_DB: /devices/grants.sqlite
       LAB_ACCOUNTS: ${LAB_ACCOUNTS:-off}
       LAB_ACCOUNT_LIMIT: ${LAB_ACCOUNT_LIMIT:-1000}
+      LAB_FRIENDS: ${LAB_FRIENDS:-off}
+      LAB_PRIVATE_CHAT: ${LAB_PRIVATE_CHAT:-0}
       LAB_ACCOUNT_PROXY: "1"
       LIVEKIT_INTERNAL_HOST: http://cinema-lab-livekit:7880
       LAB_LIVEKIT_URL: ${LAB_LIVEKIT_URL:-}

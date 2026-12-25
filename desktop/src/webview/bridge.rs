@@ -42,6 +42,11 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self { hwnd: 0, sender: mpsc::channel().0 }
+    }
+
     pub(crate) fn send(&self, event: Event) {
         if self.sender.send(event).is_ok() {
             unsafe {
@@ -144,6 +149,9 @@ pub(super) fn dispatch(
         return;
     }
     let immediate = match call.method.as_str() {
+        "shareHotkey" => Some(super::host::share_hotkey(
+            HWND(queue.hwnd as _), call.params["enabled"] == true,
+        ).map(|_| Value::Null)),
         "configureVoiceKey" => Some((|| {
             let value = &call.params["key"];
             let key = if value.is_null() {
@@ -269,15 +277,18 @@ pub(super) fn dispatch(
     };
     let client = if matches!(
         call.method.as_str(),
-        "checkForUpdate" | "downloadAndInstallUpdate" | "prepareUpdate"
+        "reportUpdate" | "checkForUpdate" | "downloadAndInstallUpdate" | "prepareUpdate" | "installPreparedUpdate"
     ) {
         app.update_client.clone()
     } else {
         app.client.clone()
     };
     let local = local.clone();
+    let origin = app.origin.clone();
     runtime.spawn(async move {
         let result = match call.method.as_str() {
+            "profileUpgrade" => crate::sys::recovery::handle(&origin,
+                call.params["action"].as_str().unwrap_or(""), &call.params["values"]),
             "viewerDisplay" => {
                 let hwnd = queue.hwnd;
                 Ok(tokio::task::spawn_blocking(move || super::display::current(hwnd))
@@ -348,32 +359,44 @@ pub(super) fn dispatch(
             "roomInvitation" => crate::sys::invites::handle(&call.params),
             "roomDevice" => crate::sys::device_access::handle(&call.params).await,
             "cinemaAccount" => crate::sys::device_access::account(&call.params).await,
+            "cinemaFriends" => crate::sys::device_access::friends(&call.params).await,
+            "cinemaChat" => crate::sys::chat::handle(&call.params).await,
             "getLocalServerStatus" => local.status().await,
             "startLocalServer" => local.start(&call.params).await,
             "stopLocalServer" => local.stop().await,
             "checkForUpdate" => Ok(updater::check_for_update(&client).await),
             "confirmStartup" => updater::confirm_startup(),
+            "reportUpdate" => updater::report(&client,&call.params).await,
             "prepareUpdate" => {
-                updater::prepare_update(&client, &queue, call.params["version"].as_str())
+                updater::prepare_update(&client, &queue, call.params["version"].as_str(),
+                    call.params["packageId"].as_str(), call.params["background"] == true, call.params["fresh"] == true)
                     .await
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
             }
-            "installPreparedUpdate" => updater::install_prepared(
-                &queue,
-                &local,
-                call.params["version"].as_str().unwrap_or(""),
-                call.params["reopen"] != false,
-            )
-            .await
+            "installPreparedUpdate" => async {
+                if call.params["automatic"] == true || call.params.get("snapshot").is_some() {
+                    crate::sys::recovery::handle(&origin,"install",&call.params["snapshot"])?;
+                }
+                updater::install_prepared(
+                    &client,
+                    &queue,
+                    &local,
+                    call.params["version"].as_str().unwrap_or(""),
+                    call.params["reopen"] != false,
+                    call.params["automatic"] == true,
+                ).await
+            }.await
             .map_err(|error| anyhow::anyhow!("{error:#}")),
             "downloadAndInstallUpdate" => {
-                match updater::prepare_update(&client, &queue, None).await {
+                match updater::prepare_update(&client, &queue, None, None, false, false).await {
                     Ok(info) => {
                         updater::install_prepared(
+                            &client,
                             &queue,
                             &local,
                             info["version"].as_str().unwrap_or(""),
                             true,
+                            false,
                         )
                         .await
                     }

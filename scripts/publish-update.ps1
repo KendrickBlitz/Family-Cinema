@@ -2,9 +2,12 @@
 param(
     [string]$Version,
     [string]$Notes = '常规优化与问题修复',
-    [string]$MinSupportedVersion = '5.3.0',
+    [string]$MinSupportedVersion,
     [switch]$SkipBuild,
     [switch]$DryRun,
+    [switch]$CandidateOnly,
+    [switch]$PromoteCandidate,
+    [switch]$PassThru,
     [string]$SshTarget = $env:SYNCSTAGE_UPDATE_SSH,
     [string]$RemoteDir = $env:SYNCSTAGE_UPDATE_DIR,
     [string]$BaseUrl = 'https://cinema.superbingbing.cn:12443/updates',
@@ -21,10 +24,15 @@ $webDist = Join-Path $repo 'web\dist'
 $output = Join-Path $repo 'data\updates'
 $utf8 = [Text.UTF8Encoding]::new($false)
 
-if (-not $Version) {
-    $Version = [regex]::Match((Get-Content -Raw -LiteralPath $cargoToml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+$nativeVersion = [regex]::Match((Get-Content -Raw -LiteralPath $cargoToml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+$webVersion = (Get-Content -Raw -LiteralPath (Join-Path $repo 'web/package.json') | ConvertFrom-Json).version
+$policyVersion = (Get-Content -Raw -LiteralPath (Join-Path $repo 'server/src/clientPolicy.json') | ConvertFrom-Json).minSupportedVersion
+if (-not $Version) { $Version = $nativeVersion }
+if (-not $MinSupportedVersion) { $MinSupportedVersion = $policyVersion }
+if ($Version -cne $nativeVersion -or $Version -cne $webVersion -or $MinSupportedVersion -cne $policyVersion) {
+    throw 'Align Cargo.toml, web/package.json and server/src/clientPolicy.json before publishing.'
 }
-$versionPattern = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+$versionPattern = '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z'
 if ($Version -notmatch $versionPattern -or $MinSupportedVersion -notmatch $versionPattern) {
     throw 'Version and MinSupportedVersion must use major.minor.patch.'
 }
@@ -35,6 +43,14 @@ if ([version]$MinSupportedVersion -gt [version]$Version) {
     throw 'MinSupportedVersion must be less than or equal to Version.'
 }
 $BaseUrl = $BaseUrl.TrimEnd('/')
+if ($CandidateOnly -and $PromoteCandidate) { throw 'Choose staging or promotion.' }
+if (($CandidateOnly -or $PromoteCandidate) -and $BaseUrl -cne 'https://cinema.superbingbing.cn:12443/updates') { throw 'Managed updates require the built-in update origin.' }
+$candidates = Join-Path $output "candidates\$Version"
+if ($CandidateOnly -and $DryRun) { $candidates = Join-Path $output ('rehearsal\' + [guid]::NewGuid().ToString('N')) }
+if ($CandidateOnly) { $output = $candidates }
+if (-not $DryRun -and -not $CandidateOnly -and -not $PromoteCandidate -and (Test-Path -LiteralPath $candidates)) {
+    throw 'Use -PromoteCandidate for a managed release.'
+}
 $baseUri = [uri]$BaseUrl
 if (-not $baseUri.IsAbsoluteUri -or $baseUri.Scheme -ne 'https' -or $baseUri.UserInfo -or $baseUri.Query -or $baseUri.Fragment) {
     throw 'BaseUrl must be an HTTPS URL without credentials, a query, or a fragment.'
@@ -55,7 +71,7 @@ if (-not $DryRun) {
 $keyFile = Get-Item -LiteralPath $PrivateKeyPath
 if ($keyFile.PSIsContainer) { throw 'PrivateKeyPath must name an Ed25519 PEM file.' }
 
-if (-not $SkipBuild) {
+if (-not $SkipBuild -and -not $PromoteCandidate) {
     Initialize-SyncStageRust
     Push-Location -LiteralPath $repo
     try {
@@ -78,6 +94,10 @@ foreach ($required in @($exe, (Join-Path $webDist 'index.html'))) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing build output: $required" }
 }
 
+if ([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion -cne $Version) {
+    throw 'The built player version differs from the update target. Rebuild before signing.'
+}
+
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 [void][IO.Directory]::CreateDirectory($output)
 $patchName = "SyncStage3D-patch-$Version.zip"
@@ -98,23 +118,32 @@ function Move-ReleaseFile([string]$Source, [string]$Destination) {
 
 $publishLock = [IO.File]::Open((Join-Path $output '.publish.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
-    $archive = [IO.Compression.ZipFile]::Open($pendingZip, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $level = [IO.Compression.CompressionLevel]::Optimal
-        $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $exe, 'SyncStage3D.exe', $level)
-        foreach ($file in Get-ChildItem -LiteralPath $webDist -Recurse -Force) {
-            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($file.PSIsContainer -or $file.LinkType)) {
-                throw "Web build contains a linked file or directory: $($file.FullName)"
+    $candidateZip = Join-Path $candidates $patchName
+    if ($PromoteCandidate) {
+        [IO.File]::Copy($candidateZip, $pendingZip)
+    } elseif ($CandidateOnly -and (Test-Path -LiteralPath $candidateZip)) {
+        # Retrying after a transport failure must upload the same bytes.
+        [IO.File]::Copy($candidateZip, $pendingZip)
+    } else {
+        $archive = [IO.Compression.ZipFile]::Open($pendingZip, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $level = [IO.Compression.CompressionLevel]::Optimal
+            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $exe, 'SyncStage3D.exe', $level)
+            foreach ($file in Get-ChildItem -LiteralPath $webDist -Recurse -Force) {
+                if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($file.PSIsContainer -or $file.LinkType)) {
+                    throw "Web build contains a linked file or directory: $($file.FullName)"
+                }
+                if ($file.PSIsContainer) { continue }
+                Assert-ClientArtifact $file
+                $relative = $file.FullName.Substring($webDist.Length + 1).Replace('\', '/')
+                $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "resources/web-dist/$relative", $level)
             }
-            if ($file.PSIsContainer) { continue }
-            Assert-ClientArtifact $file
-            $relative = $file.FullName.Substring($webDist.Length + 1).Replace('\', '/')
-            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "resources/web-dist/$relative", $level)
+        } finally {
+            $archive.Dispose()
         }
-    } finally {
-        $archive.Dispose()
     }
 
+    $null = Get-ClientArchiveEntries $pendingZip '' $Version
     $release = [ordered]@{
         version = $Version
         minSupportedVersion = $MinSupportedVersion
@@ -141,6 +170,8 @@ async function main() {
   const signature = crypto.sign(null, digest, privateKey);
   const release = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
   release.patch = { url: patchUrl, sha256: digest.toString('hex'), signature: signature.toString('base64'), size };
+  const policy = ['SyncStage-Update-v1',release.version,release.minSupportedVersion,'patch',size,release.patch.sha256].join('\n');
+  release.policySignature = crypto.sign(null, Buffer.from(policy), privateKey).toString('base64');
   fs.writeFileSync(manifestPath, JSON.stringify(release, null, 2) + '\n', 'utf8');
 }
 
@@ -151,11 +182,22 @@ main().catch(error => {
 '@ | & node - $pendingZip $metadata $pendingManifest "$BaseUrl/$patchName" $keyFile.FullName
     if ($LASTEXITCODE -ne 0) { throw "Update signing failed (exit $LASTEXITCODE)." }
 
+    $signed = Get-Content -Raw -Encoding UTF8 -LiteralPath $pendingManifest | ConvertFrom-Json
+    if ($PromoteCandidate) {
+        $original = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $candidates 'latest.json') | ConvertFrom-Json
+        if ($original.policySignature -cne $signed.policySignature) { throw 'Candidate policy mismatch.' }
+    }
+    if ($CandidateOnly) {
+        $ticket = [ordered]@{ version=$Version; minSupportedVersion=$MinSupportedVersion; policySignature=$signed.policySignature
+            patch=($signed.patch | Select-Object size,sha256,signature) }
+        [IO.File]::WriteAllText((Join-Path $output 'ticket.json'), ($ticket | ConvertTo-Json -Compress), $utf8)
+    }
     Move-ReleaseFile $pendingZip $zipPath
     Move-ReleaseFile $pendingManifest $manifestPath
     Write-Host "Signed patch: $zipPath ($((Get-Item -LiteralPath $zipPath).Length) bytes)"
     Write-Host "Manifest: $manifestPath"
 
+    if ($DryRun -and $PassThru) { [pscustomobject]@{ Patch=$zipPath; Manifest=$manifestPath } }
     if (-not $DryRun) {
         Invoke-SyncStageReleaseBackup -Target $SshTarget -UpdatesDirectory $RemoteDir
         # Upload to the update directory under a temporary name so a retry never
@@ -163,9 +205,22 @@ main().catch(error => {
         $remoteZip = "$RemoteDir/.$patchName.$id.tmp"
         & scp -o BatchMode=yes $zipPath "${SshTarget}:$remoteZip"
         if ($LASTEXITCODE -ne 0) { throw "Patch upload failed (exit $LASTEXITCODE)." }
-        & scp -o BatchMode=yes $manifestPath "${SshTarget}:$RemoteDir/latest.json.tmp"
+        $digest = $signed.patch.sha256
+        if ($digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid digest.' }
+        # Hard-link atomically without replacing a version already in circulation.
+        $verify = "echo '$digest  $remoteZip' | sha256sum -c -"
+        $commit = "ln '$remoteZip' '$RemoteDir/$patchName' || echo '$digest  $RemoteDir/$patchName' | sha256sum -c -"
+        & ssh -o BatchMode=yes $SshTarget "$verify && ( $commit ) && unlink '$remoteZip'"
+        if ($LASTEXITCODE -ne 0) { throw 'Remote package differs or verification failed.' }
+        if ($CandidateOnly) { Write-Host 'Staged ZIP only. Use ticket.json in version management.'; return }
+        if ($PromoteCandidate) {
+            $nonce = [guid]::NewGuid().ToString('N')
+            $state = Invoke-RestMethod -Uri ($baseUri.GetLeftPart([UriPartial]::Authority) + "/lab/api/updates/stable?nonce=$nonce") -TimeoutSec 10 -MaximumRedirection 0
+            if ($state.channel -cne 'stable' -or $state.nonce -cne $nonce -or $state.paused -ne $false -or $state.percent -ne 100 -or $state.target.policySignature -cne $signed.policySignature) { throw 'Stable release not confirmed.' }
+        }
+        & scp -o BatchMode=yes $manifestPath "${SshTarget}:$RemoteDir/.$id.json.tmp"
         if ($LASTEXITCODE -ne 0) { throw "Manifest upload failed (exit $LASTEXITCODE)." }
-        & ssh -o BatchMode=yes $SshTarget "mv '$remoteZip' '$RemoteDir/$patchName' && mv '$RemoteDir/latest.json.tmp' '$RemoteDir/latest.json'"
+        & ssh -o BatchMode=yes $SshTarget "mv '$RemoteDir/.$id.json.tmp' '$RemoteDir/latest.json'"
         if ($LASTEXITCODE -ne 0) { throw "Release publication failed (exit $LASTEXITCODE)." }
         Write-Host "Published $BaseUrl/latest.json"
     }

@@ -29,6 +29,14 @@
 .ac-close{width:34px;height:34px;color:var(--muted);background:var(--field)}
 .ac-tabs{display:flex;padding:4px;background:var(--recess);border-radius:13px;margin:18px 0 20px;gap:4px}
 .ac-tabs button{flex:1;min-height:34px;color:var(--muted)}
+.ac-panel select,.ac-panel .ac-access{font:inherit;color:inherit;border-radius:10px;padding:9px 12px;background:var(--field);border:1px solid var(--line)}
+.ac-panel select option{color:#16222b;background:#fff}
+.ac-panel .ac-access{font-size:12px;justify-content:start}
+.ac-panel .ac-access svg:last-child{margin-left:auto}
+.ac-panel .ac-hint{display:block;line-height:1.6;overflow-wrap:anywhere}
+.ac-tabs{flex-wrap:wrap}
+.ac-tabs button{min-width:62px}
+@media(max-width:370px){.ac-tabs button{flex-basis:40%}}
 .ac-tabs button[aria-pressed=true]{color:var(--text);background:var(--selection);font-weight:600;box-shadow:0 1px 4px #0001}
 .ac-panel form{display:grid;gap:13px;align-content:start}
 .ac-panel label{display:grid;gap:6px;font-size:13px;font-weight:530}
@@ -90,3 +98,8 @@
 @keyframes ac-rotate{to{transform:rotate(360deg)}}
 @media(max-width:560px){.ac-profile{grid-template-columns:1fr}.ac-panel .av-preview{height:205px}.ac-panel{padding:19px}}
 @media(prefers-reduced-motion:reduce){.ac-spin{animation:none}.ac-panel button{transition:none}}
+
+.ac-history{margin:14px 0;border:1px solid var(--line);border-radius:12px;padding:11px 14px;background:var(--field)}
+.ac-history summary{font-size:13px;font-weight:550;cursor:pointer}
+.ac-history[open] summary{margin-bottom:10px}
+.ac-history .ac-line strong{overflow-wrap:anywhere}

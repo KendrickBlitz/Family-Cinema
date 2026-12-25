@@ -1,40 +1,73 @@
 import * as THREE from 'three';
 import type {FavoriteTeam} from './favoriteTeams';
+import {blgCloth,blgChest,blgBack} from './blgJersey';
+import {paintFabric} from './jerseyFabric';
+import {tylooCloth,tylooFront,tylooNumberSeal} from './tylooJersey';
+import {lynnCloth,lynnFront,whiteTylooCloth,whiteTylooFront,levCloth,levFront} from './clubJerseys';
 
-// Atlas space runs from the centre front to the side and then centre back.
-// Shirt colours are independent of lobby themes and the user's glowstick.
-type Kit=readonly [cut:string,side:string,trim:string,cap:string,lines:number,body:string,ink:string,tag:string];
+type Collar='v'|'crew'|'polo'|'zip'|'blg-white'|'tyloo';
+type Back='plain'|'league'|'number'|'monogram'|'rings'|'88';
+export type Kit=readonly [collar:Collar,side:string,trim:string,cap:string,bands:number,
+  body:string,ink:string,tag:string,crest:'left'|'centre',back:Back];
+
+// Club colours for the lamps and lobby remain independent of the season's shirt.
 const kits:Record<string,Kit>={
-  furia:['stripe','#20212a','#efc25d','#14151a',3,'#11151d','#edbb53','FURIA'],
-  mouz:['polo','#a01427','#f8efdd','#341724',2,'#c41830','#ffe4ac','MOUZ'],
-  spirit:['scale','#8696a8','#71888b','#303f50',1,'#bcc8d4','#374758','SPIRIT'],
-  vitality:['side','#e3bf25','#f9db45','#191a22',1,'#1b1921','#ffe255','VITALITY'],
-  falcons:['polo','#252323','#c19d57','#191c1c',2,'#15191a','#d4b268','FALCONS'],
-  aurora:['arc','#102733','#5bc4b7','#0e2931',1,'#154147','#a8f2e9','AURORA'],
-  betboom:['plain','#e9e7e9','#bec2c8','#262533',1,'#f1f1f1','#c62340','BETBOOM'],
-  navi:['claw','#f7cf20','#f7da4b','#181a21',1,'#171a23','#ffe441','NAVI'],
-  fut:['stripe','#202128','#f6f3e8','#23232c',3,'#16171b','#f5f0e6','FUT'],
-  mongolz:['arc','#24252b','#c7ae74','#202027',1,'#191c22','#eac989','MONGOLZ'],
-  nemiga:['brush','#22212b','#ed552a','#282126',2,'#ebe7e9','#dd3922','NEMIGA'],
-  g2:['arc','#231e27','#f3d4cb','#18171d',1,'#ac2337','#fff0ec','G2'],
-  '1win':['raglan','#171920','#b21f39','#1f2025',1,'#e2e1e4','#181a21','1WIN'],
-  parivision:['prism','#101a22','#21bcb9','#0e262b',1,'#108f93','#082b36','PARIVISION'],
-  legacy:['raglan','#15191d','#f5f4de','#191b1c',1,'#ebc526','#181d20','LEGACY'],
-  liquid:['arc','#122141','#e3ecff','#142544',1,'#163260','#ecf3ff','LIQUID'],
-  nip:['polo','#26242e','#f0efe7','#22202a',1,'#1c1b24','#f5e45d','NIP'],
-  mibr:['plain','#182645','#f3f6ff','#151f32',1,'#101b37','#f6f7ff','MIBR'],
-  '9z':['plain','#212036','#6052a1','#222034',1,'#1d1c29','#c2adeb','9Z'],
-  'eternal-fire':['polo','#222226','#bda56b','#1d1c22',2,'#15161b','#dac078','EF'],
-  '100-thieves':['chest','#b61731','#d02b43','#1b1a21',2,'#171821','#f7eeea','100T'],
-  astralis:['blocks','#131f28','#d74539','#20202a',1,'#9c3033','#fff1e4','ASTRALIS'],
-  faze:['side','#b7202a','#e13539','#17161b',1,'#141419','#ff5246','FAZE'],
-  big:['arc','#102441','#dee6f5','#152643',1,'#133f72','#e2edff','BIG'],
-  b8:['arc','#101217','#f2f2ed','#15161c',1,'#14151a','#f1f2f4','B8'],
-  tyloo:['current','#621a34','#eb3656','#60142c',2,'#931d3b','#ffeee8','TYLOO'],
-  'lynn-vision':['current','#282436','#454355','#1c1b24',1,'#1b1927','#edb980','LVG'],
+  'val-edg':['crew','#f1aec3','#c1a05d','#211f25',1,'#fffbf7','#945331','EDG','left','plain'],
+  'val-blg':['v','#29b5d7','#f378a9','#17243b',1,'#122748','#eaf8ff','BLG','left','plain'],
+  'val-prx':['crew','#1379c2','#fa89bf','#12294a',1,'#082857','#ffadd5','PRX','left','plain'],
+  'val-t1':['crew','#edecec','#ef293c','#21222b',1,'#15151b','#f9f7f5','T1','left','plain'],
+  'val-sen':['crew','#17151e','#18151c','#181927',2,'#e01b36','#111118','SEN','left','plain'],
+  'val-fnc':['crew','#31282b','#ff6617','#15151b',1,'#19181c','#ff741b','FNATIC','left','rings'],
+  'val-g2':['v','#201820','#fff0df','#231a20',1,'#a61728','#fff2ea','G2','left','plain'],
+  'val-tl':['v','#121a32','#eff6fe','#11243a',1,'#203967','#f3f6ff','LIQUID','centre','monogram'],
+  'lol-blg':['blg-white','#008ab1','#f9f9fb','#153455',1,'#fcfcfd','#098dbb','BLG','left','league'],
+  'lol-tes':['crew','#d93032','#bd934f','#30212c',1,'#f9f7f2','#a21b24','TES','left','league'],
+  'lol-jdg':['crew','#cf1437','#ebebef','#241e27',1,'#181721','#f7f5f3','JDG','left','league'],
+  'lol-wbg':['v','#d72a2a','#282331','#2a2029',2,'#f6f5f3','#aa1624','WBG','left','league'],
+  'lol-edg':['crew','#253c59','#a5ccf0','#121f32',1,'#151c28','#cee5f8','EDG','left','league'],
+  'lol-t1':['crew','#deceb0','#81243b','#571529',1,'#f8f4eb','#85213b','T1','left','plain'],
+  'lol-gen':['v','#d7c69e','#c8a352','#1e1c20',1,'#f5f2e8','#88672c','GEN.G','left','plain'],
+  'lol-hle':['v','#fd6518','#19191e','#1d1a1d',2,'#191921','#ff853f','HLE','left','plain'],
+  'lol-g2':['crew','#111116','#111116','#192b2b',1,'#233c39','#edead4','G2','left','plain'],
+  'lol-fnc':['crew','#392c2a','#ff6c12','#201e19',1,'#19181c','#ff771b','FNATIC','left','rings'],
+  furia:['v','#26262e','#c9994a','#14151a',3,'#111419','#efc468','FURIA','left','number'],
+  mouz:['polo','#881028','#fcf1da','#341724',2,'#cb1732','#fff1da','MOUZ','left','plain'],
+  spirit:['crew','#8394a8','#748699','#303f50',1,'#d8dde0','#2a384a','SPIRIT','left','plain'],
+  vitality:['crew','#ffe134','#ffe134','#191a22',1,'#17191b','#ffe255','VITALITY','left','plain'],
+  falcons:['zip','#11352c','#c8a35c','#191c1c',1,'#09271f','#e2bd6c','FALCONS','left','plain'],
+  aurora:['crew','#203b3d','#4cdfd6','#0e2931',1,'#131d23','#9ff5e8','AURORA','left','plain'],
+  betboom:['crew','#da1e3e','#ebe9e6','#262533',1,'#19191f','#f4efec','BB TEAM','left','number'],
+  navi:['crew','#ffcd0a','#18191a','#181a21',1,'#1b1c20','#ffdf19','NAVI','left','plain'],
+  fut:['v','#24242a','#f6f3e8','#23232c',3,'#16171b','#f5f0e6','FUT','left','plain'],
+  mongolz:['v','#58412d','#d3aa54','#202027',1,'#17161c','#efc678','MONGOLZ','centre','plain'],
+  nemiga:['crew','#22212b','#eb5426','#282126',1,'#f7f6f2','#24222c','NEMIGA','left','plain'],
+  g2:['v','#16151d','#f8e2d6','#18171d',1,'#a61728','#fff0ec','G2','left','plain'],
+  '1win':['crew','#19191f','#a21837','#1f2025',1,'#e4e5e8','#191924','1WIN','left','plain'],
+  parivision:['crew','#122229','#61dedc','#0e262b',1,'#14a1a8','#0c1722','PARIVISION','left','plain'],
+  legacy:['v','#15191d','#faf3dd','#191b1c',1,'#f1c420','#181d20','LEGACY','left','plain'],
+  liquid:['v','#101e39','#e4efff','#142544',1,'#1b3460','#ecf3ff','LIQUID','centre','monogram'],
+  nip:['polo','#2b2931','#efeada','#22202a',1,'#19191f','#ece7da','NIP','left','plain'],
+  mibr:['crew','#172846','#eff6ff','#151f32',2,'#0e1d3a','#f1f5ff','MIBR','left','plain'],
+  '9z':['v','#432979','#7c53b9','#222034',1,'#171528','#d9bdff','9Z','left','plain'],
+  'eternal-fire':['polo','#3e3829','#c1a66c','#1d1c22',1,'#191920','#e2ca91','EF','left','plain'],
+  '100-thieves':['crew','#b91833','#19151e','#1b1a21',2,'#1b1922','#f7eeea','100T','left','plain'],
+  astralis:['crew','#15171d','#b31c2c','#20202a',1,'#ae1a2c','#fff1e4','ASTRALIS','left','plain'],
+  faze:['v','#bc1231','#d92535','#17161b',1,'#15151c','#f8eae6','FAZE','left','plain'],
+  big:['v','#122342','#d4e8ff','#152643',1,'#1b4479','#f7faff','BIG','left','plain'],
+  b8:['crew','#101217','#edece7','#15161c',1,'#17181e','#f7f5ef','B8','left','88'],
+  tyloo:['tyloo','#200f20','#101017','#281620',1,'#781a30','#ffffff','TYLOO','left','number'],
+  'val-tyloo':['crew','#141519','#1c1b20','#19191d',1,'#fafafa','#121216','TYLOO','left','number'],
+  'val-lev':['v','#15223e','#131727','#16213a',1,'#151a30','#86dcff','LEV','centre','plain'],
+  'lynn-vision':['crew','#c49c52','#16151a','#18171b',1,'#111114','#f1f0eb','LVG','left','plain'],
 };
 export function kitFor(team:FavoriteTeam){return kits[team.id]}
 
+type Pen=CanvasRenderingContext2D;
+const wraps=new Map<string,(c:Pen)=>void>([
+  ['tyloo',tylooCloth],['val-tyloo',whiteTylooCloth],
+  ['lynn-vision',lynnCloth],['val-lev',levCloth],
+]);
+export const hasWrappedFabric=(team:FavoriteTeam)=>wraps.has(team.id);
 function cloth(canvas:HTMLCanvasElement){
   const map=new THREE.CanvasTexture(canvas);
   map.colorSpace=THREE.SRGBColorSpace;
@@ -42,125 +75,161 @@ function cloth(canvas:HTMLCanvasElement){
   return map;
 }
 export function jerseyMap(team:FavoriteTeam){
-  const [cut,side,edge,,lines,body]=kitFor(team);
+  const kit=kitFor(team);
   const canvas=document.createElement('canvas');
-  canvas.width=canvas.height=384;
+  const wrap=wraps.get(team.id);
+  canvas.width=wrap?768:384;
+  canvas.height=384;
   const c=canvas.getContext('2d')!;
   c.scale(1.5,1.5);
-  function path(d:string,color:string,stroke=0,opacity=1){
-    const shape=new Path2D(d);
-    c.globalAlpha=opacity;
-    if(stroke){
-      c.lineJoin='round';c.lineWidth=stroke;c.strokeStyle=color;c.stroke(shape);
-    }else{c.fillStyle=color;c.fill(shape)}
-    c.globalAlpha=1;
-  }
-  c.fillStyle=body;c.fillRect(0,0,256,256);
-  c.save();c.beginPath();c.rect(0,0,256,190);c.clip();
-  const raglan='M48 0C56 36 98 43 93 71L67 194H189L163 71C158 43 200 36 208 0';
-  const stripe='M70 0L88 45Q102 80 78 200H178Q154 80 168 45L186 0';
-  switch(cut){
-    case 'arc':case 'raglan':case 'prism':
-      if(cut==='prism'){
-        for(let i=-1;i<9;i++)for(let j=0;j<7;j++)
-          path('M'+(j*41+i%2*18)+' '+i*26+'h38l-11 25h-38Z',edge,0,(j+i)%3===0?.34:.13);
-      }
-      path(raglan,side);
-      path(raglan,edge,cut==='arc'?1.8:3,cut==='arc'?.74:.9);
-      if(team.id==='aurora')path('M67 7Q135 61 76 192M189 7Q121 61 180 192',edge,8,.24);
-      break;
-    case 'blocks':
-      for(let i=0;i<12;i++)for(let j=0;j<15;j++){
-        const code=(i*57+j*73+i*j*31)%23;
-        path('M'+i*22+' '+j*14+'l-5 24h27l3 -23Z',side,0,code<10?.91:code*.009);
-      }
-      break;
-    case 'chest':
-      c.fillStyle=side;c.fillRect(0,76,256,46);
-      path('M0 71H256M0 127H256',edge,3);
-      break;
-    case 'scale':case 'current':
-      for(let j=-1;j<8;j++)for(let i=-1;i<12;i++){
-        const p='M'+(i*24+j%2*12)+' '+j*30;
-        if(cut==='scale')path(p+'l12 18 12 -18',side,2,.26);
-        else if(i%3===0)path(p+'q-21 31 6 48t14 46',edge,2,.32);
-      }
-      break;
-    case 'side':case 'claw':
-      path(stripe,side);
-      if(cut==='claw')for(let j=0;j<4;j++)path('M77 '+(78+23*j)+'l64 42 -18 -28Z',body);
-      break;
-    case 'brush':
-      path('M0 15L78 0H144L89 50 112 42 23 98 43 70 0 82Z',side);
-      path('M0 85L65 40 58 59 162 0V46L68 69 0 98Z',edge,0,.88);
-      break;
-    case 'stripe':
-      for(const j of [-1,0,1]){
-        path('M45 '+(13+j*6)+'Q128 '+(37+j*6)+' 211 '+(13+j*6),edge,j===0?5:1.8);
-      }
-      break;
-    default:
-      path(stripe,side);
-      path('M44 10L84 39M212 10L172 39',edge,1.6,.62);
-  }
-  // The real collar sits under a large head. Continue its piping onto
-  // the visible part of the shirt, leaving space for the small chest crest.
-  if(['stripe','side','claw','current','scale','raglan','arc'].includes(cut)){
-    path('M0 47L47 7',side,9);
-    path('M0 47L47 7',edge,3.2);
-  }
-  c.restore();
-  c.fillStyle=['prism','raglan','arc'].includes(cut)?side:body;
-  c.fillRect(0,190,256,66);
-  if(cut==='stripe'){
-    for(const j of [-1,0,1]){
-      const x=128+j*21;
-      path('M'+x+' 191v'+(j===0?32:27),edge,j===0?16:6);
-    }
-  }else if(cut==='chest')path('M0 225H256V252H0Z',side);
-  else if(cut==='arc'||cut==='prism'||cut==='raglan'){
-    path('M0 190L80 237 91 194H165L176 237 256 190Z',body);
-    path('M13 200L108 225M243 200L148 225',edge,2.2,.84);
-  }else if(cut==='brush')path('M0 201H256V247H0Z',edge);
-  else if(cut==='blocks')path('M0 203L135 214 256 198V231L148 222 96 237 0 231Z',side);
-  if(lines===2)path('M0 244H256',edge,1.6);
+  if(kit[0]==='blg-white')blgCloth(c);
+  else if(wrap)wrap(c);
+  else paintFabric(c,team.id,kit);
   return cloth(canvas);
 }
 
-// Non-mirrored graphics replace the old badge patches, keeping the same
-// draw count. Only the small number plate is individual to a seated fan.
-export function chestPrint(team:FavoriteTeam,logo:HTMLImageElement){
+// The Steam 730 icon is a white silhouette over #fbac18 and #28397f.
+// Recover coverage from the channel with the most contrast on each side.
+// Do this once per decoded icon, preserving antialiasing around the barrel.
+const silhouettes=new WeakMap<HTMLImageElement,HTMLCanvasElement>();
+function steamSilhouette(icon:HTMLImageElement){
+  const cached=silhouettes.get(icon);
+  if(cached)return cached;
+  const mask=document.createElement('canvas');
+  mask.width=icon.naturalWidth;mask.height=icon.naturalHeight;
+  const ctx=mask.getContext('2d')!;
+  ctx.drawImage(icon,0,0);
+  const pixels=ctx.getImageData(0,0,mask.width,mask.height);
+  const p=pixels.data;
+  for(let i=0;i<p.length;i+=4){
+    const coverage=p[i]>p[i+2]?(p[i+2]-24)/231:(p[i]-40)/215;
+    p[i+3]*=coverage;
+    p[i]=p[i+1]=p[i+2]=255;
+  }
+  ctx.putImageData(pixels,0,0);
+  silhouettes.set(icon,mask);
+  return mask;
+}
+
+function gameMark(c:Pen,game:FavoriteTeam['game'],ink:string,steamIcon?:HTMLImageElement){
+  if(game==='cs2'){
+    if(!steamIcon)return;
+    const mask=steamSilhouette(steamIcon);
+    const patch=document.createElement('canvas');
+    patch.width=mask.width;patch.height=mask.height;
+    const ctx=patch.getContext('2d')!;
+    ctx.drawImage(mask,0,0);
+    ctx.globalCompositeOperation='source-in';
+    ctx.fillStyle=ink;ctx.fillRect(0,0,patch.width,patch.height);
+    c.imageSmoothingQuality='high';
+    c.drawImage(patch,-30,-31,62,62);
+  }else if(game==='val'){
+    c.fillStyle=ink;
+    c.fill(new Path2D('M-26 -21L7 21H-10L-26 1ZM26 -21V1L18 11H1Z'));
+  }else{
+    c.fillStyle='#0d465e';
+    c.beginPath();c.arc(0,0,17,0,Math.PI*2);c.fill();
+    c.strokeStyle='#be9c52';c.lineWidth=2.4;c.stroke();
+    c.fillStyle='#e4b458';
+    c.fill(new Path2D('M-14 -23H1L-3 -19V12H10L16 6L12 21H-14L-10 17V-19Z'));
+  }
+}
+
+function word(c:Pen,s:string,y:number,size:number,maxWidth:number,color:string,italic=false){
+  c.fillStyle=color;c.textAlign='center';
+  c.font=(italic?'italic ':'')+'900 '+size+'px Arial, "Microsoft YaHei"';
+  c.fillText(s,128,y,maxWidth);
+}
+function stars(c:Pen,x:number,count:number,color:string){
+  c.save();
+  c.translate(x-10*(count-1),10);c.fillStyle=color;
+  const star=new Path2D('M0 -8L2 -2H8L3 1L5 7L0 3L-5 7L-3 1L-8 -2H-2Z');
+  for(let i=0;i<count;i++){c.fill(star);c.translate(20,0)}
+  c.restore();
+}
+
+// The cream G2 jersey crest has solid cheek guards, unlike the outlined cap badge.
+function prestigeChest(c:Pen,ink:string){
+  c.save();
+  c.translate(196,54);
+  c.fillStyle=ink;
+  for(const s of [1,-1]){
+    c.save();c.scale(s,1);
+    c.fill(new Path2D('M-.4 -23L7 -29L10 -24Q12 -28 10 -32Q17 -28 12 -19L24 -16Q10 -15 -.4 -6Z M-.4 -3Q4 -10 14 -12L13 2Q12 14 -.4 22V19Q12 11 11 -9Q6 -8 -.4 0Z M16 -12Q17 3 29 6L17 20L12 17L15 21L3 30L-.4 28V24Q14 17 15 3Z'));
+    c.restore();
+  }
+  c.fill(new Path2D('M-10 -5L-4 1L-1 2V5L-7 3L-6 8L-4 10V7L-1 8V17L-9 9Z M10 -5L9 5L5 8L8 8L1 17L2 10L7 3L1 5V2L4 1Z'));
+  c.translate(-136,0);
+  c.strokeStyle=ink;c.lineWidth=2.6;
+  c.beginPath();c.arc(0,0,16,0,Math.PI*2);c.stroke();
+  c.fill(new Path2D('M-14 -23H1L-3 -19V12H10L16 6L12 21H-14L-10 17V-19Z'));
+  c.restore();
+}
+
+// The chest patch faces the viewer. Uniform left therefore maps to image right.
+// Only draw lettering where it belongs to the club's kit.
+export function chestPrint(team:FavoriteTeam,logo:HTMLImageElement,steamIcon?:HTMLImageElement){
   const canvas=document.createElement('canvas');
   canvas.width=canvas.height=256;
   const c=canvas.getContext('2d')!;
-  const [cut,,,,,,ink,tag]=kitFor(team);
-  const furia=team.id==='furia';
-  const center=team.id==='liquid'||team.id==='mongolz';
-  const x=center?90:161;
-  c.drawImage(logo,x,30,78,78);
-  if(furia||team.id==='spirit'||team.id==='legacy'||team.id==='mouz'){
-    c.globalCompositeOperation=furia?'multiply':'source-in';
-    c.fillStyle=ink;c.fillRect(0,0,256,256);
-    if(furia){
-      c.globalCompositeOperation='destination-in';
-      c.drawImage(logo,x,30,78,78);
-    }
-    c.globalCompositeOperation='source-over';
+  const [collar,,,,,,ink,,position]=kitFor(team);
+  if(collar==='blg-white'){
+    blgChest(c,logo);
+    return cloth(canvas);
   }
-  // A punched cinema ticket and a play aperture occupy the small right
-  // chest area. The transparent cutouts show the colour of the fabric.
-  if(!center){
-    c.save();
-    c.translate(41,69);
-    c.fillStyle=ink;
-    c.fill(new Path2D('M-21 -14H21V-4Q13 0 21 4V14H-21V4Q-13 0 -21 -4Z'));
-    c.globalCompositeOperation='destination-out';
-    c.fill(new Path2D('M-9 -8L4 0 -9 8Z'));
-    for(let i=-9;i<=9;i+=6)c.fillRect(8,i-1.5,2.5,3);
-    c.restore();
+  const id=team.id;
+  if(id==='val-lev'){
+    levFront(c,logo);
+    c.translate(36,22);c.scale(.52,.52);
+    gameMark(c,team.game,ink);
+    return cloth(canvas);
   }
+  if(hasWrappedFabric(team)){
+    if(id==='val-tyloo')whiteTylooFront(c,logo);
+    else if(id==='lynn-vision')lynnFront(c,logo);
+    else tylooFront(c,logo);
+    c.translate(48,53);
+    if(id==='val-tyloo')c.scale(.68,.68);
+    gameMark(c,team.game,id==='val-tyloo'?'#ffffff':ink,steamIcon);
+    return cloth(canvas);
+  }
+  if(id==='lol-g2'){
+    prestigeChest(c,ink);
+    return cloth(canvas);
+  }
+  const centered=position==='centre';
+  const size=centered?92:id==='val-sen'?85:76;
+  const scale=size/Math.max(logo.naturalWidth,logo.naturalHeight);
+  const w=logo.naturalWidth*scale,h=logo.naturalHeight*scale;
+  const x=centered?128:206;
+  const y=centered?71:53;
+  const crest=()=>c.drawImage(logo,x-w/2,y-h/2,w,h);
+  const tint:Record<string,string>={
+    furia:ink,spirit:ink,legacy:ink,mouz:'#ffe1a4',falcons:ink,
+    'lol-t1':'#af771e','lol-gen':'#af8632','val-edg':'#a27735',
+    parivision:'#0b1d27',nip:'#f3eee0',astralis:'#ffffff',
+  };
+  c.save();
+  if(id==='val-sen'||id==='1win'){
+    c.shadowColor='#100d1b';c.shadowBlur=6;
+  }
+  crest();
+  if(tint[id]){
+    c.globalCompositeOperation=id==='furia'?'multiply':'source-in';
+    c.fillStyle=tint[id];c.fillRect(0,0,256,256);
+    if(id==='furia'){c.globalCompositeOperation='destination-in';crest()}
+  }
+  c.restore();
+  if(id==='furia'||id==='falcons'||id==='vitality')stars(c,x,id==='falcons'?2:id==='vitality'?3:1,ink);
+  c.save();
+  c.translate(centered?129:48,centered?165:53);
+  if(centered)c.scale(.76,.76);
+  // Nemiga's dark yoke is the inverse of its light body.
+  gameMark(c,team.game,id==='nemiga'?'#fff7ee':ink,steamIcon);
+  c.restore();
+
   c.fillStyle=ink;
-  if(furia){
+  if(id==='furia'){
     // Custom gold lettering shares the bevels of the back numerals.
     c.save();
     c.translate(37,130);
@@ -173,33 +242,98 @@ export function chestPrint(team:FavoriteTeam,logo:HTMLImageElement){
     ),'evenodd');
     c.restore();
     c.fill(new Path2D('M61 179L117 176L126 181Z M195 179L139 176L130 181Z'));
-  }else{
-    c.textAlign='center';
-    c.font=(['polo','plain','scale','raglan'].includes(cut)?'':'italic ')+'900 37px Arial';
-    c.letterSpacing=tag.length<5?'3px':'1px';
-    c.fillText(tag,128,160,196);
-    if(tag.length<=4){
-      const half=Math.min(77,c.measureText(tag).width/2)+9;
-      c.fill(new Path2D('M23 149L'+(128-half)+' 146v5ZM233 149L'+(128+half)+' 146v5Z'));
-    }
+
+  }else if(id==='lol-jdg'){
+    word(c,'MAKE IT REAL',104,12,120,ink);
+    word(c,'JD GAMING',148,40,224,'#ea2347',true);
+  }else if(id==='lol-tes'){
+    c.lineWidth=4;c.textAlign='center';c.font='italic 900 39px Arial';
+    c.strokeStyle='#e0b069';c.strokeText('TOP ESPORTS',128,149,223);
+    word(c,'TOP ESPORTS',149,39,223,ink,true);
+  }else if(id==='lol-edg'){
+    word(c,'EDG',158,72,178,ink,true);
+  }else if(id==='lol-wbg'){
+    word(c,'WEIBO GAMING',145,33,224,ink);
+  }else if(id==='lol-hle'){
+    word(c,'HLE',154,63,186,ink,true);
+  }else if(id==='val-blg'){
+    word(c,'BILIBILI',132,42,203,'#50cdea',true);
+    word(c,'GAMING',173,42,204,'#f883ae',true);
+  }else if(id==='val-fnc'||id==='lol-fnc'){
+    c.letterSpacing='3px';word(c,'FNATIC',150,39,190,'#f7f6ea');
+  }else if(id==='fut'){
+    word(c,'TEN YEARS',128,20,148,ink);
+    word(c,'OF PASSION',150,20,144,ink);
+  }else if(id==='100-thieves'){
+    // Two-tone script on the woven middle stripe.
+    c.textAlign='center';c.font='italic 900 34px "Segoe Script",cursive';
+    c.fillText('100 Thieves',128,151,215);
+  }else if(id==='betboom'){
+    word(c,'BB TEAM',149,42,194,'#ed2945',true);
+  }else if(id==='nip'){
+    word(c,'25ᵀᴴ',146,27,106,ink);
   }
   return cloth(canvas);
 }
 
 export function numberPrint(team:FavoriteTeam,seat:number,label:string){
   const canvas=document.createElement('canvas');
-  canvas.width=canvas.height=160;
+  const density=team.id==='lol-g2'||hasWrappedFabric(team)?2:1;
+  canvas.width=canvas.height=160*density;
   const c=canvas.getContext('2d')!;
-  const [,,,,,,ink,tag]=kitFor(team);
+  c.scale(density,density);
+  const [,,,,,,ink,tag,,back]=kitFor(team);
+  if(back==='league'){
+    blgBack(c,label,ink,tag);
+    return cloth(canvas);
+  }
+  const nickname=Array.from(label.trim()).slice(0,10).join('');
+  if(team.id==='lynn-vision'||team.id==='val-lev'){
+    c.textAlign='center';c.fillStyle='#f8f8fa';
+    c.font='bold 24px "Segoe UI", "Microsoft YaHei"';
+    c.fillText(nickname||tag,80,team.id==='val-lev'?57:39,143);
+    return cloth(canvas);
+  }
+  if(team.id==='tyloo'||team.id==='val-tyloo'){
+    c.fillStyle=ink;c.textAlign='center';
+    c.font='bold 24px "Segoe UI", "Microsoft YaHei"';
+    c.fillText(nickname||tag,80,29,142);
+    c.save();c.translate(80,135);c.scale(.96,1);
+    c.font='112px Impact, Arial';
+    c.fillText(String(seat),0,0,146);
+    c.restore();
+    if(team.id==='tyloo')tylooNumberSeal(c,seat);
+    return cloth(canvas);
+  }
+  const name=nickname.toUpperCase()||tag;
+  if(team.id==='lol-g2'){
+    // Small league emblem at the nape and a narrow, high-set gamer tag.
+    c.fillStyle='#faf8f2';
+    c.fill(new Path2D('M80 4L83 9L88 7L86 13L90 16L81 25L70 16L74 13L72 8L77 10Z M80 7L78 12L75 11L76 14L73 16L79 22L78 16L84 12L85 10L82 11Z M81 16L82 22L88 16L85 14Z'),'evenodd');
+    c.textAlign='center';c.font='24px Impact,Arial,"Microsoft YaHei"';
+    c.letterSpacing='1px';
+    c.save();c.translate(80,56);c.scale(.8,1);
+    c.fillText(name,0,0,125);
+    c.restore();
+    return cloth(canvas);
+  }
+  const numbered=back==='number'||back==='88';
   c.textAlign='center';
   c.fillStyle=ink;
-  c.font='900 22px "Microsoft YaHei", Arial';
-  c.fillText(label?Array.from(label).slice(0,10).join('').toUpperCase():tag,80,32,140);
+  c.font=numbered?'900 22px "Microsoft YaHei",Arial':'bold 29px Arial,"Microsoft YaHei"';
+  c.fillText(name,80,numbered?32:63,144);
+  if(!numbered){
+    if(label.trim()&&(back==='rings'||back==='monogram')){
+      c.font='900 12px Arial';c.letterSpacing='2px';
+      c.fillText(back==='rings'?'FNATIC':'TEAM LIQUID',80,146,138);
+    }
+    return cloth(canvas);
+  }
   // Condensed athletic numerals with small negative-space breaks.
   c.save();
   c.translate(80,0);c.scale(.73,1);
   c.font='900 126px Arial';
-  c.fillText(String(seat),0,140,177);
+  c.fillText(back==='88'?'88':String(seat),0,140,177);
   c.restore();
   if(team.id==='furia'){
     c.globalCompositeOperation='destination-out';

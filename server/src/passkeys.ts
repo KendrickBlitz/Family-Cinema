@@ -13,7 +13,7 @@ type Actor={id:string;handle:string;sid:string;email:string|null};
 type Key={id:string;cid:string;owner:string;pub:Uint8Array;counter:number;label:string};
 type Options={purpose:string;name?:string;create?:Awaited<ReturnType<typeof generateRegistrationOptions>>;
   get?:Awaited<ReturnType<typeof generateAuthenticationOptions>>};
-type Flow={expires:number;owner?:string;sid?:string;options:Options;target?:string;set:string;
+type Flow={expires:number;owner?:string;sid?:string;ip?:string;isLogin:boolean;options:Options;target?:string;set:string;
   ticket?:string;auth?:AuthenticationResponseJSON;registration?:RegistrationResponseJSON};
 type Body=Record<string,unknown>;
 const secret=()=>randomBytes(32).toString('hex');
@@ -23,6 +23,10 @@ const expired='验证已过期，请在客户端重新发起';
 const failed='通行密钥验证失败，请使用对应账号的密钥重试';
 export const protectedActions=['keyAdd','keyDelete','keyRename','changeEmail','recoveryKey','password','link'];
 const lifetime=150_000;
+const maxLoginFlows=128;
+const maxAuthFlows=128;
+const maxFlowsPerIp=8;
+const maxFlowsPerOwner=8;
 
 export class Passkeys {
   private readonly flows=new Map<string,Flow>();
@@ -101,12 +105,28 @@ export class Passkeys {
     for(const key of this.list(owner))this.drop(owner,String(key.id));
     for(const [id,f] of this.flows)if(f.owner===owner)this.flows.delete(id);
   }
-  async begin(p:Body,user?:Actor){
+  expireFlows(now:number){
+    for(const [id,f] of this.flows)if(f.expires<=now)this.flows.delete(id);
+  }
+  async begin(p:Body,user?:Actor,ip?:string){
     check(typeof p.purpose==='string','验证用途无效');
     const purpose=p.purpose;
+    const isLogin=!user;
     check(user?!!user.email&&protectedActions.includes(purpose):purpose==='keyLogin','验证用途无效');
-    for(const [id,f] of this.flows)if(f.expires<=Date.now())this.flows.delete(id);
-    check(this.flows.size<256,'正在验证的请求过多，请稍后再试',429);
+    const now=Date.now();
+    let poolCount=0,ipCount=0,ownerCount=0;
+    this.expireFlows(now);
+    for(const f of this.flows.values()){
+      if(f.isLogin===isLogin)poolCount++;
+      if(isLogin&&ip&&f.ip===ip)ipCount++;
+      if(!isLogin&&f.owner===user.id)ownerCount++;
+    }
+    if(isLogin){
+      check(poolCount<maxLoginFlows,'正在验证的请求过多，请稍后再试',429);
+      if(ip)check(ipCount<maxFlowsPerIp,'正在验证的请求过多，请稍后再试',429);
+    }else{
+      check(poolCount<maxAuthFlows&&ownerCount<maxFlowsPerOwner,'正在验证的请求过多，请稍后再试',429);
+    }
     const keys=user?this.db.prepare('SELECT id,cid,label FROM account_passkeys WHERE owner=? ORDER BY created,id').all(user.id):[];
     const set=keys.map(k=>k.id).join('.');
     const add=purpose==='keyAdd',edit=purpose==='keyRename'||purpose==='keyDelete';
@@ -116,18 +136,26 @@ export class Passkeys {
     check(!edit||target,'找不到这把密钥',409);
     const options:Options={purpose};
     if(target)options.name=String(target.label);
-    const ids=keys.map(k=>({id:String(k.cid)}));
-    if(!add||keys.length)options.get=await generateAuthenticationOptions({
-      rpID:this.rpID,userVerification:'required',timeout:90000,allowCredentials:ids.length?ids:undefined,
-    });
-    if(user&&add)options.create=await generateRegistrationOptions({
-      rpName:'SyncStage',rpID:this.rpID,userID:Buffer.from(user.id,'hex'),userName:user.handle,
-      userDisplayName:user.handle,timeout:90000,excludeCredentials:ids,attestationType:'none',
-      authenticatorSelection:{residentKey:'required',userVerification:'required'},
-    });
+    // Reserve capacity before generation yields. No handle leaves this method until ready.
     const verifier=secret(),id=hash(verifier);
-    this.flows.set(id,{options,owner:user?.id,sid:user?.sid,expires:Date.now()+lifetime,set,target:target?String(target.id):undefined});
-    return {id,verifier};
+    this.flows.set(id,{options,owner:user?.id,sid:user?.sid,ip:isLogin?ip:undefined,isLogin,
+      expires:now+lifetime,set,target:target?String(target.id):undefined});
+    try{
+      const ids=keys.map(k=>({id:String(k.cid)}));
+      if(!add||keys.length)options.get=await generateAuthenticationOptions({
+        rpID:this.rpID,userVerification:'required',timeout:90000,allowCredentials:ids.length?ids:undefined,
+      });
+      if(user&&add)options.create=await generateRegistrationOptions({
+        rpName:'SyncStage',rpID:this.rpID,userID:Buffer.from(user.id,'hex'),userName:user.handle,
+        userDisplayName:user.handle,timeout:90000,excludeCredentials:ids,attestationType:'none',
+        authenticatorSelection:{residentKey:'required',userVerification:'required'},
+      });
+      check(this.flows.has(id),expired,410);
+      return {id,verifier};
+    }catch(error){
+      this.flows.delete(id);
+      throw error;
+    }
   }
   routes(app:FastifyInstance){
     app.get('/passkey',async(_,reply)=>{

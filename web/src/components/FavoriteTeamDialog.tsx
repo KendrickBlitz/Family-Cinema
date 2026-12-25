@@ -1,75 +1,117 @@
-import { useEffect, useRef, useState } from 'react';
-import { Check, Search, X } from 'lucide-react';
-import { favoriteTeams, type FavoriteTeam } from '../utils/favoriteTeams';
+import {useLayoutEffect,useRef,useState,type CSSProperties} from 'react';
+import {Check,Search,Shirt,X} from 'lucide-react';
+import type {FanAvatar} from '../types';
+import {applyFavoriteTeam,searchTeams,teamGames,teamLabel,type FavoriteTeam,type TeamGame} from '../utils/favoriteTeams';
+import {AvatarPreview} from './AvatarPreview';
+import './FavoriteTeamDialog.css';
 
-const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
-const teamChoices = [...favoriteTeams].sort((a, b) => byName.compare(a.name, b.name));
+const games=['val','lol','cs2'] as const;
+const byName=new Intl.Collator('en',{numeric:true,sensitivity:'base'});
 
-export function FavoriteTeamDialog({ selected, fromLobby, onSelect, onClose }: {
-  selected?: FavoriteTeam;
-  fromLobby: boolean;
-  onSelect: (team?: FavoriteTeam) => void;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [query, setQuery] = useState('');
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
+type Props={
+  selected?:FavoriteTeam;
+  avatar:FanAvatar;
+  identity:string;
+  seat?:number;
+  printName?:string;
+  motion:boolean;
+  fromLobby:boolean;
+  onSelect:(team?:FavoriteTeam)=>void;
+  onClose:()=>void;
+};
 
-  function dismiss() {
+export function FavoriteTeamDialog({selected,avatar,identity,seat,printName,motion,fromLobby,onSelect,onClose}:Props){
+  const dialog=useRef<HTMLDialogElement>(null);
+  const list=useRef<HTMLDivElement>(null);
+  const [query,setQuery]=useState('');
+  const [game,setGame]=useState<TeamGame|'all'>('all');
+  const [draft,setDraft]=useState(selected);
+  const changed=draft?.id!==selected?.id;
+  const teams=searchTeams(query,game);
+  useLayoutEffect(()=>{
+    const element=dialog.current!;
+    element.showModal();
+    return ()=>element.close();
+  },[]);
+  useLayoutEffect(()=>{
+    const panel=list.current!;
+    panel.scrollTop=0;
+    if(!query)panel.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:'nearest'});
+  },[game,query]);
+
+  function dismiss(){
     dialog.current?.close();
     onClose();
   }
-
-  function choose(team?: FavoriteTeam) {
+  function apply(){
+    if(!changed)return dismiss();
     dialog.current?.close();
-    onSelect(team);
+    onSelect(draft);
   }
+  function reset(){setQuery('');setGame('all')}
 
-  const filter = query.trim().toLowerCase();
-  const teams = teamChoices.filter(team => team.name.toLowerCase().includes(filter) || team.id.includes(filter));
-  return (
-    <dialog ref={dialog} aria-labelledby="favorite-team-title" onCancel={event => { event.preventDefault(); dismiss(); }}
-      onKeyDown={event => {
-        if (event.key !== 'Escape' || event.defaultPrevented) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.target instanceof HTMLInputElement && query) setQuery('');
-        else dismiss();
-      }}
-      className={`m-auto w-[min(44rem,calc(100vw-2rem))] max-h-[calc(100vh-2rem)] rounded-2xl border border-zinc-700 bg-zinc-950 p-4 text-zinc-100 shadow-2xl backdrop:bg-black/70 sm:p-5 ${fromLobby ? 'favorite-team-dialog--lobby' : ''}`}>
-      <header className="mb-3 flex items-start justify-between gap-3">
-        <div>
-          <h2 id="favorite-team-title" className="text-lg font-semibold">选择主队</h2>
-          <p className="mt-1 text-xs text-zinc-400">队服、帽徽和应援棒会随主队一起更换</p>
+  return <dialog ref={dialog} aria-labelledby="favorite-team-title" data-motion={motion}
+    className={'md-window md-team'+(fromLobby?' favorite-team-dialog--lobby':'')}
+    style={{'--kit-light':draft?.accentColor??avatar.glowstickColor} as CSSProperties}
+    onCancel={event=>{event.preventDefault();dismiss()}}
+    onKeyDown={event=>{
+      if(event.key!=='Escape'||event.defaultPrevented||event.nativeEvent.isComposing)return;
+      event.preventDefault();event.stopPropagation();
+      if(query)setQuery('');
+      else dismiss();
+    }}>
+    <header className="ft-header">
+      <h2 id="favorite-team-title">选择主队</h2>
+      <button type="button" aria-label="关闭主队选择" onClick={dismiss}><X size={17}/></button>
+    </header>
+    <div className="ft-main">
+      <div className="ft-browser">
+        <div className="ft-games" role="group" aria-label="游戏项目">
+          <button type="button" aria-pressed={game==='all'} onClick={()=>setGame('all')}>全部</button>
+          {games.map(id=><button type="button" key={id} aria-pressed={game===id}
+            onClick={()=>setGame(id)}>{teamGames[id]}</button>)}
         </div>
-        <button type="button" aria-label="关闭主队选择" onClick={dismiss}
-          className="rounded-lg p-2 text-zinc-400 hover:bg-zinc-800 hover:text-white"><X className="h-4 w-4" /></button>
-      </header>
-      <label className="mb-3 flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-zinc-400">
-        <Search className="h-4 w-4" />
-        <input type="search" aria-label="搜索战队" placeholder="搜索战队" value={query} onChange={event => setQuery(event.target.value)}
-          className="w-full bg-transparent py-2 text-sm text-zinc-100 outline-none" />
-      </label>
-      <div className="grid max-h-[55vh] grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3">
-        {teams.map(team => (
-          <button key={team.id} type="button" onClick={() => choose(team)} aria-pressed={selected?.id === team.id}
-            className="flex min-h-14 min-w-0 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-left hover:border-zinc-600 aria-pressed:border-sky-500 aria-pressed:bg-sky-950/40">
-            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-zinc-800 p-1.5">
-              <img src={team.logoUrl} alt="" width={24} height={24} className="object-contain" />
-            </span>
-            <span className="min-w-0 flex-1 break-words text-xs font-semibold">{team.name}</span>
-            {selected?.id === team.id && <Check className="h-4 w-4 shrink-0 text-sky-400" />}
-          </button>
-        ))}
+        <div className="ft-search">
+          <Search size={15}/>
+          <input type="search" aria-label="搜索战队" placeholder="搜索队名、简称或中文名" value={query}
+            onChange={event=>setQuery(event.target.value)}/>
+          {query&&<button type="button" aria-label="清空搜索" onClick={()=>setQuery('')}><X size={14}/></button>}
+        </div>
+        <div className="ft-list" ref={list}>
+          {games.map(id=>{
+            const entries=teams.filter(team=>team.game===id).sort((a,b)=>byName.compare(a.name,b.name));
+            if(!entries.length)return null;
+            return <section key={id} aria-label={teamGames[id]}>
+              <h3>{teamGames[id]} <span>{entries.length}</span></h3>
+              <div className="ft-grid">
+                {entries.map(team=><button type="button" className="ft-team" key={team.id}
+                  aria-label={teamLabel(team)} aria-pressed={team.id===draft?.id}
+                  style={{'--club':team.accentColor} as CSSProperties} onClick={()=>setDraft(team)}>
+                  <img src={team.logoUrl} width={36} height={36} alt=""/>
+                  <span>{team.name}</span>
+                  {team.id===draft?.id&&<Check size={15}/>}
+                </button>)}
+              </div>
+            </section>;
+          })}
+          {!teams.length&&<div className="ft-empty" role="status">没有找到匹配的战队
+            <button type="button" onClick={reset}>显示全部战队</button></div>}
+        </div>
       </div>
-      {teams.length === 0 && <p className="py-3 text-sm text-zinc-400">没有找到匹配的战队</p>}
-      <button type="button" onClick={() => choose()} className="mt-3 rounded-lg px-2 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white">
-        不设置主队，使用自定义配色
-      </button>
-    </dialog>
-  );
+      <div className="ft-fitting">
+        <AvatarPreview kitView portrait avatar={applyFavoriteTeam(avatar,draft)} identity={identity}
+          seat={seat} printName={printName}/>
+        <div className="ft-name" aria-live="polite">
+          {draft?<img src={draft.logoUrl} alt=""/>:<Shirt size={26}/>}
+          <div><strong>{draft?.name??'自定义配色'}</strong>
+            <small>{draft?teamGames[draft.game]:'个人造型'} · {changed?'试穿中':draft?'当前主队':'当前造型'}</small>
+          </div>
+        </div>
+      </div>
+    </div>
+    <footer className="ft-actions">
+      <button type="button" disabled={!draft} onClick={()=>setDraft(undefined)}>恢复自定义配色</button>
+      <button type="button" className="ft-apply" onClick={apply}>{changed?(draft?'设为主队':'取消主队'):'完成'}</button>
+    </footer>
+  </dialog>;
 }

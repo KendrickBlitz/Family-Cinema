@@ -126,7 +126,7 @@ flowchart TB
 
 | 原 Electron API | WebView2 原生实现通道 | 关键细节 |
 |---|---|---|
-| `isDesktop` / `windowsDisplayCapture` | 常量 `true` / `true` | 与 [ObsScreenShareModal.tsx](../web/src/components/ObsScreenShareModal.tsx) 游戏显示器切换 UI 联动 |
+| `isDesktop` / `windowsDisplayCapture` | 常量 `true` / `true` | 与 [ScreenSharePanel.tsx](../web/src/components/ScreenSharePanel.tsx) 游戏显示器切换 UI 联动 |
 | `setRefererRule({ url, referer })` | 同步/优先 `postMessage` + 同步 XHR 到 `127.0.0.1:17321/__internal/referer`（带启动随机 Token） | 保持原 `ipcRenderer.sendSync` 的**同步生效**语义，确保紧随其后的 `<video>.src = url` 不会竞态漏掉 Referer |
 | `listCaptureSources()` | JSON-RPC (`postMessage`) → Rust `capture::enumerate` | 返回显示器 + 窗口列表、320×180 JPEG/PNG 缩略图 DataURL、应用图标 DataURL；`id` 格式保持 `screen:<HMONITOR>:0` / `window:<HWND>:0` |
 | `prepareCapture({ sourceId, audioMode })` | JSON-RPC → Rust 缓存采集配置 | 返回 `{ ok: true, wasapiAvailable: true }`（因 WASAPI 已内置主 exe，永远可用） |

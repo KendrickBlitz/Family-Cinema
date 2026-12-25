@@ -8,7 +8,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 // Run from the repository root. SRE_APP can point to any trusted local preview.
 const root=path.resolve(process.env.AVATAR_OUTPUT||'data/friends51');
 const base=path.resolve(process.env.SRE_APP||'data/friends51/SyncStage3D');
-const allowed=['casual','side','back','three','cheer','front','kits','faces','hats','uniform','reverse','blackgold','motion','near','row','audience','seat','night'];
+const allowed=['casual','side','back','three','cheer','front','kits','divisions','faces','hats','uniform','reverse','blackgold','blg','val-shirts','val-backs','lol-shirts','lol-backs','cs2-shirts','cs2-backs','marks','prestige','tyloo','clubs','clubbacks','motion','near','row','audience','seat','night'];
 const args=process.argv.slice(2);
 const shots=args.length?args:allowed;
 if(shots.some(s=>!allowed.includes(s)))throw Error('Unknown view');
@@ -68,7 +68,9 @@ try{
   await js(null,'Emulation.setDeviceMetricsOverride',{width:2000,height:1100,deviceScaleFactor:1,mobile:false});
   await sleep(500);
   const shot=async name=>{
-    const img=await js(null,'Page.captureScreenshot',{format:'png'});
+    const img=name==='marks'||name==='divisions'||name.includes('-')
+      ?{data:await js("document.querySelector('#root canvas').toDataURL().split(',')[1]")}
+      :await js(null,'Page.captureScreenshot',{format:'png'});
     fs.writeFileSync(root+'/'+name+'.png',Buffer.from(img.data,'base64'));
     const issues=await js('window.issues');
     if(issues.length)throw Error(issues.join(' '));

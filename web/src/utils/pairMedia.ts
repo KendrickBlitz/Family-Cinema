@@ -671,6 +671,32 @@ type Callbacks={
   video:(packet:Uint8Array<ArrayBuffer>,peer:Endpoint)=>void;
 };
 
+// Compare like-for-like counters only. A new SSRC, a reset, a missing
+// sample or an idle screen is not evidence of sustained decoder failure.
+export class DecodeStall {
+  private previous=new Map<string,{received:number;decoded:number;dropped:number}>();
+  private since?:number;
+  private lastSample=0;
+  sample(stats:RTCStatsReport,now:number){
+    const next:typeof this.previous=new Map();
+    let incoming=false,progress=false;
+    stats.forEach(r=>{
+      if(r.type!=='inbound-rtp'||!Number.isFinite(r.framesDecoded))return;
+      const id=String(r.ssrc??r.id);
+      const old=this.previous.get(id);
+      const received=r.framesReceived??0,decoded=r.framesDecoded,dropped=r.framesDropped??0;
+      next.set(id,{received,decoded,dropped});
+      if(!old||decoded!==old.decoded||received<old.received||dropped<old.dropped)progress=true;
+      else if(received>old.received||dropped>old.dropped)incoming=true;
+    });
+    this.previous=next;
+    if(!incoming||progress||now-this.lastSample>2500)this.since=undefined;
+    else this.since??=now;
+    this.lastSample=now;
+    return this.since!==undefined && now-this.since>=6500;
+  }
+}
+
 class PeerLink {
   private room: Room;
   private key: string;
@@ -691,10 +717,7 @@ class PeerLink {
   private disposed = false;
   private offered = false;
   private ticks = 0;
-  private lastAudio = 0;
-  private lastPackets = 0;
-  private lastVideo = 0;
-  private lastDecoded = 0;
+  private decodeStall = new DecodeStall();
   private receivedHello = false;
   private enabled=false;
   repair=false;
@@ -1083,8 +1106,7 @@ class PeerLink {
     for (let i=0;i<3;i++) {
       if (!((this.mounted ^ mask) & (1<<i))) continue;
       this.out.receive(id,sources[i],mask & (1<<i) ? this.slots[i].receiver.track : null);
-      if (i===0) { this.lastPackets=0; this.lastAudio=performance.now(); }
-      if (i===1) { this.lastDecoded=0; this.lastVideo=performance.now(); }
+      if (i===1) this.decodeStall = new DecodeStall();
     }
     this.mounted = mask;
   }
@@ -1110,31 +1132,15 @@ class PeerLink {
       performance.now()-s.timestamp<550 && (s.audioLevel || 0)>0.01);
     this.talking=Boolean(talking);
     this.callbacks.speaking();
-    // Check packet progress rather than volume: silence and push-to-talk are valid.
-    if ((this.mounted & 1) && this.ticks%4===1) {
-      void mic.receiver.getStats().then(stats=>{
-        if (this.slots[0]!==mic || !(this.mounted & 1)) return;
-        stats.forEach(r=>{
-          if (r.type==='inbound-rtp' && r.packetsReceived>this.lastPackets) {
-            this.lastPackets=r.packetsReceived;
-            this.lastAudio=performance.now();
-          }
-        });
-        if (performance.now()-this.lastAudio>7000) this.fallback();
-      }).catch(()=>{});
-    }
-    // Detect the case where ICE is still up but the video decoder never starts.
+    // Audio DTX/mute legitimately pauses RTP packets; rely on control heartbeat and ICE connection state.
+    if (this.pc?.connectionState==='failed') return this.fallback();
+    // Detect the case where ICE is still up and frames arrive (or drop) without decoding.
+    // Static screen content pauses both framesReceived and framesDecoded and must not tear down P2P.
     if ((this.mounted & 2) && !(this.ticks%2)) {
-      const video = this.slots[1];
+      const video = this.slots[1], watch = this.decodeStall;
       void video.receiver.getStats().then(stats=>{
-        if (this.slots[1]!==video || !(this.mounted & 2)) return;
-        stats.forEach(r=>{
-          if (r.type==='inbound-rtp' && r.framesDecoded>this.lastDecoded) {
-            this.lastDecoded=r.framesDecoded;
-            this.lastVideo=performance.now();
-          }
-        });
-        if (performance.now()-this.lastVideo>6500) this.fallback();
+        if (this.slots[1]!==video || !(this.mounted & 2) || watch!==this.decodeStall) return;
+        if(watch.sample(stats,performance.now()))this.fallback();
       }).catch(()=>{});
     }
   };

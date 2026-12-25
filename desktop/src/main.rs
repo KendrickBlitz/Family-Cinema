@@ -9,6 +9,7 @@ mod webview {
     pub(crate) mod bridge;
     mod controller;
     pub mod host;
+    mod seat_mouse;
     mod login;
     mod vsr;
     mod texture;
@@ -24,7 +25,9 @@ mod updater;
 mod sys {
     pub mod config;
     pub mod cookies;
+    pub mod recovery;
     pub mod device_access;
+    pub mod chat;
     mod passkey;
     pub mod invites;
     pub mod dialogs;

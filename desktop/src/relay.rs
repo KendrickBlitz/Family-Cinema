@@ -580,7 +580,7 @@ async fn relay(
             .and_then(Url::host_str)
             .and_then(Platform::detect)
             .is_some();
-    if platform_media {
+    if platform_media || (has_credentials && referer.is_some()) {
         out.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
         out.insert(
             ACCESS_CONTROL_ALLOW_ORIGIN,

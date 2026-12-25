@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import type { Socket } from 'socket.io-client';
 import type { RoomStateSnapshot } from '../types';
 import type { MemberPaths } from '../utils/pairMedia';
@@ -33,22 +34,25 @@ function Popover({title,label,children}:{title:string;label:ReactNode;children:R
     if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setOpen(false)
   }}>
     <button type="button" onClick={()=>setOpen(!open)} aria-expanded={open} aria-label={title} title={title}>{label}</button>
-    {open && <div className="rp-pop" role="group" aria-label={title} onClick={e=>{
+    {open && <div className="rp-pop sc-glass" role="group" aria-label={title} onClick={e=>{
       if((e.target as Element).closest('button'))setOpen(false)
     }}>{children}</div>}
   </div>;
 }
 
-export function InviteMenu({room,share,notify}:{room:string;share:()=>void;notify:(text:string)=>void}){
+export function InviteMenu({room,share,notify,choose,inbox,count=0,messages,unread=0}:{room?:string;share:()=>void;notify:(text:string)=>void;choose?:()=>void;inbox?:()=>void;count?:number;messages?:()=>void;unread?:number}){
   const copy=async(value:string,message:string)=>{
     try{await navigator.clipboard.writeText(value);notify(message)}catch{notify('复制失败，请检查剪贴板权限')}
   };
-  return <Popover title="邀请好友" label={<>房间 {room.slice(0,3)} {room.slice(3)} <ChevronDown/></>}>
+  return <Popover title={'邀请好友'+(count?'，收到 '+count+' 条通知':'')+(unread?'，未读消息 '+unread:'')} label={<>{room?'房间 '+room.slice(0,3)+' '+room.slice(3):'邀请好友'} {count+unread>0&&<b className="fc-badge">{count+unread}</b>}<ChevronDown/></>}>
     <strong>邀请好友</strong>
-    <button type="button" onClick={()=>void copy(room,'已复制六位房间号')}><Copy/>复制房间号 <b>{room}</b></button>
-    <button type="button" onClick={()=>void copy('syncstage://join/'+room,'已复制桌面邀请，好友需启用桌面邀请打开方式')}><MonitorUp/>复制桌面邀请</button>
-    <button type="button" onClick={share}><Link2/>复制完整链接 <small>兼容旧版</small></button>
-    <p>房间号和桌面邀请需房主批准。完整链接含暗语，请仅私发给好友。</p>
+    {choose&&<button type="button" onClick={choose}>从好友列表邀请</button>}
+    {inbox&&<button type="button" onClick={inbox}>通知与观影邀请 {count>0&&<b>{count}</b>}</button>}
+    {messages&&<button type="button" onClick={messages}>好友消息 <b>{unread||''}</b></button>}
+    {room&&<><button type="button" onClick={()=>void copy(room,'已复制六位房间号')}><Copy/>复制房间号 <b>{room}</b></button>
+    <button type="button" onClick={()=>void copy('syncstage://join/'+room,'已复制桌面邀请，好友需启用桌面邀请打开方式')}><MonitorUp/>复制桌面邀请</button></>}
+    <button type="button" onClick={share}><Link2/>复制邀请链接 {room&&<small>不含密钥</small>}</button>
+    <p>{room?'需房主批准。旧版好友可输入六位房间号。':'邀请链接可能包含房间暗语，请仅私发给好友。'}</p>
   </Popover>
 }
 
@@ -60,11 +64,12 @@ export function KnockHint({value}:{value:string}){
 
 export type Sample=(probe?:number,exit?:ExitChoice)=>Promise<RoomNetwork>;
 type NetworkBadgeProps={
+  detailTarget:HTMLDivElement|null;
   sample:Sample;path:MediaPath;relay:string;connected:boolean;screen:boolean;more:()=>void;assisting:boolean;
   room:RoomStateSnapshot|null;smart:boolean;url:string;direct:boolean;socket:Socket|null;
   self:string;paths:MemberPaths;publishing:boolean;
 };
-export function NetworkBadge({sample,path,relay,connected,screen,more,assisting,room,smart,url,direct,socket,
+export function NetworkBadge({detailTarget,sample,path,relay,connected,screen,more,assisting,room,smart,url,direct,socket,
   self,paths,publishing}:NetworkBadgeProps){
   const [stats,set]=useState<RoomNetwork>({});
   const [exit,setExit]=useState('auto');
@@ -112,9 +117,15 @@ export function NetworkBadge({sample,path,relay,connected,screen,more,assisting,
   const parts=[server?.family,server?.protocol].filter(Boolean).join(' · ');
   const stream=room?.screenSharerIdentity;
   const via=v?.via && v.from===stream ? nickname(v.via):undefined;
-  return <Popover title="连接状态" label={<span className="rp-latency" data-quality={!connected?'idle':poor?'weak':'good'}>
-    <Signal/><span data-route-summary>{summary}</span>{rtt!==undefined&&<em>{rttLabel(rtt)}</em>}</span>}>
-    <div className="rp-routes">
+  return <>
+    <div className="rp-shortcut">
+      <button type="button" title="连接状态" aria-label="连接状态" aria-expanded={!!detailTarget}
+        aria-controls="room-side-panel" onClick={more}>
+        <span className="rp-latency" data-quality={!connected?'idle':poor?'weak':'good'}>
+    <Signal/><span data-route-summary>{summary}</span>{rtt!==undefined&&<em>{rttLabel(rtt)}</em>}</span>
+      </button>
+    </div>
+    {detailTarget&&createPortal(<div className="rp-routes">
       <strong>连接路径<small>{mode} · {smart?'自建节点协调':'房间服务'}</small></strong>
       <div className="rp-net-grid">
         <div>往返延迟<b>{rttLabel(rtt)}</b></div><div>接收丢包 · RTP<b>{value(stats.loss,'%',1)}</b></div>
@@ -176,7 +187,6 @@ export function NetworkBadge({sample,path,relay,connected,screen,more,assisting,
         </>}
         <p>节点短测含往返延迟，仅供参考。内网可能包含虚拟网卡。地址隐藏时不推测网络类型。</p>
       </details>}
-      <button type="button" onClick={more}>查看详细诊断</button>
-    </div>
-  </Popover>
+    </div>,detailTarget)}
+  </>
 }

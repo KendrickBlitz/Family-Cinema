@@ -2,8 +2,31 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PerspectiveCamera, Vector3 } from 'three';
 import { getSeatPosition3D } from '../src/types.ts';
-import { cinemaDistances, cinemaHeights, frameCinema, frameSeat, seatEye } from '../src/utils/cinemaView.ts';
+import { cinemaDistances, cinemaHeights, frameCinema, frameSeat, seatEye, seatedLensShift } from '../src/utils/cinemaView.ts';
 import { screenFrame, frameRatio, broadcastHeight } from '../src/utils/screenTransport.ts';
+
+import {settleCamera} from '../src/utils/environmentCache.ts';
+
+test('level pans retain the same horizon through 360 degrees and stop with the hand',()=>{
+  for(let id=1;id<=21;id++){
+    const [x,y,z]=getSeatPosition3D(id);
+    const eye=new Vector3(x,y+seatEye.height,z+seatEye.depth);
+    const {fov,shift}=frameSeat(eye.x,eye.y,eye.z,16/9,screenFrame);
+    const camera=new PerspectiveCamera(fov,16/9,.1,100);
+    camera.position.copy(eye);
+    for(let angle=-180;angle<=180;angle+=15){
+      camera.rotation.y=angle*Math.PI/180;
+      settleCamera(camera,eye,camera.quaternion.clone(),fov,1/144,1080,seatedLensShift(shift,0),true);
+      camera.updateMatrixWorld();
+      const level=new Vector3(0,0,-4).applyQuaternion(camera.quaternion).add(eye).project(camera);
+      assert.ok(Math.abs(level.y+2*shift)<1e-8);
+    }
+    const down=seatedLensShift(shift,-.9);
+    assert.equal(Math.abs(down),0);
+    settleCamera(camera,eye,camera.quaternion.clone(),fov,1/144,1080,down,true);
+    assert.ok(!camera.view?.enabled);
+  }
+});
 
 test('all seats keep the taller aperture in frame, including the nearest top corner',()=>{
   assert.ok(Math.abs(frameRatio-1.6)<1e-8);

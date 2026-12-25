@@ -4,9 +4,11 @@ import { publishMedia, unpublishMedia } from '../utils/pairMedia';
 import type { DenoiseMode } from '../types';
 import { createVoiceInput, readVoiceSettings, type VoiceSettings } from '../utils/voiceInput';
 
+import { gateThreshold, updateVoicePreferences } from '../utils/micTuning';
+
 type Graph = Awaited<ReturnType<typeof createVoiceInput>>;
 
-export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: boolean) {
+export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: boolean, canPublish:(room:Room)=>boolean) {
   const [settings, setSettings] = useState(readVoiceSettings);
   const denoiseMode = settings.denoise;
   const [manual, setManual] = useState(false);
@@ -16,6 +18,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
   const [micEnabled, setMicEnabled] = useState(false);
   const [level, setLevel] = useState(-90);
   const [detectorLevel, setDetectorLevel] = useState(-90);
+  const [meter,setMeter]=useState({peak:-90,reduction:0,threshold:-53});
   const [denoiseLevels, setDenoiseLevels] = useState<{ before: number; after: number } | null>(null);
   const [status, setStatus] = useState('');
   const [captureFailed, setCaptureFailed] = useState(false);
@@ -29,6 +32,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
   const manualRef = useRef(false);
   const voiceActive = useRef(false);
   const floor = useRef(-65);
+  const disconnectedDevice=useRef<string>();
   const lastVoice = useRef(-Infinity);
 
   const silence = useCallback(() => {
@@ -39,20 +43,28 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
   }, []);
 
   const setPtt = useCallback((down: boolean) => {
+    if (down && (!connectedRef.current || !roomRef.current || !canPublish(roomRef.current))) return;
     if (heldRef.current === down) return;
     heldRef.current = down;
     setHeld(down);
     if (!down) silence();
-  }, [silence]);
+  }, [silence,roomRef,canPublish]);
 
   const setMicActive = useCallback((enable: boolean) => {
+    if (enable && (!connectedRef.current || !roomRef.current || !canPublish(roomRef.current))) return;
     if (enable) setCaptureFailed(false);
-    else silence();
+    else { setPtt(false); silence(); }
     manualRef.current = enable;
     setManual(enable);
-  }, [silence]);
+  }, [silence,setPtt,roomRef,canPublish]);
 
+  const localTest=useRef(false);
   const stopTest = useCallback(() => {
+    if(localTest.current){
+      graphRef.current?.endTest();
+      lastVoice.current=-Infinity;
+      localTest.current=false;
+    }
     setTesting(false);
     setPtt(false);
   }, [setPtt]);
@@ -84,7 +96,9 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
     const abort = new AbortController();
     let current: Graph | undefined;
     setStatus('正在准备麦克风…');
-    const ended = () => {
+    const ended = (unplugged=true) => {
+      if(abort.signal.aborted)return;
+      disconnectedDevice.current=unplugged?settings.input:undefined;
       silence();
       setPtt(false);
       setMicActive(false);
@@ -99,8 +113,11 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
       setProcessorFallback(true);
     };
     const requestedMode = processorFallback && denoiseMode === 'rnnoise' ? 'browser' : denoiseMode;
-    void createVoiceInput(settings.input, requestedMode, ended, onProcessorFailure, abort.signal).then(value => {
+    void createVoiceInput(settings.input, requestedMode, () => ended(), onProcessorFailure, abort.signal, settings.autoGain).then(value => {
       if (abort.signal.aborted) return;
+      disconnectedDevice.current=undefined;
+      floor.current=-65;
+      lastVoice.current=-Infinity;
       current = value;
       graphRef.current = value;
       setGraph(value);
@@ -109,30 +126,47 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
           : value.mode === 'browser' ? '标准降噪就绪' : '原声模式就绪');
     }).catch(error => {
       if (abort.signal.aborted) return;
-      ended();
+      ended(false);
       setStatus(`麦克风不可用：${error instanceof Error ? error.message : String(error)}`);
     });
     return () => {
+      silence();
       current?.setSending(false);
       if (graphRef.current === current) graphRef.current = undefined;
       abort.abort();
       setGraph(undefined);
       setLevel(-90);
       setDetectorLevel(-90);
+      setMeter({peak:-90,reduction:0,threshold:-53});
     };
-  }, [needsCapture, settings.input, denoiseMode, processorFallback, setMicActive, setPtt, silence, stopTest]);
+  }, [needsCapture, settings.input, settings.autoGain, denoiseMode, processorFallback, setMicActive, setPtt, silence, stopTest]);
 
   useEffect(() => {
-    if (!graph || !connected) return;
+    if(!captureFailed||disconnectedDevice.current!==settings.input||!navigator.mediaDevices)return;
+    let cancelled=false;
+    const check=async()=>{
+      const list=await navigator.mediaDevices.enumerateDevices().catch(()=>[]);
+      if(cancelled||!list.some(d=>d.kind==='audioinput'&&d.deviceId===(settings.input||'default')))return;
+      // Restore availability, never re-arm an open microphone after hot unplug.
+      setCaptureFailed(false);
+      setStatus('麦克风已恢复，请重新开麦或按键发话');
+    };
+    navigator.mediaDevices.addEventListener('devicechange',check);
+    void check();
+    return ()=>{cancelled=true;navigator.mediaDevices.removeEventListener('devicechange',check)};
+  },[captureFailed,settings.input]);
+
+  useEffect(() => {
+    if (!graph || !connected || testing || deafened) return;
     const room = roomRef.current;
     if (!room) return;
     let cancelled = false;
     let didPublish = false;
     publishQueue.current = publishQueue.current.then(async () => {
-      if (cancelled || graph.track.readyState !== 'live') return;
+      if (cancelled || !canPublish(room) || graph.track.readyState !== 'live') return;
       await publishMedia(room, graph.track, { source: Track.Source.Microphone, dtx: true });
       didPublish = true;
-      if (!cancelled && roomRef.current === room) setPublished(graph);
+      if (!cancelled && canPublish(room)) setPublished(graph);
     }).catch(error => {
       if (!cancelled) setStatus(`麦克风发布失败：${error instanceof Error ? error.message : String(error)}`);
     });
@@ -144,7 +178,7 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
         if (didPublish) await unpublishMedia(room, graph.track, false);
       }).catch(() => {});
     };
-  }, [connected, graph, roomRef]);
+  }, [connected, graph, roomRef, canPublish, testing, deafened]);
 
   useLayoutEffect(() => {
     if (!graph) return;
@@ -159,19 +193,23 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
     const update = () => {
       const now = performance.now();
       if (settings.mode === 'activity' || testing) {
-        const input = graph.inputLevel();
-        const threshold = settings.sensitivity ?? Math.min(-25, Math.max(-56, floor.current + 12));
+        const reading=testing&&meterTick++%4===0?graph.readInput():undefined;
+        const input=reading?.rms??graph.inputLevel();
+        const threshold = gateThreshold(floor.current,settings.sensitivity);
         if (input < threshold || input < floor.current) {
           floor.current += (Math.max(input, -80) - floor.current) * 0.025;
         }
         if (input >= threshold - (voiceActive.current ? 4 : 0)) lastVoice.current = now;
-        if (testing && meterTick++ % 4 === 0) {
+        if (reading) {
           setLevel(graph.outputLevel());
           setDetectorLevel(input);
+          setMeter({threshold,peak:reading.peak,reduction:graph.reduction()});
           if (denoiseMeter) setDenoiseLevels(denoiseMeter.read());
         }
       }
-      const allow = connectedRef.current && published === graph && !testing && !deafened;
+      const allow = connectedRef.current && !!roomRef.current && canPublish(roomRef.current) &&
+        graphRef.current===graph && published === graph &&
+        !testing && !localTest.current && !deafened && settings.gain>0;
       const active = settings.mode === 'ptt' ? heldRef.current :
         settings.mode === 'activity' ? manualRef.current && now - lastVoice.current < 220 :
           manualRef.current || heldRef.current;
@@ -193,17 +231,18 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
         }
       };
     }
-  }, [connected, deafened, graph, held, manual, published, settings.mode, settings.sensitivity, testing]);
+  }, [connected, deafened, graph, held, manual, published, settings.mode, settings.sensitivity, settings.gain, testing, canPublish,roomRef]);
 
   const updateSettings = useCallback((patch: Partial<VoiceSettings>) => {
-    if (patch.input !== undefined || patch.denoise !== undefined || patch.mode !== undefined || patch.key !== undefined) {
+    const recapture=patch.input!==undefined||patch.denoise!==undefined||patch.autoGain!==undefined;
+    if (recapture || patch.mode !== undefined || patch.key !== undefined || patch.gain===0) {
       silence();
       setPtt(false);
     }
     if (patch.mode !== undefined) setMicActive(false);
-    if (patch.input !== undefined || patch.denoise !== undefined || patch.mode !== undefined) setCaptureFailed(false);
-    if (patch.input !== undefined || patch.denoise !== undefined) setProcessorFallback(false);
-    setSettings(prev => ({ ...prev, ...patch }));
+    if (recapture || patch.mode !== undefined) setCaptureFailed(false);
+    if (recapture) setProcessorFallback(false);
+    setSettings(prev => updateVoicePreferences(prev,patch));
   }, [setMicActive, setPtt, silence]);
 
   const switchDenoiseMode = (denoise: DenoiseMode) => updateSettings({ denoise });
@@ -224,13 +263,14 @@ export function useVoiceInput(roomRef: React.RefObject<Room | null>, connected: 
     setPtt(false);
     setCaptureFailed(false);
     setProcessorFallback(false);
+    localTest.current=true;
     setTesting(true);
   };
 
   return {
-    settings, updateSettings, denoiseMode, switchDenoiseMode, status, level, detectorLevel, denoiseLevels, testing, graph,
+    settings, updateSettings, denoiseMode, switchDenoiseMode, status, level, detectorLevel, meter, denoiseLevels, testing, graph,
     micEnabled, manual, held, deafened, captureFailed, reset, suspend, silence, setPtt, setMicActive,
-    toggleMic: () => setMicActive(!manualRef.current), toggleDeafen, startTest, stopTest,
+    toggleMic: () => setMicActive(!manualRef.current && !heldRef.current), toggleDeafen, startTest, stopTest,
     retry: () => setCaptureFailed(false),
   };
 }

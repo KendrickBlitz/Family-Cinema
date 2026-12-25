@@ -97,12 +97,13 @@ fn invite_text(raw: &str) -> Option<String> {
     if parse(raw).is_some() {
         return Some(raw.to_owned());
     }
-    let (room, secret) = raw
-        .strip_prefix("https://cinema.superbingbing.cn:12443/lab/?room=")?
-        .split_once("#e2ee=")?;
+    let value = raw.strip_prefix("https://cinema.superbingbing.cn:12443/lab/?room=")?;
+    let (room, secret) = value.split_once("#e2ee=").unwrap_or((value, ""));
     if room.len() != 6
+        || room.starts_with('0')
         || !room.bytes().all(|b| b.is_ascii_digit())
-        || secret.is_empty()
+        || (secret.is_empty() && value != room)
+        || secret.len() > 1536
         || !secret
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.*+%".contains(&b))
@@ -148,6 +149,11 @@ mod tests {
     use super::*;
     #[test]
     fn accepts_only_room_invites() {
+        let room = "https://cinema.superbingbing.cn:12443/lab/?room=123456";
+        assert!(invite_text(room).is_some());
+        for extra in ["#e2ee=", "#abc", "&extra=1", "?room=234567"] {
+            assert!(invite_text(&format!("{room}{extra}")).is_none());
+        }
         assert_eq!(parse("syncstage://join/123456"), Some(123456));
         for s in [
             "123456",

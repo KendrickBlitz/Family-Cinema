@@ -13,6 +13,21 @@ const ROOM_BASE: Record<PlatformKey, string> = {
   twitch: 'https://www.twitch.tv/',
 };
 
+// Native resolvers cannot always be aborted. Only the most recent draft
+// for each independent input can commit a result (or an error).
+export class SelectionRequests {
+  private sequence = {primary: 0, secondary: 0, nas: 0};
+  begin(slot: 'primary' | 'secondary' | 'nas') {
+    const id = ++this.sequence[slot];
+    return () => this.sequence[slot] === id;
+  }
+  reset() {
+    this.sequence.primary++;
+    this.sequence.secondary++;
+    this.sequence.nas++;
+  }
+}
+
 export function formatRoomInput(raw: string, platform: PlatformKey | '', desktop: boolean) {
   const input = raw.trim();
   if (!platform || !/^[A-Za-z0-9_-]+$/.test(input)) return input;
@@ -60,16 +75,24 @@ export function streamIdentity(result: ResolvedStreamResult, option: ResolvedStr
   };
 }
 
+const PLATFORM_HOSTS: Record<PlatformKey, string[]> = {
+  bilibili: ['live.bilibili.com', 'b23.tv'],
+  huya: ['www.huya.com', 'huya.com', 'm.huya.com'],
+  douyu: ['www.douyu.com', 'douyu.com', 'm.douyu.com'],
+  douyin: ['live.douyin.com', 'www.douyin.com', 'douyin.com'],
+  youtube: ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be'],
+  twitch: ['www.twitch.tv', 'twitch.tv', 'm.twitch.tv'],
+};
+
 export function platformFromRoomUrl(raw: string): PlatformKey | undefined {
   try {
     const url = new URL(raw);
-    const host = url.hostname;
-    if (['www.bilibili.com','m.bilibili.com','bilibili.com'].includes(host) &&
-        /^https?:$/.test(url.protocol) && /^\/video\/(BV[a-zA-Z0-9]+|av[0-9]+)(?:\/|$)/.test(url.pathname)) return 'bilibili';
-    return (Object.keys(ROOM_BASE) as PlatformKey[]).find((platform) =>
-      host === new URL(ROOM_BASE[platform]).hostname ||
-      (platform === 'youtube' && host === 'youtu.be') ||
-      (platform === 'bilibili' && host === 'b23.tv'));
+    if (!/^https?:$/.test(url.protocol)) return undefined;
+    const host = url.hostname.toLowerCase();
+    if (['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'].includes(host) &&
+        /^\/video\/(BV[a-zA-Z0-9]+|av[0-9]+)(?:\/|$)/.test(url.pathname)) return 'bilibili';
+    return (Object.keys(PLATFORM_HOSTS) as PlatformKey[]).find((platform) =>
+      PLATFORM_HOSTS[platform].includes(host));
   } catch {
     return undefined;
   }
@@ -81,17 +104,18 @@ export function roomFromUrl(raw: string) {
   const url = new URL(raw);
   const parts = url.pathname.split('/').filter(Boolean);
   const roomId = platformKey === 'youtube' && url.pathname === '/watch'
-    ? url.searchParams.get('v') : parts[0] === 'topic' ? parts.at(-1) : parts[0];
+    ? url.searchParams.get('v')
+    : parts[0] === 'topic' ? (url.searchParams.get('rid')?.trim() || parts.at(-1)) : parts[0];
   if (!roomId || !/^[A-Za-z0-9_-]{1,100}$/.test(roomId)) return undefined;
   if ((platformKey === 'bilibili' || platformKey === 'douyu') && !/^\d+$/.test(roomId)) return undefined;
   return { platformKey, roomId, originalUrl: raw };
 }
 
 export function streamTransport(url: string, protocol?: StreamIdentity['protocol']) {
-  const source = unwrapProxyUrl(url).url.toLowerCase();
+  const source = unwrapProxyUrl(url).url.split(/[?#]/, 1)[0].toLowerCase();
   if (protocol === 'flv' || protocol === 'hls') return protocol;
-  if (/(?:\.|%2e)flv(?:[^\w]|$)/.test(source)) return 'flv';
-  if (/(?:\.|%2e)m3u8(?:[^\w]|$)/.test(source)) return 'hls';
-  if (/\.ts(?:[?#]|$)/.test(source)) return 'ts';
+  if (/(?:\.|%2e)flv$/.test(source)) return 'flv';
+  if (/(?:\.|%2e)m3u8$/.test(source)) return 'hls';
+  if (/\.ts$/.test(source)) return 'ts';
   return 'native';
 }

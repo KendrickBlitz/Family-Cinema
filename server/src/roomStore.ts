@@ -28,12 +28,39 @@ export const TOTAL_THEATER_SEATS = 21;
 
 // The classic and coordinated rooms share one allowlist. Keep it in sync
 // with the embedded Rust server's merge_avatar in room_store.rs.
+export const detailRanges={
+  headForm:[0,3], faceCut:[0,3],
+  faceWidth:[-2,2], faceLength:[-2,2], chin:[-2,2], cheek:[-2,2],
+  eyeAspect:[-2,2], eyeTilt:[-2,2], irisSize:[-2,2], irisShade:[0,2],
+  shine:[0,3], upperLash:[0,3], lowerLash:[0,3], lid:[0,2],
+  lidOffset:[-2,2], eyeShadow:[0,3], browWidth:[-2,2], browWeight:[-2,2],
+  browTilt:[-2,2], browHeight:[-2,2], browCurve:[-2,2], nose:[0,3],
+  noseSize:[-2,2], mouthWidth:[-2,2], lipColor:[0,3], blush:[0,3],
+  eyeCut:[0,2], freckles:[0,2], beautyMark:[0,2],
+} as const;
+export const detailKeys=Object.keys(detailRanges) as (keyof typeof detailRanges)[];
 const traitRanges = {
+  ...detailRanges,
   faceShape: [0, 3], skinTone: [0, 5], hairColor: [0, 5],
   eyes: [0, 3], brows: [0, 3], mouth: [0, 3],
+  irisColor: [0, 5], beard: [0, 3], eyeSize: [-2, 2], mouthHeight: [-2, 2], glassesSize: [-2, 2],
   eyeSpacing: [-2, 2], eyeHeight: [-2, 2],
 } as const;
 const traitKeys = Object.keys(traitRanges) as (keyof typeof traitRanges)[];
+
+// Version 1: layer, fill, nib, opacity, RGB and pairs of byte coordinates.
+export function validArt(value:unknown):value is string {
+  if(typeof value!=='string'||value.length>6144||!value.startsWith('1:'))return false;
+  const strokes=value.slice(2).split('.');
+  return strokes.length<=64&&strokes.every(s=>/^[0-4][01][0-4][1-4][0-9a-f]{6}(?:[0-9a-f]{4})+$/.test(s)
+    &&(s[1]==='0'||s.length>=22));
+}
+// Packed palette + nib + one or more byte-coordinate pairs, never SVG or image data.
+export function validDoodle(value:unknown):value is string {
+  if(typeof value!=='string'||!value.length||value.length>1024)return false;
+  const strokes=value.split('.');
+  return strokes.length<=24&&strokes.every(s=>/^[0-7][0-2](?:[0-9a-f]{4})+$/.test(s));
+}
 
 export function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
@@ -48,7 +75,7 @@ export function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar 
   if (patch.accessory && ['none', 'cap', 'glasses', 'headband'].includes(patch.accessory))
     result.accessory = patch.accessory;
   const hair = patch.hairStyle;
-  if (hair !== undefined && Number.isInteger(hair) && hair >= 0 && hair <= 7) result.hairStyle = hair;
+  if (hair !== undefined && Number.isInteger(hair) && hair >= 0 && hair <= 8) result.hairStyle = hair;
   for (const key of traitKeys) {
     const value = patch[key];
     const [min, max] = traitRanges[key];
@@ -56,6 +83,10 @@ export function applyAvatar(base: FanAvatar, patch?: FanAvatarPatch): FanAvatar 
     else if (value !== undefined && Number.isInteger(value) && value >= min && value <= max)
       result[key] = value;
   }
+  if (patch.art === null) delete result.art;
+  else if (validArt(patch.art)) result.art = patch.art;
+  if (patch.doodle === null) delete result.doodle;
+  else if (validDoodle(patch.doodle)) result.doodle = patch.doodle;
   if (patch.eyewear === null) delete result.eyewear;
   else if (patch.eyewear && ['none', 'round', 'square', 'sun'].includes(patch.eyewear))
     result.eyewear = patch.eyewear;
@@ -372,7 +403,7 @@ export class TheaterRoomStore {
       if (s.userId === userId) {
         s.canScreenShare = s.role === 'host' ? true : canScreenShare;
         if (!s.canScreenShare && this.state.screenSharerIdentity === userId) {
-          this.state.sourceMode = 'direct_stream';
+          this.state.sourceMode = this.state.nasMovie ? 'nas_movie' : 'direct_stream';
           this.state.screenSharerIdentity = null;
           this.state.screenSharerName = null;
         }
@@ -485,6 +516,10 @@ export class TheaterRoomStore {
             : undefined,
         }
       : null;
+  }
+
+  replaceEncryptedEnvelope(value:string|null){
+    this.state.encryptedMediaEnvelope=value;
   }
 
   setScreenTransform(patch: Partial<ScreenTransformConfig>) {

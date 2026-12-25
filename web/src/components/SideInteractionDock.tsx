@@ -1,5 +1,8 @@
-import type { RoomNavigation } from './RoomPanels';
-import React, { useEffect, useRef, useState } from 'react';
+import { CinemaMix, type VoiceMix } from './MicControls';
+import { PanelChoice, VolumeRail, type RoomNavigation } from './RoomPanels';
+import { bindGazeHold } from '../utils/spatialAim';
+import { voiceClip } from '../utils/voiceClip';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Mic,
   MicOff,
@@ -29,6 +32,24 @@ import {
   encryptJsonPayload,
 } from '../utils/e2eeCrypto';
 
+// The sound library follows the shortcut and throw controls. Reserve
+// the rows while the first panel frame is laid out, then mount the
+// cards together so changing filters and keyboard order stay immediate.
+function SoundCards({children}:{children:React.ReactNode[]}){
+  const [ready,setReady]=useState(()=>children.length<5||
+    document.documentElement.dataset.uiMotion==='false'||matchMedia('(prefers-reduced-motion: reduce)').matches);
+  useEffect(()=>{
+    if(ready)return;
+    let frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>setReady(true));
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[ready]);
+  return <div className="grid grid-cols-2 gap-2">
+    {ready?children:children.map((_,i)=><div key={i} aria-hidden="true" className="h-20"/>)}
+  </div>;
+}
+
 interface SideInteractionDockProps {
   lab?: boolean;
   noMedia?: boolean;
@@ -46,6 +67,9 @@ interface SideInteractionDockProps {
   danmakuEnabled: boolean;
   onToggleDanmaku: (v: boolean) => void;
   voiceConnected: boolean;
+  mediaEncrypted?:boolean;
+  mediaBlocked?:boolean;
+  keyStatus?:'legacy'|'ready'|'changing'|'failed';
   voiceConnectionError: string;
   onRetryVoiceConnection: () => void;
   micEnabled: boolean;
@@ -56,6 +80,7 @@ interface SideInteractionDockProps {
   onToggleDeafen: () => void;
   onVoiceSettings: () => void;
   onToggleMic: () => void;
+  mix:VoiceMix;
   denoiseStatus: string;
   activeSpeakers: string[];
   mediaParticipants: string[];
@@ -85,6 +110,9 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   danmakuEnabled,
   onToggleDanmaku,
   voiceConnected,
+  mediaEncrypted,
+  mediaBlocked,
+  keyStatus='legacy',
   voiceConnectionError,
   onRetryVoiceConnection,
   micEnabled,
@@ -95,7 +123,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onToggleDeafen,
   onVoiceSettings,
   onToggleMic,
-  denoiseStatus,
+  mix,denoiseStatus,
   activeSpeakers,
   mediaParticipants, mediaPath, memberPaths, routeLabels, treeStatus,
   memberVolumes,
@@ -104,6 +132,9 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   onChangeSfxVolume,
 }) => {
   const activeTab = nav.page;
+  const [decision,setDecision]=useState<{id?:string}|null>(null);
+  useEffect(()=>setDecision(null),[activeTab,token,keyStatus]);
+  const updating=keyStatus==='changing'||keyStatus==='failed';
   const [chatText, setChatText] = useState('');
   const [sendAsDanmaku, setSendAsDanmaku] = useState(true);
   const [danmakuColor, setDanmakuColor] = useState('#ffffff');
@@ -141,7 +172,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     return ()=>{el.pause();el.removeAttribute('src');el.load();URL.revokeObjectURL(url)};
   },[sample]);
   useEffect(()=>{if(previewRef.current)previewRef.current.volume=sfxVolume},[sfxVolume]);
-  useEffect(()=>()=>sending.current?.abort(),[token]);
+  useEffect(()=>{
+    setUploading(false);
+    return ()=>{sending.current?.abort();sending.current=null};
+  },[token]);
   const lastNonZeroSfxRef = useRef<number>(0.35);
   if (sfxVolume > 0) lastNonZeroSfxRef.current = sfxVolume;
 
@@ -168,9 +202,16 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   };
 
   const [recordingClip, setRecordingClip] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const clipChunksRef = useRef<BlobPart[]>([]);
-  const clipTimerRef = useRef<number | null>(null);
+  const capturePointer = useRef<number>();
+  const clipButton = useRef<HTMLButtonElement>(null);
+  const clip = useRef<ReturnType<typeof voiceClip>>();
+  const chatSending = useRef(false);
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    const reset = () => { generation.current++; chatSending.current = false; };
+    socket?.on('disconnect', reset);
+    return () => { reset(); socket?.off('disconnect', reset); };
+  }, [socket, token, e2eePassphrase]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -179,29 +220,33 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     }
   }, [messages.length, activeTab]);
 
-  // 聊天与弹幕发送（开启 E2EE 时在本地加密为 AES-256-GCM 密文信封，服务器内存零明文）
+  const cancelPress = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (capturePointer.current !== e.pointerId) return;
+    capturePointer.current = undefined;
+    clip.current?.finish(false);
+  };
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = chatText.trim();
-    if (!trimmed || !socket) return;
-    setChatText('');
-
-    if (e2eePassphrase) {
-      const encryptedChatEnvelope = await encryptJsonPayload(e2eePassphrase, {
-        text: trimmed,
-        color: danmakuColor,
-      });
-      socket.emit('chat:send', {
-        text: '',
-        danmaku: sendAsDanmaku,
-        encryptedChatEnvelope,
-      });
-    } else {
-      socket.emit('chat:send', {
-        text: trimmed,
-        danmaku: sendAsDanmaku,
-        color: danmakuColor,
-      });
+    if (!trimmed || chatSending.current) return;
+    if (!socket?.connected) return showSfxNotice('err','房间连接中断，草稿已保留');
+    const session = generation.current;
+    const form = e.currentTarget;
+    chatSending.current = true;
+    try {
+      const encryptedChatEnvelope = e2eePassphrase
+        ? await encryptJsonPayload(e2eePassphrase, { text: trimmed, color: danmakuColor })
+        : undefined;
+      if (session !== generation.current || !socket.connected) return;
+      socket.emit('chat:send', e2eePassphrase
+        ? { text:'', danmaku:sendAsDanmaku, encryptedChatEnvelope }
+        : { text:trimmed, danmaku:sendAsDanmaku, color:danmakuColor });
+      setChatText(value => value === chatText ? '' : value);
+      if(form.closest('[data-look-return]'))form.querySelector<HTMLInputElement>('input[type=text]')?.blur();
+    } catch {
+      if (session === generation.current) showSfxNotice('err','发送失败，草稿已保留');
+    } finally {
+      if (session === generation.current) chatSending.current = false;
     }
   };
 
@@ -217,7 +262,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     previewRef.current?.pause();
     const request=new AbortController();
     sending.current=request;
-    const deadline=lab?window.setTimeout(()=>request.abort(),90000):undefined;
+    const deadline=window.setTimeout(()=>request.abort(),lab?90000:180000);
     setUploading(true);
     try {
       const cleanName = (uploadName.trim() || file.name.replace(/\.[^.]+$/, '') || '新音效').slice(0,24);
@@ -257,8 +302,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
       const res = await fetch(serverUrl+endpoint, {
         method:'POST',headers,body:payload,signal:request.signal,redirect:'error'
       });
+      if (sending.current !== request) return;
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        if (sending.current !== request) return;
         showSfxNotice('err', errData?.error || '音频上传失败，请检查文件格式或大小');
         return;
       }
@@ -268,9 +315,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
       if (fileInputRef.current) fileInputRef.current.value = '';
       showSfxNotice('ok', `已上传自定义音效「${cleanName}」`);
     } catch {
-      showSfxNotice('err',request.signal.aborted?'上传已取消或超时':'网络异常，上传自定义音效失败');
+      if(sending.current===request)showSfxNotice('err',request.signal.aborted?'上传已取消或超时':'网络异常，上传自定义音效失败');
     } finally {
-      clearTimeout(deadline);sending.current=null;setUploading(false);
+      clearTimeout(deadline);
+      if(sending.current===request){sending.current=null;setUploading(false)}
     }
   };
 
@@ -311,62 +359,44 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
     }
   };
 
-  // 5 秒座位语音喊话（零磁盘落盘！本地直接 AES-256-GCM 加密后通过内存广播）
-  const startVoiceClipRecord = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 32000 });
-      clipChunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) clipChunksRef.current.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(clipChunksRef.current, { type: 'audio/webm' });
-        if (blob.size < 200 || !socket) return;
-        const rawBuf = await blob.arrayBuffer();
-
-        if (e2eePassphrase) {
-          const cipherBuf = await encryptBinaryBuffer(e2eePassphrase, rawBuf);
-          socket.emit('theater:voice_clip_relay', {
-            encryptedAudioB64: arrayBufferToBase64(cipherBuf),
-            mimeType: 'audio/webm',
-          });
-        } else {
-          socket.emit('theater:voice_clip_relay', {
-            plainAudioB64: arrayBufferToBase64(rawBuf),
-            mimeType: 'audio/webm',
-          });
-        }
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecordingClip(true);
-      if (clipTimerRef.current) window.clearTimeout(clipTimerRef.current);
-      clipTimerRef.current = window.setTimeout(() => {
-        if (mediaRecorderRef.current?.state === 'recording') {
-          mediaRecorderRef.current.stop();
-        }
-        setRecordingClip(false);
-        clipTimerRef.current = null;
-      }, 5000);
-    } catch {
-      setRecordingClip(false);
-    }
-  };
-
-  const stopVoiceClipRecord = () => {
-    if (clipTimerRef.current) {
-      window.clearTimeout(clipTimerRef.current);
-      clipTimerRef.current = null;
-    }
-    if (mediaRecorderRef.current?.state === 'recording') {
-      mediaRecorderRef.current.stop();
-    }
-    setRecordingClip(false);
-  };
+  useLayoutEffect(() => {
+    const button = clipButton.current;
+    if (!button || !socket || mediaBlocked) return;
+    const take = voiceClip(setRecordingClip, async (blob,current) => {
+      const bytes = await blob.arrayBuffer();
+      if (!current()) return;
+      const payload = e2eePassphrase
+        ? {encryptedAudioB64:arrayBufferToBase64(await encryptBinaryBuffer(e2eePassphrase,bytes))}
+        : {plainAudioB64:arrayBufferToBase64(bytes)};
+      if (current() && socket.connected)
+        socket.emit('theater:voice_clip_relay', {...payload, mimeType:'audio/webm'});
+    }, () => showSfxNotice('err','喊话失败，请检查麦克风和房间连接'));
+    const recorder = {
+      start: async () => {
+        if (socket.connected) return take.start();
+        showSfxNotice('err','房间连接中断，暂时无法喊话');
+      },
+      finish: take.finish
+    };
+    clip.current = recorder;
+    const cancel = () => {
+      capturePointer.current = undefined;
+      recorder.finish(false);
+    };
+    const unbind = bindGazeHold(button, recorder);
+    window.addEventListener('blur',cancel);
+    socket.on('disconnect',cancel);
+    return () => {
+      unbind();
+      clip.current = undefined;
+      window.removeEventListener('blur',cancel);
+      socket.off('disconnect',cancel);
+      cancel();
+    };
+  }, [activeTab, socket, token, e2eePassphrase, noMedia, mediaBlocked]);
 
   const members = roomState?.members || [];
+  const currentSeat=members.find(m=>m.userId===user.userId)?.seatId;
   const filteredSounds =
     sfxFilter === 'all' ? sounds : sounds.filter((s) => s.category === sfxFilter);
 
@@ -388,7 +418,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
   return (<>
       {activeTab === 'room' && <>
             {user.role === 'host' && (
-              <div className="flex items-center justify-between rounded-xl bg-zinc-900 border border-zinc-800 px-3 py-2">
+              <div className="rp-toggle flex items-center justify-between rounded-xl px-3 py-2">
                 <span className="text-zinc-300">全场观众道具禁言</span>
                 <input
                   type="checkbox"
@@ -400,6 +430,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
               </div>
             )}
       </>}
+        {activeTab !== 'sfx' && sfxNotice?.type === 'err' && <p role="status" className="text-xs text-amber-200">{sfxNotice.text}</p>}
         {activeTab === 'chat' && (
           <div className="flex flex-col h-full">
             <div className="flex items-center justify-between rounded-xl bg-zinc-900/90 border border-zinc-800 px-3 py-2 mb-2 text-xs">
@@ -411,19 +442,19 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 />
                 显示悬浮弹幕
               </label>
-              <button type="button" className="rp-text" onClick={()=>nav.settings('appearance')}>弹幕设置</button>
+              <button type="button" className="rp-text" data-cursor onClick={()=>nav.settings('appearance')}>弹幕设置</button>
             </div>
             {muteNotice}
             <div className="grid grid-cols-5 gap-1 mb-2">
               {(
                 [
-                  ['cheer', '🎉 欢呼'],
-                  ['oooh', '😱 惊呼'],
-                  ['clap', '👏 鼓掌'],
-                  ['nooo', '🍅 嘘声'],
-                  ['fireworks', '🎆 烟花'],
-                ] as Array<[TheaterReactionType, string]>
-              ).map(([t, label]) => (
+                  ['cheer', '🎉', '欢呼'],
+                  ['oooh', '😱', '惊呼'],
+                  ['clap', '👏', '鼓掌'],
+                  ['nooo', '🍅', '嘘声'],
+                  ['fireworks', '🎆', '烟花'],
+                ] as Array<[TheaterReactionType, string, string]>
+              ).map(([t, emoji, label]) => (
                 <button
                   key={t}
                   type="button"
@@ -431,12 +462,12 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   onClick={() => triggerReaction(t)}
                   className="rounded-lg bg-zinc-900 enabled:hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed border border-zinc-800 py-1.5 text-[11px] text-zinc-200 transition"
                 >
-                  {label}
+                  <span className="rp-emoji">{emoji}</span> {label}
                 </button>
               ))}
             </div>
 
-            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+            <div data-chat-log className="flex-1 overflow-y-auto space-y-2 pr-1">
               {messages.length === 0 ? (
                 <p className="text-xs text-zinc-500 text-center py-8">
                   {e2eePassphrase
@@ -515,20 +546,15 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
 
         {noMedia && activeTab === 'voice' && <p>实验房间暂未接入语音和投屏。</p>}
         {!noMedia && activeTab === 'voice' && (
-          <div className="space-y-3 text-xs">
-            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-zinc-400">
+          <div className="mic-room">
+            <div>
+              <div className="mic-status">
+                <span>
                   {voiceConnected && treeStatus && <span className="block text-xs text-emerald-300" data-tree-status>{treeStatus}</span>}
-                  {voiceConnected && mediaPath
-                    ? <span data-media-path={mediaPath}>🔒 {{waiting:'等待对方加入',checking:'尝试 P2P 直连…',direct:'P2P 直连',mixed:'直连与中继并用',relay:'自建服务器中继'}[mediaPath]}</span>
-                    : voiceConnected
-                    ? e2eePassphrase
-                      ? '🔒 LiveKit 帧级 E2EE 已连接'
-                      : '🟢 LiveKit 已连接'
-                    : voiceConnectionError ? '🔴 ' + voiceConnectionError : '🟡 连接中...'}
+                  {voiceConnected && mediaPath && <span data-media-path={mediaPath}>{{waiting:'等待对方加入',checking:'尝试 P2P 直连…',direct:'P2P 直连',mixed:'直连与中继并用',relay:'自建服务器中继'}[mediaPath]} · </span>}
+                  {voiceConnected ? mediaEncrypted?'端到端加密':'仅传输加密' : voiceConnectionError || '连接中…'}
                 </span>
-                <span className="text-[11px] text-emerald-400">{denoiseStatus}</span>
+                <span role="status">{denoiseStatus}</span>
               </div>
               {voiceConnectionError && !voiceConnected && (
                 <button type="button" onClick={onRetryVoiceConnection} className="text-cyan-300 hover:text-cyan-100">
@@ -540,7 +566,8 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 <button
                   type="button"
                   onClick={onToggleMic}
-                  disabled={pttMode || deafened}
+                  aria-label={micArmed&&!pttMode?'关闭麦克风':undefined}
+                  disabled={pttMode || deafened || mix.voice.testing || !micArmed&&(!voiceConnected || mix.voice.settings.gain===0)}
                   aria-pressed={micArmed && !deafened}
                   className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 font-semibold transition ${
                     micEnabled
@@ -549,18 +576,35 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   }`}
                 >
                   {micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                  {deafened ? '麦克风已关闭' : micEnabled ? '正在发话' : pttMode
-                    ? `按住 ${pttKey} 说话` : micArmed ? '麦克风待命 · 点击关闭' : '点击开麦'}
+                  {!voiceConnected?(micArmed&&!pttMode&&!deafened?'已暂停 · 关麦':'未连接'):deafened?'麦克风已关闭':mix.voice.settings.gain===0?(micArmed&&!pttMode?'增益静音 · 关麦':'增益静音'):
+                    micEnabled?'发言中':pttMode?`按住 ${pttKey} 说话`:micArmed?'待命 · 关麦':'点击开麦'}
                 </button>
 
                 <button
                   type="button"
-                  onMouseDown={startVoiceClipRecord}
-                  onMouseUp={stopVoiceClipRecord}
-                  onMouseLeave={stopVoiceClipRecord}
-                  onTouchStart={startVoiceClipRecord}
-                  onTouchEnd={stopVoiceClipRecord}
-                  onTouchCancel={stopVoiceClipRecord}
+                  ref={clipButton}
+                  disabled={mediaBlocked}
+                  style={{touchAction:'none'}}
+                  onPointerDown={e=>{
+                    if(!e.isPrimary||e.button!==0||capturePointer.current!==undefined)return;
+                    capturePointer.current=e.pointerId;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    void clip.current?.start();
+                  }}
+                  onPointerUp={e=>{
+                    if(capturePointer.current!==e.pointerId||e.button!==0)return;
+                    capturePointer.current=undefined;
+                    const r=e.currentTarget.getBoundingClientRect();
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                    clip.current?.finish(e.clientX>=r.left&&e.clientX<=r.right&&e.clientY>=r.top&&e.clientY<=r.bottom);
+                  }}
+                  onPointerMove={e=>{
+                    if(capturePointer.current!==e.pointerId)return;
+                    const r=e.currentTarget.getBoundingClientRect();
+                    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)cancelPress(e);
+                  }}
+                  onPointerCancel={cancelPress}
+                  onLostPointerCapture={cancelPress}
                   className={`flex items-center justify-center gap-1 rounded-xl py-2.5 font-semibold transition ${
                     recordingClip
                       ? 'bg-rose-600 text-white animate-pulse'
@@ -568,29 +612,55 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   }`}
                 >
                   <Radio className="w-4 h-4" />
-                  {recordingClip ? '松开加密发送...' : '按住录 5s 喊话'}
+                  {recordingClip ? (e2eePassphrase?'松开加密发送…':'松开发送…') : '按住录 5s 喊话'}
                 </button>
               </div>
 
+              <CinemaMix mix={mix}/>
               <div>
-                <div className="mb-3 grid grid-cols-2 gap-2">
+                <div className="mic-buttons">
                   <button type="button" aria-pressed={deafened} onClick={onToggleDeafen}
                     className={`rounded-lg py-2 ${deafened ? 'bg-amber-900 text-amber-100' : 'bg-zinc-800'}`}>
                     {deafened ? '恢复通话' : '暂停通话'}
                   </button>
-                  <button type="button" onClick={onVoiceSettings} className="rounded-lg bg-zinc-800 py-2">
+                  <button type="button" data-cursor onClick={onVoiceSettings} className="rounded-lg bg-zinc-800 py-2">
                     麦克风设置
                   </button>
                 </div>
               </div>
-              <button type="button" className="rp-action" onClick={()=>nav.settings('audio')}>播放与混音</button>
-              <button type="button" className="rp-action" onClick={()=>nav.push('members')}>成员与个人音量</button>
+              <div className="mic-buttons">
+                <button type="button" onClick={()=>nav.push('mix')}>播放与混音</button>
+                <button type="button" onClick={()=>nav.push('members')}>成员与个人音量</button>
+              </div>
             </div>
           </div>
         )}
         {(activeTab === 'members' || activeTab === 'room') && (
           <div className="text-xs">
             <div className="space-y-2">
+              {lab&&keyStatus!=='legacy'&&<div className="mic-room sc-key-status">
+                <div role="status">{keyStatus==='failed'?'密钥更新未完成 · 音视频已暂停':
+                  keyStatus==='changing'?'正在更新房间密钥…':'移出成员后自动更新房间密钥'}</div>
+                {user.role==='host'&&keyStatus!=='changing'&&<div className="mic-buttons">
+                  <button type="button" onClick={()=>setDecision({})}>{keyStatus==='failed'?'重试更新':'更新房间密钥'}</button>
+                </div>}
+              </div>}
+              {decision&&user.role==='host'&&<div className="mic-room sc-key-status">
+                <div>{decision.id?'移出「'+(members.find(m=>m.userId===decision.id)?.nickname||'已离场成员')+'」':''}
+                  {keyStatus!=='legacy'?(decision.id?'并更新密钥？':'更新房间密钥？'):'？'}</div>
+                <p>{keyStatus!=='legacy'?'将关闭全员麦克风和投屏。旧版、离线或未能完成更新的成员需重新敲门。':
+                  lab?'当前服务暂不支持自动换钥。需要更换密钥时请重新开房。':'再次入场需房主批准。'}</p>
+                <div className="mic-buttons">
+                  <button type="button" onClick={()=>setDecision(null)}>取消</button>
+                  <button type="button" disabled={!socket?.connected||!!decision.id&&!members.some(m=>m.userId===decision.id)}
+                    onClick={()=>{
+                      if(!socket?.connected)return;
+                      if(decision.id)socket.emit('host:kick_member',{userId:decision.id});
+                      else socket.emit('host:rotate_keys');
+                      setDecision(null);
+                    }}>{decision.id?'确认移出':'确认更新'}</button>
+                </div>
+              </div>}
               <span className="font-semibold text-zinc-300 block">在场好友 ({members.length})</span>
               {members.map((m) => {
                 const speaking = activeSpeakers.includes(m.userId);
@@ -608,7 +678,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                         <span
                           style={{ backgroundColor: m.avatar.jacketColor }}
                           className={`w-3 h-3 rounded-full ${
-                            speaking ? 'ring-2 ring-emerald-400' : ''
+                            speaking ? 'mic-speaking' : ''
                           }`}
                         />
                         <span className="font-semibold text-white">
@@ -638,6 +708,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                               })
                             }
                             hidden={noMedia}
+                            disabled={updating||!socket?.connected}
                             title={m.canScreenShare ? '撤回投屏权限' : '授权投屏'}
                             className={`p-1 rounded ${
                               m.canScreenShare
@@ -649,9 +720,11 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              socket?.emit('host:kick_member', { userId: m.userId })
-                            }
+                            disabled={updating||!socket?.connected}
+                            onClick={e=>{
+                              setDecision({id:m.userId});
+                              e.currentTarget.closest('.space-y-2')?.scrollIntoView({block:'start'});
+                            }}
                             title="移出放映厅"
                             className="p-1 rounded bg-zinc-800 text-rose-400 hover:bg-rose-700 hover:text-white"
                           >
@@ -662,17 +735,10 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     </div>
 
                     {m.userId !== user.userId && (
-                      <div className="flex items-center gap-2 mt-1.5 text-[10px] text-zinc-400">
+                      <div className="sc-member-level flex items-center gap-2 mt-1.5 text-[10px] text-zinc-400">
                         <span>个人音量</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={2}
-                          step={0.05}
-                          value={memberVolumes[m.userId] ?? 1}
-                          onChange={(e) => onChangeMemberVolume(m.userId, Number(e.target.value))}
-                          className="flex-1"
-                        />
+                        <VolumeRail label={m.nickname+'的个人音量'} max={2} step={.05}
+                          volume={{value:memberVolumes[m.userId]??1,change:value=>onChangeMemberVolume(m.userId,value)}}/>
                         <span>{Math.round((memberVolumes[m.userId] ?? 1) * 100)}%</span>
                       </div>
                     )}
@@ -725,21 +791,13 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   {sfxVolume === 0 ? '已静音' : `${Math.round(sfxVolume * 100)}%`}
                 </span>
               </div>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={sfxVolume}
-                onChange={(e) => onChangeSfxVolume(Number(e.target.value))}
-                className="w-full"
-              />
+              <VolumeRail label="音效音量" step={.02} volume={{value:sfxVolume,change:onChangeSfxVolume}}/>
             </div>
 
             {/* 纯享 3D 投掷道具区（零 BGM · 简短纯拟声 · 从座位抛向银幕） */}
             <div className="rounded-xl bg-zinc-900/90 border border-zinc-800 p-2.5 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-200">🎯 纯享投掷道具（无 BGM）</span>
+                <span className="font-semibold text-zinc-200"><span className="rp-emoji">🎯</span> 纯享投掷道具（无 BGM）</span>
                 <span className="text-[10px] text-zinc-500">点击向银幕投掷</span>
               </div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -761,7 +819,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                     onClick={() => triggerReaction(type)}
                     className="flex items-center justify-center gap-1 rounded-lg bg-zinc-950 enabled:hover:bg-zinc-800 enabled:active:scale-95 border border-zinc-800 enabled:hover:border-amber-500/60 disabled:opacity-50 disabled:cursor-not-allowed py-1.5 px-2 text-[11px] font-medium text-zinc-100 transition"
                   >
-                    <span className="text-sm">{emoji}</span>
+                    <span className="text-sm rp-emoji">{emoji}</span>
                     <span>{label}</span>
                   </button>
                 ))}
@@ -867,18 +925,9 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                 />
               </div>
               <div className="flex gap-2">
-                <select
-                  disabled={uploading} aria-label="音频分类"
-                  value={uploadCategory}
-                  onChange={(e) => setUploadCategory(e.target.value as SoundCategory)}
-                  className="flex-1 rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-zinc-200"
-                >
-                  <option value="meme">幽默热梗</option>
-                  <option value="cheer">欢呼音效</option>
-                  <option value="boo">喝倒彩/嘘声</option>
-                  <option value="custom">自定义音效</option>
-                  <option value="bgm">中场歌曲 (BGM)</option>
-                </select>
+                <PanelChoice label="音频分类" value={uploadCategory} disabled={uploading} change={value=>setUploadCategory(value as SoundCategory)}
+                  options={[{value:'meme',label:'幽默热梗'},{value:'cheer',label:'欢呼音效'},{value:'boo',label:'喝倒彩/嘘声'},
+                    {value:'custom',label:'自定义音效'},{value:'bgm',label:'中场歌曲 (BGM)'}]}/>
                 <button
                   type="submit"
                   disabled={uploading||!sample||!!lab&&(!duration||!!invalid||propsMuted||!e2eePassphrase)}
@@ -891,7 +940,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
             </form>
             </details>
             {!filteredSounds.length&&<p className="text-center text-zinc-400 py-3">此分类暂无音频</p>}
-            <div className="grid grid-cols-2 gap-2">
+            <SoundCards>
               {filteredSounds.map((s) => {
                 const canDelete =
                   !s.builtin &&
@@ -941,7 +990,7 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                       }}
                       className={`text-left ${song?'cursor-default':'disabled:opacity-50 disabled:cursor-not-allowed'} ${canDelete ? 'pr-6' : ''}`}
                     >
-                      <div className="text-lg mb-0.5">{s.emoji}</div>
+                      <div className="text-lg mb-0.5 rp-emoji">{s.emoji}</div>
                       <div className="font-semibold text-zinc-100 truncate">{s.name}</div>
                       <div className="text-[10px] text-zinc-500 truncate">
                         {s.builtin
@@ -967,60 +1016,33 @@ export const SideInteractionDock: React.FC<SideInteractionDockProps> = ({
                   </div>
                 );
               })}
-            </div>
+            </SoundCards>
             </>}
             </section>
           </div>
         )}
 
         {activeTab === 'seats' && (
-          <div className="space-y-4 text-xs">
-            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-zinc-200">
-              头上显示昵称
-              <input type="checkbox" checked={showAvatarNames} onChange={(e) => onToggleAvatarNames(e.target.checked)} />
+          <div className="sc-seat-map">
+            <div className="sc-map-screen">银幕</div>
+            {[0,1,2].map(row=><div className="sc-seat-row" key={row}>
+              <span>{row+1} 排</span>
+              {Array.from({length:7},(_,col)=>{
+                const seatId=row*7+col+1;
+                const occupant=members.find(m=>m.seatId===seatId);
+                const mine=occupant?.userId===user.userId;
+                return <button type="button" key={seatId} data-seat={seatId}
+                  disabled={!!occupant} aria-pressed={mine}
+                  aria-label={seatId+' 号座'+(mine?' · 当前座位':occupant?' · 已占用':' · 空座')}
+                  onClick={()=>socket?.emit('theater:pick_seat',{seatId})}>
+                  {mine?'我':occupant?'占':String(seatId).padStart(2,'0')}
+                </button>;
+              })}
+            </div>)}
+            <p aria-live="polite">{currentSeat?'当前 '+currentSeat+' 号座 · ':''}点空座换座</p>
+            <label className="rp-toggle">显示观众昵称
+              <input type="checkbox" checked={showAvatarNames} onChange={e=>onToggleAvatarNames(e.target.checked)}/>
             </label>
-            <div className="rounded-xl bg-zinc-900 border border-zinc-800 p-3 text-center">
-              <div className="mx-auto mb-3 w-4/5 rounded-full bg-gradient-to-r from-sky-500/30 via-white/70 to-purple-500/30 py-1 text-[11px] font-bold text-zinc-950">
-                16:9 放映厅主巨幕方向
-              </div>
-
-              <div className="space-y-2">
-                {[0, 1, 2].map((row) => (
-                  <div key={row} className="flex items-center justify-center gap-1.5">
-                    <span className="text-[10px] text-zinc-500 w-7">{row + 1}排</span>
-                    {Array.from({ length: 7 }, (_, col) => {
-                      const seatId = row * 7 + col + 1;
-                      const occupant = members.find((m) => m.seatId === seatId);
-                      const isMine = occupant?.userId === user.userId;
-                      return (
-                        <button
-                          key={seatId}
-                          type="button"
-                          disabled={Boolean(occupant && !isMine)}
-                          onClick={() => socket?.emit('theater:pick_seat', { seatId })}
-                          style={
-                            occupant ? { backgroundColor: occupant.avatar.jacketColor } : undefined
-                          }
-                          className={`w-8 h-8 rounded-t-xl rounded-b-md text-[10px] font-bold border transition ${
-                            isMine
-                              ? 'border-white text-white ring-2 ring-sky-400'
-                              : occupant
-                              ? 'border-zinc-700 text-white opacity-90 cursor-not-allowed'
-                              : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-400'
-                          }`}
-                        >
-                          {occupant ? occupant.nickname.slice(0, 2) : seatId}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
-              <p className="text-[11px] text-zinc-400 mt-3">
-                点击空位即可换座（开启 3D 空间立体声后，左右邻座听感会随你的座位实时变化）
-              </p>
-              <p className="mt-1 text-[11px] text-zinc-400">F 贴屏 · Shift+F 全屏 · 座位视角可拖动转头</p>
-            </div>
           </div>
         )}
     </>

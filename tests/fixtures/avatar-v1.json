@@ -1,0 +1,36 @@
+{
+  "format": "syncstage.avatar",
+  "version": 1,
+  "ranges": {
+    "faceShape":[0,3], "skinTone":[0,5], "hairColor":[0,5], "eyes":[0,3], "brows":[0,3], "mouth":[0,3],
+    "eyeSpacing":[-2,2], "eyeHeight":[-2,2], "irisColor":[0,5], "beard":[0,3], "eyeSize":[-2,2],
+    "mouthHeight":[-2,2], "glassesSize":[-2,2],
+    "faceWidth":[-2,2], "faceLength":[-2,2], "chin":[-2,2], "cheek":[-2,2],
+    "eyeAspect":[-2,2], "eyeTilt":[-2,2], "irisSize":[-2,2], "irisShade":[0,2],
+    "shine":[0,3], "upperLash":[0,3], "lowerLash":[0,3], "lid":[0,2],
+    "lidOffset":[-2,2], "eyeShadow":[0,3], "browWidth":[-2,2], "browWeight":[-2,2],
+    "browTilt":[-2,2], "browHeight":[-2,2], "browCurve":[-2,2], "nose":[0,3],
+    "noseSize":[-2,2], "mouthWidth":[-2,2], "lipColor":[0,3], "blush":[0,3],
+    "eyeCut":[0,2], "freckles":[0,2], "beautyMark":[0,2],
+    "headForm":[0,3], "faceCut":[0,3]
+  },
+  "cuts":["短发","低束发","齐刘海","卷发","中分","丸子头","寸头","双马尾","侧分长发"],
+  "defaultsByCut": [
+    [0,1,0,0,0], [1,2,1,1,1], [2,1,0,2,2], [3,3,0,0,3],
+    [0,1,0,0,0], [1,2,1,1,1], [2,1,0,2,2], [3,3,0,0,3], [2,1,2,1,3]
+  ],
+  "skin":["#ffe1c5","#ffd1ab","#efb38c","#cd8e6b","#a76950","#754637"],
+  "hair":["#282738","#562b23","#99523b","#e3ad68","#6d77a8","#cd799b"],
+  "iris":["#885034","#36344c","#439df2","#36a691","#ad79cc","#d39232"],
+  "base":{"jacketColor":"#3b82f6","glowstickColor":"#22d3ee","hairStyle":0,"accessory":"none"},
+  "samples": {
+    "5.3.0":{"hairStyle":0,"accessory":"glasses","skinTone":0,"eyeHeight":-1},
+    "schema2":{"hairStyle":8,"irisColor":0,"eyeSize":-2,"mouthHeight":1,"beard":0,"glassesSize":2},
+    "AV8":{"eyewear":"square","headwear":"beanie","accessory":"glasses","doodle":"21ab43.000000ffff"},
+    "AV10":{"eyes":1,"eyeCut":2,"eyeTilt":-2,"upperLash":0,"nose":3,"blush":3},
+    "AV12":{"hairStyle":8,"faceCut":3,"faceShape":1,"headForm":2,"art":"1:2114ffaa00303080408970.3002ffffee50407045"},
+    "AV13":{"eyewear":"none","accessory":"none","headwear":"none","hairStyle":8,"eyes":1,"eyeCut":1,"faceCut":0,"art":"1:2014a07234ff00","doodle":"22ff00"}
+  },
+  "invalid":{"eyeCut":3,"faceWidth":-3,"unknown":1,"hairStyle":9,"doodle":"991234","art":"1:2114ff00001122","eyewear":"future","headwear":"future","jacketColor":"url(x)"},
+  "future":{"futureCut":1}
+}

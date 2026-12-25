@@ -1,0 +1,603 @@
+/* Two separate planes: the picture's transport and the viewer's personal controls. */
+.rp-bottom {
+  inset:0;display:flex;align-items:center;flex-direction:column;gap:14px;
+  padding:0 0 clamp(16px,3.6vh,44px);
+}
+.sc-range {position:relative;width:100%;flex:1;min-height:0}
+.sc-shelf {
+  position:absolute;pointer-events:auto;
+  --half:var(--shelf-half,0px);
+  left:clamp(calc(var(--half) + 10px),var(--screen-x,50%),calc(100% - var(--half) - 10px));
+  top:min(max(70px,var(--screen-y,100%)),calc(100% - var(--shelf-height,80px) - var(--sill-gap,0px)));
+  transform:translateX(-50%) rotate(var(--sill-roll,0deg));width:min(680px,calc(100% - 20px));padding:8px 14px;border-radius:23px;
+}
+.sc-shelf[data-playing=false] {
+  width:max-content;max-width:calc(100% - 20px);padding:5px;
+  border-radius:30px;
+}
+.sc-shelf .rp-meta {gap:6px;margin:0;flex-wrap:wrap}
+.sc-shelf .rp-meta strong {font-size:14px;font-weight:550;flex:1 1 80px;max-width:100%;padding-inline:8px}
+.sc-shelf .rp-meta button {border-radius:18px;min-height:34px}
+.sc-shelf .rp-meta [data-playback-issue] {color:var(--rp-warm)}
+.sc-shelf[data-browsing=true]:not(:has([data-recording],[data-playback-issue])) {visibility:hidden;pointer-events:none}
+.sc-shelf[data-playing=false] .rp-meta strong {flex:0 1 auto}
+.sc-shelf[data-playing=false] .rp-meta {justify-content:center;min-height:36px}
+.sc-shelf[data-playing=false] .rp-meta button {padding-inline:15px;min-height:40px;border-radius:26px}
+.sc-shelf[data-playing=false] .rp-meta .rp-primary {background:#ffffff12;color:var(--rp-ink);font-size:14px}
+.sc-shelf[data-playing=false] .rp-meta .rp-primary svg {color:var(--rp-warm)}
+.sc-shelf[data-rail=true] {width:min(620px,calc(100% - 20px));padding:8px 18px 5px;border-radius:28px}
+.sc-shelf .rp-transport {position:relative}
+.sc-shelf .rp-transport:empty {display:none}
+.sc-shelf[data-rail=true][data-expanded=false] .rp-meta:not(:has([data-recording],[data-playback-issue],:focus-within)) {display:none}
+.sc-shelf[data-rail=true] .rp-meta {padding-bottom:7px;margin-bottom:6px;row-gap:4px}
+.sc-shelf[data-rail=true] .rp-meta strong {padding-left:0}
+.sc-shelf:has(.rp-meta :is([data-recording],[data-playback-issue])) .sc-title,
+.sc-shelf[data-expanded=true] .sc-title {visibility:hidden}
+.sc-shelf .sc-more {position:absolute;right:-6px;top:2px;min-height:36px;width:36px;border-radius:50%;padding:0}
+.sc-play {
+  display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+  align-items:center;font-size:12px;font-variant-numeric:tabular-nums;min-width:0;
+}
+.sc-title {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13px;font-weight:550;padding-right:12px}
+.sc-cluster,.sc-extra,.sc-timeline {display:flex;align-items:center;gap:8px;min-width:0}
+.sc-cluster {justify-content:center;min-height:40px}
+.sc-state {color:var(--rp-sub);padding:0 8px}
+.sc-play button {padding:0;width:36px;min-height:36px;border-radius:50%;flex:none}
+.sc-play .sc-toggle {width:40px;height:40px;background:#faf9f6;color:#161923;box-shadow:0 3px 12px #060b1526}
+.sc-play .sc-toggle:hover {background:#fff}
+.sc-play .sc-toggle svg {fill:currentColor;width:19px;height:19px}
+.sc-play .sc-step {position:relative}
+.sc-play .sc-step svg {width:25px;height:25px;stroke-width:1.55}
+.sc-step small {position:absolute;top:50%;left:50%;transform:translate(-50%,-45%);font-size:10px;line-height:1;font-weight:600}
+.sc-extra {justify-content:flex-end;gap:4px;margin-right:38px}
+.sc-extra button:first-child {padding:0 10px;width:auto;border-radius:18px;background:#ffffff12}
+.sc-timeline {grid-column:1/-1;gap:12px}
+.sc-timeline>span {white-space:nowrap;color:#e8e9ee;line-height:1.25;text-align:center;min-width:5ch}
+.sc-timeline[data-long=true]>span {min-width:8ch}
+.sc-play[data-live=true] .sc-timeline>span:first-child {min-width:6ch}
+.sc-play[data-live=true] .sc-timeline[data-long=true]>span:first-child {min-width:9ch}
+.sc-track {flex:1;min-width:32px;height:32px;display:flex;align-items:center;position:relative;border-radius:12px}
+.sc-track[role=slider] {touch-action:none;cursor:pointer;user-select:none}
+.sc-volume {display:contents}
+.sc-volume>.sc-line {display:none}
+:is(.rp-tools,.rp-sheet,.sc-arm-panel) .sc-volume {
+  display:flex;align-items:center;position:relative;min-width:22px;height:26px;
+}
+:is(.rp-sheet,.sc-arm-panel) .rp-level .sc-volume {flex:1}
+.room-shell :is(.rp-sheet,.sc-arm-panel,.rp-tools) .sc-volume input[type=range] {
+  appearance:none;position:absolute;inset:0;margin:0;width:100%;height:100%;cursor:pointer;
+  opacity:0;z-index:1;
+}
+.room-shell .sc-volume input::-webkit-slider-thumb {appearance:none;width:1px;height:22px}
+:is(.rp-tools,.rp-sheet,.sc-arm-panel) .sc-volume>.sc-line {display:block;pointer-events:none}
+.sc-volume:has(input:focus-visible) {outline:2px solid var(--rp-warm);outline-offset:2px;border-radius:8px}
+/* Keep the slider box and thumb at a fixed height while the two strips
+   grow under the pointer. No flex relayout during hover or press. */
+.sc-line {height:10px;width:100%;position:relative;--rail-scale:.5}
+.sc-line i {display:block;height:100%;position:relative}
+.sc-line::before,.sc-line i::before {
+  content:"";position:absolute;inset:0;pointer-events:none;border-radius:6px;background:#ffffff40;
+  transform:scaleY(var(--rail-scale));transition:transform var(--rail-speed,160ms) var(--rp-ease);
+}
+.sc-line i::before {background:#f8f8fa}
+.sc-volume .sc-line i::before {background:var(--rp-warm)}
+.sc-volume .sc-line i {transition:width 195ms cubic-bezier(.18,.82,.28,1)}
+.sc-volume:has(input:active[data-scrubbing]) .sc-line i,.sc-track[data-scrubbing] .sc-line i {transition:none}
+.sc-track .sc-line i {transition:width 145ms linear}
+.sc-volume .sc-line i::after,.sc-track[role=slider] i::after {
+  content:"";position:absolute;right:-6px;top:50%;width:12px;height:12px;
+  border-radius:50%;background:white;box-shadow:0 1px 5px #0005;
+  transform:translateY(-50%) scale(.64);transition:transform 180ms var(--rp-ease);
+}
+.sc-volume .sc-line i::after {background:#fff1db;transform:translateY(-50%) scale(.82)}
+.sc-volume:has(input:is(:hover,:focus-visible,[data-aimed=true])) .sc-line,
+.sc-track[role=slider]:is(:hover,:focus-visible,[data-aimed=true],[data-dragging=true]) .sc-line {--rail-scale:.8}
+.sc-volume:has(input:is(:hover,:focus-visible,[data-aimed=true])) i::after {transform:translateY(-50%) scale(1.12)}
+.sc-track[role=slider]:is(:hover,:focus-visible,[data-aimed=true],[data-dragging=true]) i::after {transform:translateY(-50%) scale(1.08)}
+.room-shell .sc-volume:has(input:is(:active,[data-aim-press])) .sc-line,
+.room-shell .sc-track[role=slider]:is([data-dragging=true],[data-aim-press]) .sc-line {--rail-scale:1;--rail-speed:85ms}
+.room-shell .sc-volume:has(input:is(:active,[data-aim-press])) i::after,
+.room-shell .sc-track[role=slider]:is([data-dragging=true],[data-aim-press]) i::after {
+  transform:translateY(-50%) scale(1.32);transition-duration:90ms;
+}
+.sc-preview {position:absolute;top:50%;pointer-events:none;width:0;height:0}
+.sc-preview::before {content:"";position:absolute;inset:-6px auto auto -1px;width:2px;height:12px;border-radius:2px;background:var(--rp-warm)}
+.sc-preview span {
+  position:absolute;bottom:14px;transform:translateX(-50%);font-size:12px;color:white;white-space:nowrap;
+  padding:6px 11px;border-radius:18px;background:#1c2029ef;box-shadow:0 4px 12px #0003;
+}
+@keyframes sc-readout {from {opacity:0;scale:.88} to {opacity:1;scale:1}}
+@media(prefers-reduced-motion:no-preference){
+  html:not([data-ui-motion=false]) .sc-preview span,html:not([data-ui-motion=false]) .sc-aim[data-preview]::before {transform-origin:center bottom;animation:sc-readout 145ms var(--rp-ease)}
+}
+.sc-shelf[data-tight=true][data-rail=true] {padding:6px 14px;border-radius:28px}
+.sc-shelf[data-tight=true] .sc-play {display:flex;gap:12px;padding-right:37px}
+.sc-shelf[data-tight=true] .sc-title {display:none}
+.sc-shelf[data-tight=true] .sc-cluster {gap:3px}
+.sc-shelf[data-tight=true] .sc-timeline {flex:1;gap:10px}
+.sc-shelf[data-tight=true] .sc-extra {order:1;margin:0}
+.sc-shelf[data-tight=true] .sc-cluster,.sc-shelf[data-tight=true] .sc-extra {flex:none}
+.sc-shelf[data-tight=true] .sc-preview span {bottom:21px}
+
+.rp-bottom .rp-tools {
+  border-radius:32px;gap:4px;pointer-events:auto;max-width:calc(100vw - 16px);padding:6px;
+  justify-content:center;flex-shrink:0;
+}
+.rp-tools .rp-mic {border-radius:24px}
+.rp-tools button,.rp-tools .rp-start>button:first-child {border-radius:24px;min-height:40px;padding:8px 12px}
+.rp-tools .rp-mic button+button {padding-inline:5px 9px}
+.rp-tools .rp-start {gap:0;border-right:1px solid #ffffff29;margin-right:3px}
+.rp-tools input {height:18px}
+.rp-tools button[aria-expanded=true],.sc-grid button[aria-pressed=true] {background:#c8ebff30;color:#fff}
+.sc-live {position:absolute;left:var(--rp-edge);top:70px;display:flex;gap:5px;visibility:visible;pointer-events:none}
+.sc-live span {display:flex;align-items:center;gap:5px;border-radius:18px;background:#13161ceb;color:#a5efcf;padding:5px 10px;font-size:11px}
+.sc-live span:first-child:has(svg.lucide-monitor-up) {color:var(--rp-warm)}
+.sc-live svg {width:13px;height:13px}
+.sc-live {flex-wrap:wrap;max-width:calc(100% - 2 * var(--rp-edge))}
+.sc-key-status {padding:11px 13px;background:#ffffff0c;border-radius:18px;overflow-wrap:anywhere}
+.sc-key-status p {color:var(--rp-sub);margin:5px 0}
+.sc-key-status .mic-buttons {margin-top:8px}
+.room-ui-top .rp-sheet[data-center=true] {
+  inset:auto 0 calc(clamp(16px,3.6vh,44px) + 68px);margin-inline:auto;
+  width:min(394px,calc(100vw - 20px));max-height:min(620px,calc(100dvh - 165px));border-radius:26px;
+  transform-origin:50% 100%;animation:none;
+}
+.room-ui-top .rp-sheet[data-center=true] .rp-heading {padding-block:11px 8px}
+.room-ui-top .rp-sheet[data-center=true] .rp-heading h2 {font-size:18px;font-weight:600}
+.rp-sheet[data-center=true] .rp-scroll {padding:12px 16px 16px}
+.rp-sheet[data-center=true] .rp-stream:empty {display:none}
+.sc-grid {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.sc-grid button,.sc-person button {
+  display:flex;align-items:center;justify-content:flex-start;gap:8px;
+  padding:10px 12px;border-radius:15px;min-height:42px;background:#ffffff10;
+}
+.sc-grid svg,.sc-person svg {width:17px;height:17px;stroke-width:1.75;flex:none}
+.sc-grid button:hover,.sc-person button:hover {background:#ffffff24}
+.sc-grid button:active,.sc-person button:active {transform:scale(.98)}
+.room-shell:has(.rp-sheet[data-center=true]:not([hidden])) .sc-range {visibility:hidden}
+.room-shell:has(.rp-sheet[data-center=true]:not([hidden])) .sc-shelf {pointer-events:none}
+
+.sc-member-anchor {position:absolute;inset:0 auto auto 0;width:min(265px,calc(100% - 20px));max-height:calc(100% - 20px);z-index:8;visibility:hidden;cursor:auto}
+.sc-member-anchor[hidden] {display:none}
+.sc-person {padding:14px;border-radius:22px;font-size:13px;max-height:calc(100dvh - 100px);overflow:auto;overscroll-behavior:contain;animation:sc-open .18s var(--rp-ease)}
+.sc-person header,.sc-gain,.sc-person footer {display:flex;align-items:center;gap:7px}
+.sc-person header>div {flex:1;min-width:0}
+.sc-person strong {display:block;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;font-size:15px}
+.sc-person small {color:#c7cbd2;font-size:12px}
+.sc-person button {font-size:12px;padding:7px;min-height:32px;justify-content:center;border-radius:14px}
+.sc-person header button,.sc-gain button {border-radius:50%;width:32px;flex:none}
+.sc-person footer button {flex:1}
+.sc-person footer {margin-top:10px}
+.sc-person :focus-visible {outline:2px solid var(--rp-warm)}
+.sc-person button {transition:background-color .12s,transform .09s}
+.sc-gain {margin-top:10px}
+.sc-gain input {min-width:0;flex:1;accent-color:var(--rp-warm)}
+.sc-gain output {min-width:38px;text-align:right}
+.room-shell:has(.sc-member-anchor:not([hidden])) .sc-range {visibility:hidden}
+.room-shell:has(.sc-fixture-hint[data-visible=true],.sc-arm-panel[data-visible=true]) .sc-range:not(:focus-within):not(:has([data-recording],[data-playback-issue])) {
+  visibility:hidden;
+}
+@keyframes sc-open {from {opacity:0;transform:perspective(800px) translateY(10px) rotateX(4deg) scale(.98)}}
+
+@media(max-width:670px) {
+  .rp-tools .rp-mic span {display:none}
+  .rp-bottom .rp-tools {gap:2px}
+  .rp-tools button,.rp-tools .rp-start>button:first-child {padding-inline:9px}
+  .rp-tools .rp-start .sc-volume {width:68px;margin-right:9px}
+  .sc-shelf {padding:6px 10px}
+  .sc-shelf .rp-meta {gap:3px}
+  .sc-shelf .rp-meta strong {font-size:12px}
+  .sc-shelf[data-tight=true] .sc-play {gap:6px}
+  .sc-shelf[data-tight=true] .sc-play[data-live=true] .sc-step {display:none}
+  .sc-shelf .sc-timeline {gap:7px}
+  .sc-shelf .sc-title {font-size:12px}
+}
+@media(max-width:500px) {
+  .rp-bottom .rp-tools {gap:0}
+  .rp-tools .rp-start .sc-volume,.rp-tools .sc-full {display:none}
+  .rp-tools button,.rp-tools .rp-start>button:first-child {min-height:36px;padding-inline:9px}
+  .sc-shelf .rp-meta {font-size:11px}
+  .sc-shelf .rp-meta button {padding-inline:7px}
+  .sc-shelf[data-playing=false] .rp-meta .rp-primary span {display:inline}
+  .sc-shelf[data-playing=true] .rp-meta strong {flex-basis:100%}
+  .sc-shelf[data-rail=true],.sc-shelf[data-tight=true][data-rail=true] {padding-inline:12px}
+  .sc-play {font-size:11px}
+  .sc-shelf[data-tight=true] .sc-play {padding-right:32px}
+  .sc-shelf[data-tight=true] .sc-timeline {gap:6px}
+  .sc-shelf[data-tight=true] .sc-play button.sc-step {display:none}
+  .sc-play[data-live=true] {display:flex;flex-wrap:wrap;gap:4px;padding-right:0}
+  .sc-play[data-live=true] .sc-title {display:none}
+  .sc-play[data-live=true] .sc-extra {order:0;margin:0 36px 0 auto}
+  .sc-play[data-live=true] .sc-timeline {flex:1 0 100%}
+  .sc-shelf[data-tight=true] .sc-play[data-live=true] {padding-right:0}
+  .sc-shelf[data-tight=true] .sc-play[data-live=true] .sc-timeline {flex:1 0 100%}
+  .sc-shelf[data-tight=true] .sc-play[data-live=true] .sc-extra {order:0;margin-right:36px}
+  .sc-extra button:first-child {padding-inline:7px}
+  .sc-extra button {font-size:11px}
+  .sc-live {top:86px}
+}
+@media(max-width:345px){
+  .rp-tools .sc-chat {display:none}
+  .sc-play {gap:3px}
+  .sc-track {min-width:26px}
+  .sc-shelf[data-tight=true] .sc-more {width:26px}
+  .sc-grid {gap:5px}
+  .sc-grid button {padding-inline:7px}
+}
+@media(max-height:475px) {
+  .rp-bottom {gap:7px;padding-bottom:9px}
+  .room-ui-top .rp-sheet[data-center=true] {bottom:66px;max-height:calc(100dvh - 76px)}
+  .sc-shelf {max-height:calc(100dvh - 160px);overflow-y:auto}
+}
+@media(prefers-reduced-motion:reduce){
+  .sc-person,.sc-person button,.room-ui-top .rp-sheet[data-center=true] {animation:none;transition:none}
+}
+[data-ui-motion=false] :is(.sc-person,.sc-person button,.rp-sheet,.rp-controls *,.rp-sheet *) {transition:none!important;animation:none!important}
+.room-shell[data-free-look] .room-stage-main canvas {cursor:none}
+.room-shell[data-free-look=native] .room-stage-main > :not(.grid),
+.room-shell[data-free-look=native] .room-stage-main .grid > * {pointer-events:none}
+.room-shell[data-free-look=native] .room-stage-main {cursor:none}
+.room-shell[data-free-look] .rp-controls :is(.rp-top,.rp-bottom) {
+  opacity:0;visibility:hidden;transition:opacity 160ms ease-out;
+}
+.room-shell[data-panel] .sc-look-hint {visibility:hidden}
+.sc-look-hint {
+  position:absolute;top:11%;left:50%;transform:translateX(-50%);z-index:9;
+  border-radius:24px;padding:8px 16px;color:#f7f6f5;text-align:center;
+  font-size:13px;pointer-events:none;width:max-content;max-width:92%;
+}
+
+/* One backdrop per floating surface. Controls inside only tint that glass.
+   Compress luminance before tinting so a bright movie cannot wash out text. */
+.room-shell {
+  --sc-light:saturate(1.48) contrast(.78) brightness(.77);
+  --sc-reflection:rgb(204 223 255 / .13);
+  --sc-frost:rgb(19 23 32 / .30);
+}
+.room-shell[data-lamps=true] {
+  --sc-reflection:rgb(255 231 202 / .17);
+  --sc-frost:rgb(29 30 35 / .27);
+}
+.room-shell :is(.sc-glass,.rp-sheet[data-center=true]) {
+  --rp-sub:#e4e6ebd6;
+  --rp-warm:#ffdbad;
+  border:0;
+  background:
+    radial-gradient(ellipse 94% 82% at 10% -20%,var(--sc-reflection),transparent),
+    radial-gradient(ellipse 84% 100% at 112% 110%,#d4e8ff0f,transparent),
+    linear-gradient(150deg,#fcfcff10,#b7c6e902 55%,#080e181f),var(--sc-frost);
+  backdrop-filter:blur(var(--sc-blur,17px)) var(--sc-light);
+  box-shadow:inset 0 5px 12px -9px #ffffff55,inset 0 -8px 18px -14px #080c1630,
+    0 6px 18px #02040d1a,0 22px 52px -14px #0005164d;
+}
+.room-shell .rp-sheet[data-center=true] {
+  --sc-blur:17px;
+  --sc-frost:rgb(19 23 33 / .27);
+  will-change:transform;
+  border-radius:30px;
+}
+.room-shell .rp-sheet[data-center=true] .rp-heading {border:0;flex-shrink:0}
+.room-shell .rp-sheet[data-center=true] .rp-heading .sc-seat-id {
+  font-size:12px;font-weight:500;padding:8px 10px;border-radius:18px;white-space:nowrap;background:#ffdfb51a
+}
+.rp-sheet .sc-options {width:100%;min-width:0;border-radius:18px;background:#ffffff0e;margin-block:6px;font-size:12px}
+.sc-options summary {display:flex;align-items:center;gap:6px;cursor:pointer;padding:12px;border-radius:18px}
+.sc-options summary span {flex:1;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--rp-warm)}
+.sc-options summary svg {flex:none;transition:rotate .2s var(--rp-ease)}
+.sc-options[open]>summary svg {rotate:90deg}
+.sc-options [role=group] {display:grid;gap:3px;padding:0 6px 6px}
+.sc-options button {border-radius:14px;min-height:35px;padding:6px 10px;text-align:left;overflow-wrap:anywhere}
+.sc-options button[aria-pressed=true] {color:var(--rp-warm);background:#ffdbad17}
+.sc-options :is(summary,button):hover {background-color:#ffffff14}
+.rp-sheet .sc-member-level .sc-volume {flex:1}
+/* Keep the moving text and the small hover icons on stable layers.
+   No promotion for individual seats, sound cards or the rest of the room. */
+.rp-sheet[data-center=true]:not([hidden]) .rp-scroll,
+.rp-sheet[data-page=chat] .rp-scroll>.flex {will-change:transform}
+.rp-sheet[data-center=true] .sc-launch button>svg {will-change:scale}
+.rp-sheet[data-page=chat] [data-chat-log] {height:clamp(130px,29vh,270px);flex:none}
+.rp-sheet[data-page=chat] .rp-scroll>.h-full {height:auto}
+/* Keep icon runs out of the localized text fallback chain. */
+.rp-sheet .rp-emoji {font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif;font-weight:400}
+.rp-sheet[data-center=true] .rp-scroll :is(.border,.border-t) {border-color:transparent}
+.rp-sheet[data-center=true] .rp-scroll :is(.text-zinc-500,.text-zinc-400) {color:var(--rp-sub)}
+.rp-sheet[data-center=true] .rp-scroll :is(.bg-zinc-800,.bg-zinc-900,.bg-zinc-950) {background-color:#ffffff10}
+.rp-sheet[data-center=true] .rp-scroll :is(input[type=text],select) {background:#10152366;color:#fff}
+.rp-sheet[data-center=true] option {background:#232730}
+.rp-sheet[data-center=true] .rp-scroll :is(button,summary,input[type=text],input[type=file])[data-aimed=true] {background-color:#fff3dd30}
+.rp-sheet .sc-seat-map {padding:3px 4px;font-size:13px}
+.sc-map-screen {
+  color:#dcecff;letter-spacing:.35em;text-align:center;font-size:12px;margin:0 12% 22px;
+  padding:7px 0 10px;border-radius:50%;background:radial-gradient(ellipse at bottom,#baddff24,transparent 70%);
+  box-shadow:0 8px 3px -7px #d9ebff,0 13px 16px -12px #bce1ff;
+}
+.sc-seat-row {display:grid;grid-template-columns:26px repeat(7,minmax(0,1fr));gap:clamp(3px,1.3vw,7px);align-items:center;margin-block:9px}
+.sc-seat-row span {font-size:11px;color:var(--rp-sub)}
+.sc-seat-row button {
+  min-width:0;min-height:35px;border-radius:14px 14px 9px 9px;font-size:12px;font-variant-numeric:tabular-nums;
+  color:#fff;background:linear-gradient(to top,#ffffff16 2px,transparent 4px),linear-gradient(#ffffff24,#ffffff14);
+  transition:background-color .16s,scale .2s var(--rp-ease)
+}
+.sc-seat-row button:disabled {color:#d0d3df99;background:#11131e44;box-shadow:none}
+.sc-seat-row button[aria-pressed=true] {background:#ffdaad;color:#352617;font-weight:650;box-shadow:0 2px 16px #ffce9126}
+.sc-seat-row button:enabled:is(:hover,[data-aimed=true]) {background-color:#b8e3ff44;scale:1.06}
+.sc-seat-map p {text-align:center;color:var(--rp-sub);margin:16px 0 7px;font-size:12px}
+.sc-overview {margin:2px 0}
+@media(prefers-reduced-motion:no-preference){
+  html:not([data-ui-motion=false]) .rp-sheet details::details-content {
+    interpolate-size:allow-keywords;block-size:0;overflow:clip;
+    transition:block-size .28s var(--rp-ease),content-visibility .28s allow-discrete;
+  }
+  html:not([data-ui-motion=false]) .rp-sheet details[open]::details-content {block-size:auto}
+}
+.room-shell .rp-sheet[data-center=true] .rp-choice {background:#0c101e36;border-radius:19px}
+.room-shell .rp-sheet[data-center=true] .rp-choice button {border-radius:16px}
+.room-shell .rp-sheet[data-center=true] .rp-choice button[aria-pressed=true] {
+  background:#ffffff24;color:#fff;box-shadow:0 3px 10px #0002;
+}
+.room-shell .rp-sheet[data-center=true] :is(.rp-link,.rp-action) {border-radius:18px}
+.room-shell .rp-sheet[data-center=true] .rp-level {padding-inline:10px}
+.room-shell .rp-sheet[data-center=true] .rp-scroll {padding:9px 17px 16px}
+.room-shell .rp-sheet[data-center=true] .rp-heading button {border-radius:50%;background:#ffffff0f}
+.room-shell .rp-sheet[data-center=true] .rp-heading button:hover {background:#ffffff25}
+.room-shell .sc-fixture-hint {--sc-blur:17px}
+.room-shell .sc-shelf {--sc-blur:25px}
+.sc-receiver {
+  padding:9px 10px 4px;margin:4px 0 12px;border-radius:23px;
+  background:linear-gradient(125deg,#cee5ff16,transparent 75%),#10142434;
+}
+.sc-receiver-head,.sc-receiver-volume {display:flex;align-items:center;gap:8px;min-width:0}
+.sc-receiver-head {padding:2px 6px;min-height:40px}
+.sc-receiver-head>svg,.sc-receiver-head>[role=status] {flex:none;color:var(--rp-warm)}
+.sc-receiver-head>div {flex:1;min-width:0}
+.sc-receiver-head strong {display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-weight:550}
+.sc-receiver-head small,.sc-receiver .rp-toggle small {display:block;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.sc-receiver .rp-choice {margin-bottom:0}
+.sc-watch-modes button {min-height:34px;padding-inline:5px}
+.sc-receiver-volume>button {display:grid;place-items:center;flex:none;width:34px;height:34px;border-radius:50%;background:#ffffff0d}
+.sc-receiver-volume>button[aria-pressed=true] {color:var(--rp-warm)}
+.sc-receiver-volume .rp-level {flex:1;min-width:0;white-space:nowrap}
+.sc-receiver .rp-toggle {min-height:36px;padding-block:4px}
+.sc-receiver .rp-toggle span {min-width:0}
+.sc-status-stack {
+  position:absolute;inset:64px 12px auto;z-index:30;pointer-events:none;
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+}
+.sc-status-stack>.sc-glass {
+  --sc-frost:#151c2cd9;color:var(--rp-warm);max-width:min(100%,480px);border-radius:19px;
+  font-size:13px;line-height:1.5;padding:8px 16px;text-align:center;overflow-wrap:anywhere;
+}
+.sc-status-stack>[role=alert] {color:#ffd5d3}
+@media(max-width:390px){
+  .sc-receiver {padding-inline:6px}
+  .sc-receiver-volume,.sc-receiver-volume .rp-level {gap:4px}
+  .sc-receiver .sc-watch-modes button {font-size:12px;padding-inline:3px}
+}
+/* Give saturated, fast-changing frames less influence than the idle hall. */
+.room-shell:has(.sc-shelf[data-playing=true]) {
+  --sc-light:saturate(1.04) contrast(.78) brightness(.65);
+}
+.room-shell:has(.sc-shelf[data-playing=true]) .rp-sheet[data-center=true] {
+  --sc-blur:21px;
+  --sc-frost:rgb(17 21 31 / .34);
+}
+@supports not (backdrop-filter:blur(1px)) {
+  .room-shell :is(.sc-glass,.rp-sheet[data-center=true]) {background:#242830}
+}
+.rp-bottom .rp-tools {transform:perspective(940px) rotateX(7deg)}
+/* The world anchor supplies parallax. Keep the filtered surface affine
+   so each change of content does not need a perspective render pass. */
+.room-ui-top .rp-sheet[data-center=true] .rp-heading {padding-inline:20px 12px}
+.rp-sheet .sc-seat-id {display:flex;gap:5px;align-items:center;color:var(--rp-warm);font-variant-numeric:tabular-nums}
+.sc-onstage {display:flex;align-items:stretch;gap:9px;margin-bottom:7px}
+.sc-onstage button {display:flex;align-items:center;justify-content:center;gap:7px;flex:1;min-width:0;min-height:46px;font-size:13px;border-radius:16px;background:#ffffff10;margin:0}
+.sc-onstage button:first-child {background:#9ed0e020;color:#ceebf3}
+.sc-onstage svg {width:17px;height:17px;flex:none}
+.sc-onstage button:hover {background:#ffffff2e}
+.sc-onstage button:first-child svg:last-child {width:13px}
+.sc-launch {grid-template-columns:repeat(3,1fr);gap:9px;margin-top:12px}
+.sc-launch button {
+  flex-direction:column;align-items:center;justify-content:center;
+  padding:11px 2px;gap:8px;font-size:12px;min-height:72px;
+  border-radius:19px;
+  background:linear-gradient(155deg,#f4f7ff0a,transparent 78%),#ffffff0e;
+  transition:transform .2s var(--rp-ease),background-color .2s;
+}
+@media(min-width:371px){
+  .sc-launch {grid-template-columns:repeat(6,1fr)}
+  .sc-launch button {grid-column:span 2}
+  .sc-launch:has(>button:last-child:nth-child(3n+1)) button:nth-last-child(-n+4),
+  .sc-launch:has(>button:last-child:nth-child(3n+2)) button:nth-last-child(-n+2) {grid-column:span 3}
+}
+.sc-launch .sc-share:has(small) {gap:2px;padding-block:6px}
+.sc-launch .sc-share small {font-size:11px}
+.sc-share-info {padding:10px 15px 20px;text-align:center}
+.sc-share-info svg {margin:0 auto 12px;color:var(--rp-warm);width:30px;height:30px;stroke-width:1.6}
+.sc-share-info h3 {font-size:16px;font-weight:550;margin-bottom:7px}
+.sc-share-info p {font-size:13px;line-height:1.65;color:var(--rp-sub)}
+.sc-launch button svg {width:21px;height:21px;color:#f1f4fc}
+.sc-launch button:hover {background-color:#ffffff20}
+.sc-launch button:active {transform:scale(.98)}
+.sc-launch button[aria-pressed=true] {background:#80deba1a;color:#b2f1db}
+.sc-launch button[aria-pressed=true] svg {color:#96edca}
+/* Light follows the pointer within a fixed button. Icon motion never shifts hit areas. */
+.room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button:not(.sc-more,.absolute) {position:relative}
+.room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button:not(:disabled)::before {
+  content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:radial-gradient(ellipse 72px 47px at var(--sc-x,50%) var(--sc-y,50%),#ffffff20,transparent);
+  opacity:0;transition:opacity .22s var(--rp-ease);
+}
+.room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button>svg {
+  transition:scale .2s var(--rp-ease),translate .2s var(--rp-ease);
+}
+@media(hover:hover){
+  .room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button:enabled:hover::before {opacity:1}
+  .room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button:enabled:hover:not(.sc-step)>svg {scale:1.09;translate:0 -1px}
+  .room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button:enabled:active>svg {scale:.96;translate:0 0}
+}
+.sc-grid.sc-inspect,.sc-grid.sc-arm-actions {margin:10px 0 0}
+.sc-inspect button:only-child {grid-column:1/-1}
+.sc-inspect button,.sc-arm-actions button {justify-content:center;font-size:13px;padding-inline:5px}
+.sc-fixture-hint,.sc-return {position:absolute;z-index:9;border-radius:24px;font-size:13px;padding:8px 16px;white-space:nowrap}
+.room-shell .sc-fixture-hint {
+  display:flex;max-width:calc(100% - 12px);align-items:center;gap:13px;min-height:60px;padding:10px 16px;
+  text-align:left;font-size:14px;font-weight:550;line-height:1.32;color:#fff;
+  opacity:0;visibility:hidden;pointer-events:none;transform:translate(-50%,calc(-50% + 6px)) scale(.97);
+  transition:opacity 200ms,transform 280ms var(--rp-ease),visibility 0s 200ms;
+}
+.room-shell .sc-fixture-hint[data-visible=true] {
+  opacity:1;visibility:visible;pointer-events:auto;transform:translate(-50%,-50%);
+  transition-delay:0s;cursor:pointer;
+}
+.sc-fixture-hint small {display:block;color:#f2f4f5ce;font-size:11px;font-weight:400;margin-top:2px}
+.sc-fixture-hint svg {width:22px;height:22px;stroke-width:1.7;color:#ffdcac}
+.sc-fixture-hint svg:last-child {width:16px;color:#ffffffbf}
+.sc-fixture-hint:hover {--sc-reflection:rgb(250 246 240 / .27)}
+.room-shell[data-free-look] .sc-fixture-hint[data-visible=true] {pointer-events:none}
+.room-shell[data-panel] .sc-fixture-hint {visibility:hidden;pointer-events:none}
+.sc-fixture-hint:focus-visible {outline:2px solid var(--rp-warm)}
+.sc-return {top:76px;left:50%;transform:translateX(-50%);cursor:pointer}
+.sc-return:hover {color:var(--rp-warm)}
+.room-shell:is([data-free-look],[data-panel],[data-cinema-idle]) .sc-return {display:none}
+.room-shell:has(.sc-arm-panel[data-visible=true]) .sc-return {display:none}
+.sc-arm-panel {
+  position:absolute;z-index:10;left:var(--arm-x,50%);top:var(--arm-y,50%);
+  translate:-50% -50%;width:min(300px,calc(100% - 20px));padding:12px 14px 14px;
+  border-radius:27px;color:var(--rp-ink);font-size:13px;
+  opacity:0;visibility:hidden;pointer-events:none;
+  transition:opacity 150ms ease,visibility 0s 150ms;
+}
+.room-shell:not([data-panel]) .sc-arm-panel[data-visible=true] {visibility:visible;opacity:1;transition-delay:0s}
+.room-shell:not([data-free-look],[data-panel]) .sc-arm-panel[data-visible=true] {pointer-events:auto}
+.sc-arm-head,.sc-arm-head .sc-seat-id {display:flex;align-items:center;gap:7px}
+.sc-arm-head {justify-content:space-between;padding-left:9px}
+.sc-arm-head .sc-seat-id {font-size:14px;font-weight:550}
+.sc-arm-head .sc-seat-id svg {color:var(--rp-warm)}
+.sc-arm-head .rp-action {width:auto;min-height:34px;margin:0;padding:7px 12px;border-radius:18px;gap:6px}
+.sc-arm-panel .rp-choice {background:#0c101e36;border-radius:20px;margin:9px 0 2px}
+.sc-arm-panel .rp-choice button,.sc-arm-panel .sc-grid button {border-radius:18px}
+.sc-arm-panel .rp-choice button[aria-pressed=true] {background:#ffffff24;color:#fff}
+.sc-arm-panel .rp-level input {height:24px;accent-color:var(--rp-warm)}
+.sc-arm-panel .sc-arm-actions {margin-top:2px}
+.sc-arm-panel :focus-visible {outline:2px solid var(--rp-warm)}
+.sc-sensitivity label {min-width:3em}
+.sc-sensitivity button {border-radius:50%;padding:6px;color:var(--rp-sub)}
+.sc-sensitivity button:hover {background:#ffffff19;color:#fff}
+.sc-mouse-note {display:block;margin:0 10px 6px}
+.sc-aim {
+  position:fixed;left:0;top:0;z-index:55;pointer-events:none;translate:-50% -50%;
+  width:6px;height:6px;border-radius:50%;background:#fff;opacity:0;
+  box-shadow:0 0 3px 1px #110e1c99,0 0 9px #fff9;
+  transition:opacity 155ms ease,transform 70ms var(--rp-ease);
+}
+.sc-aim::after {
+  content:"";position:absolute;inset:-5px;border-radius:50%;opacity:0;scale:.55;
+  background:#ffedcf39;box-shadow:0 0 12px #ffdbaca8;
+  transition:opacity 120ms ease,scale 170ms var(--rp-ease);
+}
+.room-shell[data-free-look] .sc-aim[data-aim=panel] {opacity:var(--aim-presence,.72);transition-duration:85ms,70ms}
+.room-shell[data-free-look] .sc-aim[data-aim=target] {opacity:1;background:#fff5e6;transition-duration:80ms,70ms}
+.sc-aim[data-aim=target]::after {opacity:1;scale:1}
+.sc-aim[data-pressed]::after {scale:.65;background:#ffedcf69;transition-duration:70ms}
+.sc-aim[data-preview] {transition-property:opacity}
+.sc-aim[data-preview]::before {
+  content:attr(data-preview);position:absolute;bottom:21px;left:50%;translate:-50%;
+  font:500 12px/1.4 system-ui;font-variant-numeric:tabular-nums;color:white;white-space:nowrap;
+  padding:5px 11px;border-radius:18px;background:#1c2029ef;box-shadow:0 4px 12px #0003;
+}
+.room-shell[data-free-look] :is(.sc-arm-panel,.sc-shelf,.rp-sheet[data-center=true]) button {
+  transition:background-color 135ms ease,color 120ms ease;
+}
+/* Keep the glow radius fixed while the button tint and icon ease in. */
+.room-shell[data-free-look] button[data-aimed=true] {background-color:#fff4de36;color:#fff;box-shadow:0 0 15px #ffdfab20}
+.room-shell[data-free-look] :is(.sc-arm-panel,.rp-sheet[data-center=true]) button>svg {transition:scale 160ms var(--rp-ease)}
+.room-shell[data-free-look] :is(.sc-arm-panel,.sc-shelf,.rp-sheet[data-center=true]) button[data-aimed=true]:not(.sc-step)>svg {scale:1.07}
+.room-shell[data-free-look] .sc-volume:has([data-aimed=true]) .sc-line i::after,
+.room-shell[data-free-look] .sc-track[data-aimed=true] i::after {box-shadow:0 0 8px #ffdeaeaa}
+.room-shell[data-free-look] .sc-sensitivity input[data-aimed=true] {outline:2px solid #ffdeae80;outline-offset:2px}
+@media(max-width:760px),(max-height:530px){
+  .room-ui-top .rp-sheet[data-center=true],.rp-bottom .rp-tools {transform:none}
+}
+@media(max-width:370px){
+  .sc-launch {grid-template-columns:1fr 1fr}
+  .sc-onstage button {font-size:12px;gap:4px}
+}
+@media(prefers-reduced-transparency:reduce){
+  .room-shell :is(.sc-glass,.rp-tools,.rp-sheet[data-center=true],.sc-return) {background:#1c1f25;backdrop-filter:none}
+}
+[data-ui-motion=false] .room-shell .sc-line::before,
+[data-ui-motion=false] .room-shell .sc-line i::before,
+[data-ui-motion=false] .room-shell .sc-line i::after,
+[data-ui-motion=false] .room-shell .sc-aim::after,
+[data-ui-motion=false] .room-shell :is(.sc-arm-panel,.sc-arm-panel *,.sc-aim,.sc-fixture-hint) {transition:none!important}
+[data-ui-motion=false] .room-shell :is(.rp-tools,.sc-arm-panel,.sc-shelf,.rp-sheet[data-center=true]) button>svg {scale:none!important;translate:none!important}
+[data-ui-motion=false] .room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button::before {display:none}
+@media(prefers-reduced-motion:reduce){
+  .room-shell .sc-aim::after,.room-shell :is(.sc-arm-panel,.sc-arm-panel *,.sc-aim,.sc-fixture-hint),.room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) *,
+  .sc-line::before,.sc-line i::before,.sc-line i::after {transition:none!important}
+  .room-shell :is(.rp-tools,.sc-arm-panel,.sc-shelf,.rp-sheet[data-center=true]) button>svg {scale:none!important;translate:none!important}
+  .room-shell :is(.rp-tools,.sc-shelf,.rp-sheet[data-center=true]) button::before {display:none}
+  .room-ui-top .rp-sheet[data-center=true],.sc-launch button:hover {transform:none}
+  .sc-shelf {transform:translateX(-50%)}
+}
+[data-ui-motion=false] .room-ui-top .rp-sheet[data-center=true],
+[data-ui-motion=false] .sc-launch button:hover {transform:none}
+[data-ui-motion=false] .sc-shelf {transform:translateX(-50%)}
+
+/* The projection owns the position. Keep the safe-area layout for menus
+   and notices which must stay reachable even with the stage behind us. */
+.room-shell .sc-shelf[data-placement=world]:not([data-expanded=true],:has([data-recording],[data-playback-issue])) {
+  left:var(--screen-x);top:var(--screen-y);
+  box-shadow:inset 0 8px 19px -14px rgb(255 247 234 / var(--stage-glow,.13)),
+    0 10px 14px -8px #02051042,0 23px 32px -12px #07081355;
+}
+.sc-shelf[data-placement=world][data-rail=true] {width:min(var(--rail-width),calc(100% - 20px))}
+.sc-shelf[inert] {visibility:hidden;pointer-events:none;opacity:0}
+.room-shell:is([data-pinned],[data-free-look],[data-look-return]) .rp-sheet[data-center=true] {
+  inset:0 auto auto 0;
+  translate:calc(50vw - 50%) calc(50vh - 50%);margin:var(--sheet-rise,0px) 0 0;
+  transform-origin:center;
+}
+.room-shell[data-pinned] .rp-sheet[data-center=true] {
+  --sc-reflection:rgb(255 241 219 / var(--stage-glow,.13));
+}
+.sc-pose-hint {color:var(--rp-sub);font-size:12px;line-height:1.6;margin:8px 10px 12px}
+.sc-aim-close {display:none}
+.room-shell[data-free-look] .rp-sheet[data-center=true] {pointer-events:none}
+.room-shell[data-free-look] .rp-sheet[data-center=true] * {pointer-events:none}
+.room-shell[data-free-look] .rp-sheet[data-center=true] .sc-aim-close {display:inline;white-space:nowrap}
+.room-ui-top .rp-sheet[data-center=true] .rp-heading h2 {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:390px) {
+  .room-shell[data-free-look] .rp-sheet[data-center=true] .sc-aim-close {display:none}
+  .room-ui-top .rp-sheet[data-center=true] .rp-heading {margin-inline:6px;padding-inline:8px;gap:5px}
+  .room-ui-top .rp-sheet[data-center=true] .rp-heading h2 {font-size:16px}
+  .room-ui-top .rp-sheet[data-center=true] .rp-heading small {white-space:nowrap}
+}
+.room-shell[data-free-look] .rp-sheet[data-center=true] .rp-level input[type=range] {height:22px}
+.room-shell[data-free-look] .rp-toggle:has([data-aimed=true]) {background:#fff4de21}
+.room-shell[data-free-look] .rp-sheet select[data-aimed=true] {background:#ffffff30}
+.room-shell[data-look-return] .rp-controls :is(.rp-top,.rp-bottom) {visibility:hidden;pointer-events:none}
+.room-shell[data-look-return] .rp-controls :is(.rp-top,.rp-bottom) * {pointer-events:none}
+.room-shell[data-free-look] .sc-shelf[data-placement=world][data-expanded=true] {
+  left:var(--screen-x);top:calc(var(--screen-y) + var(--closed-height,56px) - var(--shelf-height,56px));
+}
+.room-shell[data-free-look][data-panel] .rp-controls .sc-shelf {visibility:hidden}
+/* Show just the rail under the gaze ray. Ignore the physical cursor while turning. */
+.room-shell[data-free-look]:not([data-panel]):not(:has(.sc-fixture-hint[data-visible=true],.sc-arm-panel[data-visible=true])) .rp-bottom:has(.sc-shelf[data-placement=world][data-gaze=true]:not([inert])) {
+  opacity:1!important;transform:none!important;
+}
+.room-shell[data-free-look]:not([data-panel]) .sc-shelf[data-placement=world][data-gaze=true]:not([inert]) {
+  visibility:visible;pointer-events:none;
+}
+.room-shell[data-free-look] .rp-controls .sc-shelf * {pointer-events:none}
+.room-shell[data-free-look] .sc-shelf[data-gaze=true]::before {
+  content:"左键操作 · 右键控制中心";position:absolute;top:calc(100% + 12px);left:50%;translate:-50%;
+  font-size:12px;color:#f5f5f6;text-shadow:0 1px 6px #000;background:#13151a80;
+  border-radius:18px;padding:5px 12px;white-space:nowrap;
+}
+@media(min-height:476px){
+  .room-shell .sc-shelf[data-placement=world]::after {
+    content:"";position:absolute;pointer-events:none;inset:100% 7% auto;height:18px;
+    background:radial-gradient(ellipse at center,#03071248,transparent 69%);
+  }
+}

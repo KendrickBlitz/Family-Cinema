@@ -1,16 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRoomInvite } from '../src/utils/roomInvite.ts';
+import { parseRoomInvite, roomInviteLink, smartEndpoint } from '../src/utils/roomInvite.ts';
 import { NetworkSampler, estimateBudget } from '../src/utils/roomNetwork.ts';
+
+test('SEC5 remote smart rooms require secure transport, local test exceptions stay local',()=>{
+  for(const [secure,plain,media] of [['https','http',false],['wss','ws',true]]){
+    assert(smartEndpoint(secure+'://cinema.example:8443/lab',media));
+    assert(smartEndpoint(plain+'://127.0.0.1:3407',media));
+    assert(!smartEndpoint(plain+'://localhost:3407',media,false));
+    for(const value of [plain+'://cinema.example',plain+'://localhost.invalid',
+      secure+'://user@cinema.example',secure+'://cinema.example/?token=x',
+      secure+'://cinema.example/#fragment',secure+'://', 'bad address']){
+      assert(!smartEndpoint(value,media));
+    }
+  }
+});
 
 test('invite parsing stays local and only accepts exact destinations',()=>{
   const base='https://cinema.example/lab';
   const link=base+'/?room=123456#e2ee=secret%2B1';
+  const invite=roomInviteLink(base+'?ignored=1#e2ee=old','123456');
+  assert.equal(invite,base+'/?room=123456');
+  assert.deepEqual(parseRoomInvite(invite,base),{code:'123456',secret:''});
   assert.deepEqual(parseRoomInvite(link,base),{code:'123456',secret:'secret+1'});
   assert.deepEqual(parseRoomInvite('syncstage://join/123456',base),{code:'123456',secret:''});
   for(const value of ['text','syncstage://join/012345','syncstage://join/123456?bad=true',
     'syncstage://join/123456#e2ee=secret',link.replace('example','example.invalid'),
-    link.replace('https://','https://u:p@'),base+'/?room=123456']){
+    link.replace('https://','https://u:p@'),invite+'&room=654321',invite+'#other',invite+'#e2ee=']){
     assert.equal(parseRoomInvite(value,base),undefined);
   }
 });

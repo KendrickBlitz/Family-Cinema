@@ -5,6 +5,7 @@ class VoicePreviewRecorder extends AudioWorkletProcessor {
     this.after = new Float32Array(processorOptions.frames);
     this.position = 0;
     this.done = false;
+    this.port.onmessage = ({data}) => { if (data === 'stop') this.done = true; };
   }
 
   process(inputs) {

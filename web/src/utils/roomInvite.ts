@@ -39,13 +39,37 @@ export async function sealKnock(room:string, guest:string, passphrase:string):Pr
   return { host, iv:encode(iv.buffer), payload:encode(payload) };
 }
 
+export function roomInviteLink(coordinator:string, code:string) {
+  const url=new URL(coordinator);
+  if(!/^[1-9]\d{5}$/.test(code) || !/^https?:$/.test(url.protocol) || url.username || url.password)
+    throw Error('房间地址无效');
+  if(!url.pathname.endsWith('/'))url.pathname+='/';
+  url.search='?room='+code;
+  url.hash='';
+  return url.href;
+}
+
+// Smart rooms only. Classic LAN rooms have a separate transport policy.
+export function smartEndpoint(raw:string,media=false,allowLoopback=true){
+  if(!raw||/[\s\\?#@]/.test(raw))return false;
+  try{
+    const url=new URL(raw);
+    if(raw.startsWith(media?'wss://':'https://'))return true;
+    return allowLoopback&&raw.startsWith(media?'ws://':'http://')&&
+      ['localhost','127.0.0.1','[::1]'].includes(url.hostname);
+  }catch{return false}
+}
+
 export function parseRoomInvite(raw:string, coordinator:string) {
   const app = /^syncstage:\/\/join\/([1-9]\d{5})\/?$/.exec(raw.trim());
   if (app) return {code:app[1],secret:''};
   try {
     const url = new URL(raw.trim());
     if (url.username || url.password || url.origin + url.pathname.replace(/\/$/,'') !== coordinator) return;
-    const code = url.searchParams.get('room');
+    if(!/^\?room=[1-9]\d{5}$/.test(url.search))return;
+    const code = url.searchParams.get('room')!;
+    if(!url.hash)return {code,secret:''};
+    if(!/^#e2ee=[^&#]+$/.test(url.hash))return;
     const secret = new URLSearchParams(url.hash.slice(1)).get('e2ee');
     if (code && /^[1-9]\d{5}$/.test(code) && secret && secret.length<=128) return {code, secret};
   } catch { /* Normal text may be a bare room number. */ }

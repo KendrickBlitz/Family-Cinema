@@ -210,7 +210,7 @@ function shell(add:Add,point:Profile,us:number[],vs:number[],hex:string,back:boo
     const anchor=i<count*2 ? i : loop[(i-count*2)%loop.length];
     return Math.abs(us[anchor%stride]);
   });
-  trimWings(g,station,hex,back?'#426f6b':'#456e6a');
+  trimWings(g,station,hex,back?'#47736f':'#406760');
   return (u,v,reverse=false,rim=0)=>{
     const [i,f]=cell(us,u),[j,h]=cell(vs,v);
     let a=(reverse?count:0)+j*stride+i,b=a+1,c=a+stride,d=c+1;
@@ -236,7 +236,7 @@ function shell(add:Add,point:Profile,us:number[],vs:number[],hex:string,back:boo
 
 function cover(u:number,v:number,reverse=false):[Point,number]{
   const s=Math.abs(u), top=smoothstep(v,.72,1);
-  const width=.439+.048*smoothstep(v,0,.56)-.004*bell(v-.44,.20)-.055*v**10;
+  const width=.439+.048*smoothstep(v,0,.56)-.018*bell(v-.40,.17)-.067*v**10;
   const x=u*width;
   // Continue the sewn channel over the crown, so the end of the
   // leather cut is recessed even where the front tension has eased out.
@@ -265,12 +265,17 @@ function cover(u:number,v:number,reverse=false):[Point,number]{
   // The stitch presses into the hide and rolls off towards each end.
   const track=bell(s-stitchU,.009)*smoothstep(v,.08,.14)*(1-smoothstep(v,.88,.915))
     +bell(join-.018,.004)*inner*smoothstep(seamU-s,.024,.06);
-  const depth=z-roll-crown-wing+edge+channel+tuck+pleat+.0013*track;
+  // Three softly fluted lumbar pads run into a floating shoulder roll.
+  // The recesses take material away from the hip and head contact envelope.
+  const split=bell(s-(.34+.085*v),.051)*inner*smoothstep(v,.04,.18)*(1-smoothstep(v,.56,.68));
+  const pillow=bell(v-.81,.14)*inner;
+  const fold=bell(v-(.32-.065*s*s),.034)*inner;
+  const depth=z-roll-crown-wing+edge+channel+tuck+pleat+.0013*track+.018*split+.009*fold+.009*pillow*s*s;
   // Tight seat joins and a wider soft contact where the cushion
   // presses against the bolster. Keep the crown clear of the lower shadow.
   const crease=1-.38*joinDepth-.61*bell(side,.021)*tension-.56*bell(join,.017)*inner;
   const contact=(1-.31*bell(v-.037,.093))*(1-.15*bell(side,.068)*tension);
-  const occlusion=crease*contact*(1-.23*track);
+  const occlusion=crease*contact*(1-.23*track)*(1-.46*split-.31*fold+.23*pillow);
   return [[x,y,depth],occlusion];
 }
 
@@ -280,10 +285,11 @@ function pad(u:number,v:number,reverse=false):[Point,number]{
   const x=.435*u*(1-.09*end**8),z=-.073+.38*t*(1-.088*s**8);
   const seam=bell(s-seamU,.033);
   if(reverse)return [[x*.987,-.175+.028*(s**14+end**14),z],.78];
-  const y=-.016-.015*t+.039*s*s+.012*bell(s-.862,.099)
+  const tuck=bell(s-.38,.045)*smoothstep(v,.02,.15)*(1-smoothstep(v,.48,.76));
+  const y=-.016-.015*t-.013*tuck+.039*s*s+.012*bell(s-.862,.099)
     -.014*seam-.078*s**18-.068*end**16-.017*bell(v,.115);
   const contact=(1-.56*smoothstep(v,.55,.84))*(1-.23*smoothstep(s,.86,1));
-  return [[x,y,z],(1-.54*seam)*contact];
+  return [[x,y,z],(1-.54*seam-.32*tuck)*contact];
 }
 
 function pathAt(fn:(t:number)=>[number[],number?],samples=65){
@@ -342,11 +348,11 @@ export function tailor(add:Add,lod:0|1|2|3,next?:SeatPattern):SeatPattern{
     lod===1?[0,.15,.32,.49,.62,jointV,.74,.838,.95,1]:
     lod===2?[0,.11,.2,.38,.48,.6,.652,jointV,.707,.77,.85,.92,.95,.98,1]:
     stations(32,[.01,.03,.625,.65,.666,.672,.678,.684,.69,.696,.709,.74,.935,.95,.963,.98,.993,.999]);
-  const cloth=shell(add,cover,us,vs,'#263e52',true,high?8:2,lod,next?.cloth);
+  const cloth=shell(add,cover,us,vs,'#3b5364',true,high?8:2,lod,next?.cloth);
   const lip=high?stations(16,[.004,.016,.036,.055,.95,.98,.996]):
     lod===0?[0,.14,.8,1]:[0,.016,.09,.32,.72,.94,1];
   const seatUs=high?us:lod===0?[-1,-seamU,0,seamU,1]:[-1,-.94,-.85,-seamU,-.5,0,.5,seamU,.85,.94,1];
-  const cushion=shell(add,pad,seatUs,lip,'#334d5f',false,high?6:2,lod,next?.cushion);
+  const cushion=shell(add,pad,seatUs,lip,'#395667',false,high?6:2,lod,next?.cushion);
   if(!lod)return {cloth,cushion};
   // Keep the piping on its matching low-detail curve throughout the blend.
   // Interpolate the ring centres, retaining the small circular section.
@@ -395,8 +401,8 @@ export function tailor(add:Add,lod:0|1|2|3,next?:SeatPattern):SeatPattern{
       welt(.824+(pipingU-.824)*Math.sin(a),.89+.06*Math.cos(a));
     }
   }
-  const backCord=cord(new THREE.CatmullRomCurve3(border),.0036,high?180:40,true,'#345956');
-  const lipCord=cord(pathAt(t=>[cushion(1.96*t-.98,.016).p.toArray()]),.0035,high?64:20,false,'#305654');
+  const backCord=cord(new THREE.CatmullRomCurve3(border),.0036,high?180:40,true,'#ba9972');
+  const lipCord=cord(pathAt(t=>[cushion(1.96*t-.98,.016).p.toArray()]),.0035,high?64:20,false,'#957d60');
   if(high)sew(add,[
     t=>[-stitchU,.097+.806*t],
     t=>[stitchU,.097+.806*t],

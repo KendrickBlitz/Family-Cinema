@@ -15,15 +15,17 @@ handle_path /lab/* {
 			reverse_proxy cinema-lab-livekit:7880
 		}
 	}
-	@account path /api/account /passkey /passkey/browser
+	@account path /api/account /api/chat /passkey /passkey/browser
 	handle @account {
 		reverse_proxy cinema-lab:3407 {
 			header_up X-SyncStage-Client {remote_host}
 		}
 	}
-	@lab path /api/health /api/rooms /api/sounds /socket.io/* /uploads/sounds/*
+	@lab path /api/updates/* /api/update-result /api/health /api/rooms /api/sounds /socket.io/* /uploads/sounds/*
 	handle @lab {
-		reverse_proxy cinema-lab:3407
+		reverse_proxy cinema-lab:3407 {
+			header_up X-SyncStage-Client {remote_host}
+		}
 	}
 	respond / "SyncStage Lab - Paste this complete invitation link into the Windows lab client." 200
 	respond 404

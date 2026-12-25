@@ -75,14 +75,18 @@ export function createScenePass(renderer:THREE.WebGLRenderer){
       }).catch(()=>{failed=true}).finally(()=>{loading=false});
     }
   }
-  function release(){
+  function releaseTarget(){
     cache.invalidate();
-    requestSmaa(false);
+    filtered=false;
     if(target){
       blend.uniforms.environment.value=null;
       target.dispose();
       target=undefined;
     }
+  }
+  function release(){
+    requestSmaa(false);
+    releaseTarget();
   }
   function prepare(width:number,height:number,scale:number,compensated:boolean){
     const w=Math.max(1,Math.round(width*scale)), h=Math.max(1,Math.round(height*scale));
@@ -116,7 +120,7 @@ export function createScenePass(renderer:THREE.WebGLRenderer){
       blend.uniforms.stepUV.value.set(scale>1 ? .25/width:0,scale>1 ? .25/height:0);
       if(target && target.width===w && target.height===h && target.samples===ms && target.texture.type===type)
         return true;
-      release();
+      releaseTarget();
       target=new THREE.WebGLRenderTarget(w,h,{
         samples:ms, type, colorSpace:fp16?THREE.LinearSRGBColorSpace:THREE.SRGBColorSpace, generateMipmaps:false,
         resolveDepthBuffer:false, resolveStencilBuffer:false

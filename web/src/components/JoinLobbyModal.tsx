@@ -17,12 +17,14 @@ import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
 import type { AuthSessionBundle, FanAvatar } from '../types';
 import { computeE2eeFingerprint, generateRandomPassphrase } from '../utils/e2eeCrypto';
 import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
-import { normalizeServerAddress } from '../utils/serverAddress';
+import { localHostCredential, normalizeServerAddress, passwordForServer } from '../utils/serverAddress';
 import './LobbyHome.css';
 
 import type { RoomEntryPhase } from './RoomEntryTransition';
 
 interface JoinLobbyModalProps {
+  initialInvite?:import('../hooks/useCinemaFriends').InvitationIntent;
+  clearInvite:()=>void;
   account: AccountModel;
   onAuthenticated: (bundle: AuthSessionBundle) => void;
   favoriteTeam?: FavoriteTeam;
@@ -103,7 +105,7 @@ function ConnectionChoices({ slot, onChange, title }: {
 
 export function JoinLobbyModal({
   onAuthenticated, favoriteTeam, onOpenTeam, appVersion, update, entryPhase = 'idle',
-  avatar, onOpenSettings, account,
+  avatar, onOpenSettings, account, initialInvite,clearInvite,
 }: JoinLobbyModalProps) {
   const {lobby}=useSyncExternalStore(listenMotion,getMotion);
   const desktop = window.syncstageDesktop;
@@ -111,7 +113,8 @@ export function JoinLobbyModal({
   const openFirewallPorts = desktop?.openFirewallPorts;
   const pickMoviesFolder = desktop?.pickMoviesFolder;
   const stopLocalServer = desktop?.stopLocalServer;
-  const [lab, setLab] = useState(() => Boolean(coordinator && (!initialPassphrase() || new URLSearchParams(location.search).has('room'))));
+  const [directed,setDirected]=useState(initialInvite);
+  const [lab, setLab] = useState(() => Boolean(initialInvite||coordinator && (!initialPassphrase() || new URLSearchParams(location.search).has('room'))));
   const [labBusy, setLabBusy] = useState(false);
   const [task, setTask] = useState<RoomTask>(() => (desktopMode || coordinator) && !initialPassphrase() ? 'host' : 'guest');
   const [hostSlot, setHostSlot] = useState<EndpointSlot>(() => initialSlot('host'));
@@ -124,7 +127,7 @@ export function JoinLobbyModal({
     setNickname(account.user?.profile.nickname ?? localStorage.getItem('syncstage_nick') ?? '');
   },[account.user?.id,account.user?.profile.nickname]);
   const [note, setNote] = useState('');
-  const [hostPassword, setHostPassword] = useState('');
+  const [hostCredential, setHostCredential] = useState({ url: '', value: '' });
   const [passphrase, setPassphrase] = useState(() => lab ? '' : initialPassphrase());
   const [keyFingerprint, setKeyFingerprint] = useState('');
   const [secretOpen, setSecretOpen] = useState(false);
@@ -148,8 +151,17 @@ export function JoinLobbyModal({
   const slot = task === 'host' ? hostSlot : guestSlot;
   const localCreate = task === 'host' && desktopMode && slot !== 'cloud' && !existingServer;
   const connecting = labBusy || localBusy || hostLogin || checkingConnection || Boolean(guestStatus);
+  const reportLobby = update?.onLobbyState;
+  useEffect(() => {
+    const hosting = localServer && (localServer.starting ||
+      (localServer.running && !localServer.external));
+    reportLobby?.(connecting || directed ? 'connecting' : hosting ? 'hosting' :
+      !localServer && desktop?.getLocalServerStatus ? 'unknown' : 'idle');
+  }, [reportLobby, connecting, directed, localServer, desktop]);
+  useEffect(() => () => reportLobby?.('unknown'), [reportLobby]);
   const serverUrl = task === 'host' && slot === 'lan' && existingServer && manualLocalUrl ? manualLocalUrl : urls[slot];
   const normalizedServer = normalizeServerAddress(serverUrl, slot);
+  const hostPassword = passwordForServer(hostCredential, normalizedServer);
   const checkedHealth = health?.url === normalizedServer && health.tick === healthTick ? health : null;
   const requiresPassphrase = slot === 'cloud'
     || Boolean(localCreate ? localServer?.deployMode === 'cloud' : checkedHealth?.data?.e2eeRequired);
@@ -207,12 +219,14 @@ export function JoinLobbyModal({
 
   function switchTask(next: RoomTask) {
     if (connecting || next === task) return;
+    setHostCredential({url:'',value:''});
     setTask(next);
     clearMessage();
   }
 
   function switchSlot(next: EndpointSlot) {
     if (task === 'host') {
+      setHostCredential({url:'',value:''});
       setHostSlot(next);
       setExistingServer(false);
       setManualLocalUrl('');
@@ -224,6 +238,7 @@ export function JoinLobbyModal({
   }
 
   function updateUrl(value: string) {
+    setHostCredential({url:'',value:''});
     const hash = value.indexOf('#');
     if (hash >= 0) {
       const key = new URLSearchParams(value.slice(hash + 1)).get('e2ee');
@@ -260,6 +275,7 @@ export function JoinLobbyModal({
   async function authenticateHost(url: string, password: string, nick: string) {
     const casual = casualAvatar(nick);
     const response = await fetch(url + '/api/auth/host', {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-SyncStage-Version': clientVersion },
       body: JSON.stringify({ nickname: nick, hostPassword: password, avatar: applyFavoriteTeam(casual, favoriteTeam) }),
@@ -280,7 +296,7 @@ export function JoinLobbyModal({
     setHostSlot('lan');
     setExistingServer(true);
     setManualLocalUrl(status.localUrl);
-    if (!status.external) setHostPassword(status.hostPassword);
+    setHostCredential(localHostCredential(status));
     clearMessage();
   }
 
@@ -289,7 +305,7 @@ export function JoinLobbyModal({
     nick?: string;
     publicMode?: boolean;
   }) {
-    if (!desktop?.startLocalServer || connecting) return;
+    if (!desktop?.startLocalServer || connecting || update?.canEnter?.() === false) return;
     if (enterRoom && !validatePassphrase(requiresPassphrase)) return;
     clearMessage();
     setLocalBusy(true);
@@ -323,7 +339,8 @@ export function JoinLobbyModal({
       setHostLogin(true);
       const healthData = await readHealth(status.localUrl);
       if (!validatePassphrase(Boolean(healthData.e2eeRequired))) return;
-      const password = status.external ? (hostPassword.trim() || status.hostPassword) : status.hostPassword;
+      // A different server now owns the port. Require a fresh, explicit login.
+      const {value: password} = localHostCredential(status);
       if (!password) {
         useLocalAddress(status);
         showError('请输入已有服务的房主管理口令。', 'lobby-password');
@@ -405,7 +422,7 @@ export function JoinLobbyModal({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (connecting) return;
+    if (connecting || update?.canEnter?.() === false) return;
     clearMessage();
     const nick = nickname.trim() || (localCreate ? '房主' : '');
     if (!nick) return showError('请输入你的昵称。', 'lobby-nickname');
@@ -439,8 +456,9 @@ export function JoinLobbyModal({
   }
 
   const openSecret = requiresPassphrase || secretOpen;
-  const hostNeedsPassword = task === 'host' && (!localCreate || (slot === 'lan' && localServer?.external));
-  const submitLabel = task === 'guest' ? '请求加入' : localCreate ? '创建并进入房间' : '以房主身份进入';
+  const hostNeedsPassword = task === 'host' && !localCreate;
+  const submitLabel = task === 'guest' ? '请求加入' : !localCreate ? '以房主身份进入'
+    : slot === 'lan' && localServer?.external ? '连接已有服务' : '创建并进入房间';
 
   const entryExiting = entryPhase === 'exiting' || entryPhase === 'falling' || entryPhase === 'blackout';
   const entryDiving = entryPhase === 'falling' || entryPhase === 'blackout';
@@ -458,7 +476,8 @@ export function JoinLobbyModal({
         <span className="lobby-brand"><Film size={20} aria-hidden="true" /><span>SyncStage 3D</span></span>
         <div className="lobby-header__actions">
           {update?.version && <span className="lobby-update-notice"><UpdateButton {...update} /></span>}
-          {account.available && <AccountCenter model={account} nickname={nickname} disabled={connecting||entryExiting} />}
+          {account.available && <AccountCenter model={account} nickname={nickname} disabled={connecting||entryExiting}
+            onGo={intent=>{setLab(true);setDirected(intent)}}/>}
           <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={onOpenSettings}>
             <Settings2 size={17} aria-hidden="true" /><span>设置</span>
           </button>
@@ -477,7 +496,8 @@ export function JoinLobbyModal({
               <button type="button" aria-pressed={task === 'host'} disabled={connecting} onClick={() => switchTask('host')}><Plus size={17} /> 创建房间</button>
               <button type="button" aria-pressed={task === 'guest'} disabled={connecting} onClick={() => switchTask('guest')}><DoorOpen size={17} /> 加入房间</button>
             </div>}
-            {lab ? <RoomLabEntry accountHosting={!!(account.user?.mailEnabled||account.policy?.mailEnabled)}
+            {lab ? <RoomLabEntry canEnter={update?.canEnter} accountHosting={!!(account.user?.mailEnabled||account.policy?.mailEnabled)}
+              directed={directed} viewer={account.user?.handle} onConsume={()=>{setDirected(undefined);clearInvite()}}
               canHost={account.user?.links.some(item=>!!item.active)} signedIn={!!account.user} avatar={avatar} team={favoriteTeam} nickname={nickname} onNickname={setNickname}
               onClassic={(address,mode) => {
                 clearMessage();
@@ -489,6 +509,7 @@ export function JoinLobbyModal({
                 } else {
                   setTask('host');
                   setHostSlot(mode ?? 'lan');
+                  setHostCredential({url:'',value:''});
                   setExistingServer(false);
                   setManualLocalUrl('');
                 }
@@ -529,7 +550,7 @@ export function JoinLobbyModal({
                 )}
                 {hostNeedsPassword && <label className="lobby-field" htmlFor="lobby-password">房主管理口令
                   <input id="lobby-password" type="password" autoComplete="off" value={hostPassword}
-                    onChange={event => setHostPassword(event.target.value)} placeholder="输入服务器的管理口令" />
+                    onChange={event => setHostCredential({url:normalizedServer,value:event.target.value})} placeholder="输入服务器的管理口令" />
                 </label>}
 
                 <div className="lobby-disclosure">
@@ -570,7 +591,7 @@ export function JoinLobbyModal({
                       {task === 'host' && desktopMode && slot !== 'cloud' && (
                         <label className="flex min-h-10 items-center gap-2 text-sm">
                           <input type="checkbox" checked={existingServer} onChange={event => {
-                            setExistingServer(event.target.checked); setManualLocalUrl(''); clearMessage();
+                            setExistingServer(event.target.checked); setManualLocalUrl(''); setHostCredential({url:'',value:''}); clearMessage();
                           }} /> 使用已有服务器
                         </label>
                       )}
@@ -606,6 +627,7 @@ export function JoinLobbyModal({
                       }))}
                       onStop={!localServer.external && stopLocalServer ? () => void runLocalAction(async () => {
                         const status = await stopLocalServer();
+                        setHostCredential({url:'',value:''});
                         setLocalServer(status);
                         setHealthTick(value => value + 1);
                         setNotice(status.running ? '本机服务仍在运行。' : '本机服务已停止。');

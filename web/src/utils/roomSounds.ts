@@ -18,10 +18,23 @@ export async function soundInfo(key:string, item:Pick<SoundItem,'name'|'emoji'|'
 
 // Each approved session owns its own audio handles and object URLs.
 export class RoomSounds {
+  private assetKeys=new Map<string,string>();
+  rotate(key:string){this.options.key=key}
+  assetKey(id:string){return this.assetKeys.get(id)??this.options.key}
   private tracks=new Set<Track>();
   private current?:Track;
   private recent=new Map<string,Blob>();
   private fallbackOffset=0;
+  private blocked = new Map<Track, () => void>();
+  private unlock=()=>{
+    for(const play of [...this.blocked.values()])play();
+  };
+  private releaseUnlock(t:Track){
+    if(!this.blocked.delete(t)||this.blocked.size)return;
+    window.removeEventListener('pointerdown',this.unlock);
+    window.removeEventListener('keydown',this.unlock);
+    window.removeEventListener('touchend',this.unlock);
+  }
   private level=0;
   private closed=false;
   constructor(private options:{serverUrl:string;token:string;key:string;lab:boolean;
@@ -33,6 +46,7 @@ export class RoomSounds {
   }
   private stop(t:Track){
     if(!this.tracks.delete(t))return;
+    this.releaseUnlock(t);
     if(this.current===t)this.current=undefined;
     clearTimeout(t.timer);clearInterval(t.check);
     t.abort.abort();
@@ -40,8 +54,10 @@ export class RoomSounds {
     t.el.pause();t.el.removeAttribute('src');t.el.load();
     if(t.blob)URL.revokeObjectURL(t.blob);
   }
-  close(){this.closed=true;this.recent.clear();for(const t of this.tracks)this.stop(t)}
+  close(){this.closed=true;this.assetKeys.clear();this.recent.clear();for(const t of this.tracks)this.stop(t)}
   catalog(items:SoundItem[]){
+    for(const id of this.assetKeys.keys())if(!items.some(item=>item.id===id))this.assetKeys.delete(id);
+    for(const item of items)if(item.encrypted&&!this.assetKeys.has(item.id))this.assetKeys.set(item.id,this.options.key);
     for(const id of this.recent.keys())if(!items.some(item=>item.id===id))this.recent.delete(id);
     for(const t of this.tracks)if(!items.some(item=>item.id===t.item.soundId))this.stop(t);
   }
@@ -54,7 +70,7 @@ export class RoomSounds {
   }
   effect(ev:SoundPlayEvent){
     if(this.closed)return;
-    void soundInfo(this.options.key,ev).then(info=>{
+    void soundInfo(this.assetKey(ev.soundId),ev).then(info=>{
       if(!this.closed)this.options.notice(info.emoji+' '+ev.triggeredBy+' 播放了「'+info.name+'」');
     });
     if(this.level>0)this.start(ev,false,ev.serverStartTime);
@@ -79,6 +95,8 @@ export class RoomSounds {
     const position=()=>Math.max(0,(this.now()-at)/1000);
     const play=()=>{
       if(t.abort.signal.aborted)return;
+      clearTimeout(t.timer);
+      this.releaseUnlock(t);
       const wait=at-this.now();
       if(wait>5){t.timer=window.setTimeout(play,Math.min(wait,1000));return}
       if(!Number.isFinite(el.duration)||el.duration<=0||
@@ -86,9 +104,20 @@ export class RoomSounds {
       const age=position();
       if(!music&&age>=el.duration){this.stop(t);return}
       if(age>.04)el.currentTime=age%el.duration;
-      void el.play().catch(fail);
-      if(music)t.check=window.setInterval(()=>{
-        if(el.seeking||el.readyState<2||!Number.isFinite(el.duration)||el.duration<=0)return;
+      void el.play().catch(err=>{
+        if(t.abort.signal.aborted)return;
+        if(err?.name!=='NotAllowedError')return fail();
+        // Keep the loaded element. Recompute its age on the next genuine gesture.
+        if(!this.blocked.size){
+          window.addEventListener('pointerdown',this.unlock,{passive:true});
+          window.addEventListener('keydown',this.unlock);
+          window.addEventListener('touchend',this.unlock,{passive:true});
+        }
+        this.blocked.set(t,play);
+        if(!music)t.timer=window.setTimeout(()=>this.stop(t),Math.max(0,(el.duration-position())*1000));
+      });
+      if(music&&t.check===undefined)t.check=window.setInterval(()=>{
+        if(el.paused||el.seeking||el.readyState<2||!Number.isFinite(el.duration)||el.duration<=0)return;
         // Signed shortest distance across the loop boundary. Correct small
         // differences without repeated seeks or audible pitch changes.
         const target=position()%el.duration;
@@ -108,8 +137,9 @@ export class RoomSounds {
     void this.load(t).catch(fail);
   }
   private async load(t:Track){
-    const {serverUrl,token,key,lab}=this.options;
+    const {serverUrl,token,lab}=this.options;
     const {item,el,abort}=t;
+    const key=this.assetKey(item.soundId);
     if(!item.encrypted){
       if(lab&&!/^\/uploads\/sounds\/builtin_[a-z]+\.mp3$/.test(item.url))throw Error('Unknown effect');
       el.src=item.url.startsWith('http')?item.url:serverUrl+item.url;

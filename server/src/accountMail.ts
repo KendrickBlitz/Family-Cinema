@@ -111,10 +111,13 @@ export class MailGate {
   }
   private slot(to:string,scope:string){return this.opaque(to+'\0'+scope)}
   private mac(key:string,code:string){return createHmac('sha256',this.key).update(key+'\0'+code).digest()}
+  expireProofs(now:number){
+    for(const [k,p] of this.pending)if(p.expires<=now)this.pending.delete(k);
+  }
   async issue(to:string,purpose:Purpose,scope:string,ip:string){
     check(Object.hasOwn(purposes,purpose),'验证用途无效');
     const now=Date.now();
-    for(const [k,p] of this.pending)if(p.expires<=now)this.pending.delete(k);
+    this.expireProofs(now);
     const ticket=this.reserve(to,ip,purpose==='emailLogin'?'login':'security');
     const key=this.slot(to,scope),code=randomInt(1000000).toString().padStart(6,'0');
     const proof={mac:this.mac(key,code),expires:now+lifetime,attempts:0,ready:false};

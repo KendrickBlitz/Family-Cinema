@@ -2,6 +2,10 @@ import type { Socket } from 'socket.io-client';
 
 export const HOST_ENDED = '房主已结束放映，你已自动返回大厅。';
 
+export function validRoster(members: unknown) {
+  return Array.isArray(members) && members.every(m => m?.role === 'host' || m?.role === 'viewer');
+}
+
 // A lost connection can also mean a Wi-Fi handoff. Only a definitive event or
 // an expired reconnect window should tear down the cinema and the media graph.
 export function observeRoomExit(socket: Socket, viewer: boolean, exit: (message: string) => void) {
@@ -27,12 +31,14 @@ export function observeRoomExit(socket: Socket, viewer: boolean, exit: (message:
     }
   }
   const roster = (members: {role: string}[]) => {
-    if (!viewer || !Array.isArray(members)) return;
+    if (!viewer || !validRoster(members)) return;
     disconnected = false;
     missingHost = !members.some(m => m.role === 'host');
     recover();
   };
-  const state = (snap: {members: {role: string}[]}) => roster(snap.members);
+  const state = (snap?: {members?: {role: string}[]}) => {
+    if (snap?.members) roster(snap.members);
+  };
   const closed = () => finish(HOST_ENDED);
   const kicked = (data?: {reason?:string}) => finish(data?.reason || '你已被房主移出放映厅。');
   const lost = (reason: string) => {

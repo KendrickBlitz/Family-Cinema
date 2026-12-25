@@ -263,6 +263,7 @@ fn start(view: &ICoreWebView2, queue: Queue, call: &Call, origin: &str) -> Resul
             HANDLE(child.as_raw_handle()),
             [w, h, x, y],
             tx.clone(),
+            queue.clone(),
         ) {
             Ok(s) => Some(s),
             Err(_) if texture_decode => None,
@@ -346,7 +347,13 @@ fn start(view: &ICoreWebView2, queue: Queue, call: &Call, origin: &str) -> Resul
                 Ok(())
             })();
             if let Err(e) = run {
-                queue.send(Event::Reply(json!({"id":id,"error":e.to_string()})));
+                if id.is_empty() {
+                    queue.send(Event::Reply(
+                        json!({"kind":"vsrError","key":stream_id,"error":e.to_string()}),
+                    ));
+                } else {
+                    queue.send(Event::Reply(json!({"id":id,"error":e.to_string()})));
+                }
             }
             drop(input);
             if let Ok(mut child) = worker.lock() {
@@ -408,10 +415,14 @@ pub(super) fn handle(
                     if call.params["texture"] == true
                         && let Ok(handle) = gpu.decoder_target()
                     {
-                        session
+                        if session
                             .tx
                             .try_send(Job::Decode(call.id.clone(), level as u8, handle))
-                            .map_err(|_| anyhow::anyhow!("busy"))?;
+                            .is_err()
+                        {
+                            gpu.close_remote(handle);
+                            bail!("busy");
+                        }
                         return Ok(());
                     }
                 }

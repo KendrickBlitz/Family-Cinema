@@ -1,0 +1,102 @@
+[
+  {
+    "id": "val-edg",
+    "page": "https://valorantesports.com/en-US/teams/edward-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1735920597800_edg1.png"
+  },
+  {
+    "id": "val-blg",
+    "page": "https://valorantesports.com/en-US/teams/bilibili-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1707126028220_BLG.png"
+  },
+  {
+    "id": "val-prx",
+    "page": "https://valorantesports.com/en-US/teams/paper-rex",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1630018120582_paper-rex-2021.png"
+  },
+  {
+    "id": "val-t1",
+    "page": "https://valorantesports.com/en-US/teams/t1",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1677137430839_T1_infoboximage1.png"
+  },
+  {
+    "id": "val-sen",
+    "page": "https://valorantesports.com/en-US/teams/sentinels",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1739254422982_sent.png"
+  },
+  {
+    "id": "val-fnc",
+    "page": "https://valorantesports.com/en-US/teams/fnatic",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1644542427486_download37.png"
+  },
+  {
+    "id": "val-g2",
+    "page": "https://valorantesports.com/en-US/teams/g2-esports",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1675329807714_G2-Esports-Logo1.png"
+  },
+  {
+    "id": "val-tl",
+    "page": "https://valorantesports.com/en-US/teams/team-liquid",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1637252586938_teamliquid.png"
+  },
+  {
+    "id": "val-tyloo",
+    "page": "https://valorantesports.com/en-US/teams/tyloo-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1776403069581_TYLLOGO.png"
+  },
+  {
+    "id": "val-lev",
+    "page": "https://valorantesports.com/en-US/teams/leviatan-esports",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1644148043034_Leviatncolor.png"
+  },
+  {
+    "id": "lol-blg",
+    "page": "https://lolesports.com/en-US/teams/bilibili-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1682322954525_Bilibili_Gaming_logo_20211.png"
+  },
+  {
+    "id": "lol-tes",
+    "page": "https://lolesports.com/en-US/teams/top-esports",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1592592064571_TopEsportsTES-01-FullonDark.png"
+  },
+  {
+    "id": "lol-jdg",
+    "page": "https://lolesports.com/en-US/teams/jd-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1627457924722_29.png"
+  },
+  {
+    "id": "lol-wbg",
+    "page": "https://lolesports.com/en-US/teams/weibo-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1641202879910_3.png"
+  },
+  {
+    "id": "lol-edg",
+    "page": "https://lolesports.com/en-US/teams/edward-gaming",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1631819297476_edg-2021-worlds.png"
+  },
+  {
+    "id": "lol-t1",
+    "page": "https://lolesports.com/en-US/teams/t1",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1726801573959_539px-T1_2019_full_allmode.png"
+  },
+  {
+    "id": "lol-gen",
+    "page": "https://lolesports.com/en-US/teams/geng",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1773829250929_GENGLOGO_GOLD.png"
+  },
+  {
+    "id": "lol-hle",
+    "page": "https://lolesports.com/en-US/teams/hanwha-life-esports",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1631819564399_hle-2021-worlds.png"
+  },
+  {
+    "id": "lol-g2",
+    "page": "https://lolesports.com/en-US/teams/g2-esports",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2FG2-FullonDark.png"
+  },
+  {
+    "id": "lol-fnc",
+    "page": "https://lolesports.com/en-US/teams/fnatic",
+    "image": "https://am-a.akamaihd.net/image?resize=256:&f=http%3A%2F%2Fstatic.lolesports.com%2Fteams%2F1631819669150_fnc-2021-worlds.png"
+  }
+]

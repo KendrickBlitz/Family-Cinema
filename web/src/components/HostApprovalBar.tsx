@@ -1,9 +1,18 @@
+import {DeckSelect,DeckRange,DeckTabs} from './MediaDeck';
+import {QuickPicture} from './PicturePanel';
+import {SourceShelf,rememberSource,type SavedSource} from './SourceShelf';
+import type {NoticeOptions} from '../utils/cinemaNotices';
 import { InviteMenu, KnockHint, NetworkBadge, type Sample } from './RoomShortcuts';
-import { sealKnock } from '../utils/roomInvite';
+import {RoomSocial} from './FriendsCenter';
+import {canUseFriends,type InvitationIntent} from '../hooks/useCinemaFriends';
+import type {AccountModel} from '../hooks/useCinemaAccount';
+import { roomInviteLink, sealKnock } from '../utils/roomInvite';
+import { stopShareKey } from '../utils/mediaPrivacy';
 import type { MediaPath } from '../utils/pairMedia';
-import type { WatchMode } from '../utils/screenAudience';
-import { RoomPanels, type RoomActions, type RoomNavigation } from './RoomPanels';
-import { Mic, MicOff, Settings2, MessageCircle, Smile, ChevronUp, Clapperboard, Maximize, Minimize } from 'lucide-react';
+import { WatchChoices, type ScreenWatch, type Receiver } from './ScreenReceiver';
+import { RoomPanels, PanelChoice, VolumeRail, type RoomActions, type RoomNavigation } from './RoomPanels';
+import {PlaybackRail,formatDuration} from './PlaybackRail';
+import { Mic, MicOff, Headphones, Lightbulb, LightbulbOff, View, MessageCircle, ChevronUp, Clapperboard, Maximize, Minimize } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
@@ -14,15 +23,11 @@ import {
   Radio,
   RefreshCw,
   SlidersHorizontal,
-  Play,
-  Pause,
-  HardDrive,
+  Ellipsis,
   Folder,
   Film,
   ArrowUpLeft,
   Activity,
-  Lock,
-  Share2,
   Search,
   Loader2,
   Wand2,
@@ -52,13 +57,17 @@ import type { LiveTimeshiftState } from '../hooks/useSyncPlayer';
 import { computeE2eeFingerprint } from '../utils/e2eeCrypto';
 import { DEFAULT_PIP } from '../types';
 import { ViewerLoginButton, PlatformLoginBar, PlatformSelector, type PlatformSelection } from './PlatformLoginBar';
-import { currentStreamOption, formatRoomInput, platformFromRoomUrl, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
+import { currentStreamOption, formatRoomInput, platformFromRoomUrl, SelectionRequests, streamIdentity, unwrapProxyUrl, wrapProxyUrl } from '../utils/streamSelection';
 import type { ResolvedStreams } from '../hooks/useRoomStreamSelection';
 import { PlaybackTools } from './PlaybackTools';
 import { LiveDiscovery } from './LiveDiscovery';
 import type { Channel } from '../utils/liveDiscovery';
 
 interface HostApprovalBarProps {
+  screenControls:React.RefObject<HTMLDivElement>;
+  account:AccountModel;
+  inviteStage?:string;
+  onSwitch:(intent:InvitationIntent)=>void;
   captureTools?: React.ReactNode;
   serverUrl: string;
   roomCode?: string;
@@ -66,10 +75,13 @@ interface HostApprovalBarProps {
   token: string;
   e2eePassphrase: string;
   e2eeMediaActive: boolean;
+  mediaBlocked?: boolean;
+  globalStop?: boolean;
   user: AuthUser;
   socket: Socket | null;
   roomState: RoomStateSnapshot | null;
   knocks: KnockRequestItem[];
+  noticeOptions:NoticeOptions;
   driftMs: number;
   currentMediaTime: number;
   mediaDuration: number;
@@ -95,8 +107,9 @@ interface HostApprovalBarProps {
   onToggleHouseLights: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
-  watch: { mode: WatchMode; choose: (mode: WatchMode) => void; active: boolean;
-    canRelay: boolean; volunteer: boolean; setVolunteer: (enabled: boolean) => void };
+  watch: ScreenWatch;
+  receiverVideo: Receiver['video'];
+  receiverSurface: Receiver['decoded'];
   relayStatus: string;
   memberPaths: import('../utils/pairMedia').MemberPaths;
   preferDirect?: boolean;
@@ -112,7 +125,6 @@ interface HostApprovalBarProps {
     hasAudio: boolean;
     codec?: string;
   } | null;
-  onOpenScreenShareModal: () => void;
   nav: RoomNavigation;
   actions: RoomActions;
   children: React.ReactNode;
@@ -128,16 +140,6 @@ interface HostApprovalBarProps {
   voiceConnected?: boolean;
 }
 
-function formatDuration(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '00:00';
-  const s = Math.floor(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-}
-
 function formatSize(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -145,16 +147,18 @@ function formatSize(bytes: number): string {
 }
 
 export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
-  captureTools,
+  captureTools,screenControls,
   serverUrl,
-  roomCode, noMedia,
+  roomCode, noMedia, account, inviteStage, onSwitch,
   token,
   e2eePassphrase,
   e2eeMediaActive,
+  mediaBlocked,
+  globalStop,
   user,
   socket,
   roomState,
-  knocks,
+  knocks,noticeOptions,
   driftMs,
   currentMediaTime,
   mediaDuration,
@@ -180,9 +184,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   onToggleHouseLights,
   isFullscreen,
   onToggleFullscreen,
-  watch, viewers, relayStatus, memberPaths, preferDirect, sampleNetwork, mediaPath, isScreenSharing,
+  watch, receiverVideo, receiverSurface, viewers, relayStatus, memberPaths, preferDirect, sampleNetwork, mediaPath, isScreenSharing,
   screenCaptureInfo,
-  onOpenScreenShareModal,
   nav, actions, children,
   onAdjustSecondaryOffset,
   onFineNudge,
@@ -195,9 +198,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   playbackIssue,
   voiceConnected,
 }) => {
-  const [showMediaModal, setShowMediaModal] = useState(false);
-  const mediaDialog = useRef<HTMLDialogElement>(null);
-  const [modalTab, setModalTab] = useState<'external' | 'nas'>('external');
+  const mediaOpen=nav.page==='media'&&user.role==='host';
+  const mediaSession=useRef(0);
+  const [history,setHistory]=useState<SavedSource[]>([]);
+  const [nasError,setNasError]=useState('');
+  const [probing,setProbing]=useState('');
+  const [tab,setTab]=useState<'main'|'live'|'nas'|'second'|'history'>('main');
+  const [requests] = useState(() => new SelectionRequests());
   const [fingerprint, setFingerprint] = useState('');
 
   // 主画面源（Fy1Sync 风格：支持直接贴斗鱼/虎牙/B站/抖音/Twitch/YouTube 房间链接一键解析）
@@ -231,30 +238,44 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   const [nasPath, setNasPath] = useState('');
   const [nasItems, setNasItems] = useState<NasEntryItem[]>([]);
   const [nasLoading, setNasLoading] = useState(false);
+  const [nasStarting, setNasStarting] = useState(false);
   const [probedInfo, setProbedInfo] = useState<ProbedMediaInfo | null>(null);
   const [selectedWanProfile, setSelectedWanProfile] = useState<NasWanProfile>('wan_4m');
   const [selectedAudioTrack, setSelectedAudioTrack] = useState(0);
-  const [seekDraft, setSeekDraft] = useState<number | null>(null);
-  const [liveSeekDraft, setLiveSeekDraft] = useState<number | null>(null);
-  const [pendingSeek, setPendingSeek] = useState<{ target: number; until: number } | null>(null);
-  const vodDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
-  const liveDragRef = useRef<{ active: boolean; value: number }>({ active: false, value: 0 });
-  useEffect(() => {
-    const reset = () => {
-      vodDragRef.current.active = liveDragRef.current.active = false;
-      setSeekDraft(null);
-      setLiveSeekDraft(null);
+  const [moreOpen,setMoreOpen]=useState(false);
+  useEffect(()=>{
+    if(!moreOpen)return;
+    function dismiss(e:PointerEvent){
+      if(e.button===0&&screenControls.current?.closest('[data-free-look]'))return;
+      if(e.target instanceof Node&&!screenControls.current?.contains(e.target))setMoreOpen(false);
+    }
+    function escape(e:KeyboardEvent){
+      if(e.key==='Escape'&&!e.defaultPrevented&&!document.querySelector('dialog[open]')){
+        setMoreOpen(false);
+        screenControls.current?.querySelector<HTMLButtonElement>('.sc-more')?.focus();
+      }
+    }
+    const rail=screenControls.current;
+    const observer=new MutationObserver(()=>{
+      if(rail?.closest('[data-free-look]')&&(rail.inert||rail.dataset.gaze!=='true'))setMoreOpen(false);
+    });
+    if(rail)observer.observe(rail,{attributes:true,attributeFilter:['inert','data-gaze']});
+    document.addEventListener('pointerdown',dismiss,true);
+    document.addEventListener('keydown',escape);
+    return ()=>{
+      observer.disconnect();
+      document.removeEventListener('pointerdown',dismiss,true);
+      document.removeEventListener('keydown',escape);
     };
-    reset();
-    window.addEventListener('blur', reset);
-    return () => window.removeEventListener('blur', reset);
-  }, [roomState?.streamUrl, roomState?.sourceMode, roomState?.mode]);
+  },[moreOpen,screenControls]);
+  const [pendingSeek, setPendingSeek] = useState<{ target: number; until: number } | null>(null);
+  useEffect(()=>{
+    setPendingSeek(null);setMoreOpen(false);
+  },[roomState?.streamUrl,roomState?.sourceMode,roomState?.mode,roomState?.nasMovie?.ticket]);
 
-  const prevKnockCount = useRef(0);
-
-  useEffect(() => {
-    if (showMediaModal) mediaDialog.current?.showModal();
-  }, [showMediaModal]);
+  React.useLayoutEffect(()=>{
+    setHistory([]);
+  },[serverUrl,token,user.role]);
 
   useEffect(() => {
     if (!e2eePassphrase) {
@@ -264,36 +285,14 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     computeE2eeFingerprint(e2eePassphrase).then(setFingerprint);
   }, [e2eePassphrase]);
 
-  useEffect(() => {
-    if (user.role === 'host' && knocks.length > prevKnockCount.current) {
-      try {
-        const ctx = new AudioContext();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(659.25, ctx.currentTime);
-        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
-        gain.gain.setValueAtTime(0.18, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.45);
-      } catch {}
-    }
-    prevKnockCount.current = knocks.length;
-  }, [knocks.length, user.role]);
+
 
   const copyInviteLink = async () => {
     let base = serverUrl;
     if (roomCode) {
-      const url = new URL(serverUrl);
-      if (!url.pathname.endsWith('/')) url.pathname += '/';
-      url.searchParams.set('room',roomCode);
-      url.hash = new URLSearchParams({e2ee:e2eePassphrase}).toString();
       try {
-        await navigator.clipboard.writeText(url.href);
-        onNotify('已复制含暗语的房间邀请链接');
+        await navigator.clipboard.writeText(roomInviteLink(serverUrl,roomCode));
+        onNotify('已复制邀请链接 · 需房主批准');
       } catch { onNotify('复制失败，请检查剪贴板权限'); }
       return;
     }
@@ -354,10 +353,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   };
 
   const handleResolvePrimary = async () => {
+    const current = requests.begin('primary');
     setResolveError(null);
     setResolvingPrimary(true);
     try {
       const res = await resolvePlatformUrl(primaryInputUrl || streamUrl, primaryPlatform, primaryCookie.trim() || undefined);
+      if (!current()) return;
       setPrimaryResolved(res);
       if (res.title) setStreamTitle(res.title);
       setStreamMode(res.isLive ? 'live' : 'vod');
@@ -370,17 +371,19 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         setResolveError(res.warning);
       }
     } catch (err) {
-      setResolveError(err instanceof Error ? err.message : '解析主源失败');
+      if (current()) setResolveError(err instanceof Error ? err.message : '解析主源失败');
     } finally {
-      setResolvingPrimary(false);
+      if (current()) setResolvingPrimary(false);
     }
   };
 
   const handleResolveSecondary = async () => {
+    const current = requests.begin('secondary');
     setResolveError(null);
     setResolvingSec(true);
     try {
       const res = await resolvePlatformUrl(secInputUrl || secUrl, secondaryPlatform);
+      if (!current()) return;
       setSecResolved(res);
       if (res.title) setSecTitle(res.title);
       setSecReferer(res.options[0]?.referer || res.referer || '');
@@ -391,13 +394,22 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         setResolveError(res.warning);
       }
     } catch (err) {
-      setResolveError(err instanceof Error ? err.message : '解析副路解说源失败');
+      if (current()) setResolveError(err instanceof Error ? err.message : '解析副路解说源失败');
     } finally {
-      setResolvingSec(false);
+      if (current()) setResolvingSec(false);
     }
   };
 
   const importId = useRef(0);
+  React.useLayoutEffect(()=>{
+    if(!mediaOpen)return;
+    return ()=>{
+      mediaSession.current++;
+      requests.reset();
+      ++importId.current;
+      setPrimaryCookie('');
+    };
+  },[requests,mediaOpen,serverUrl,token]);
   const [importing, setImporting] = useState(false);
   const importChannel = async (choice: Channel, slot: 'primary' | 'secondary') => {
     const id = ++importId.current;
@@ -406,7 +418,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     try {
       // Resolve locally with this platform's own credentials. Commit the draft only on success.
       const res = await resolvePlatformUrl(choice.url, choice.platform);
-      if (id !== importId.current || !mediaDialog.current?.open) throw Error('选流已关闭');
+      if (id !== importId.current) throw Error('选流已关闭');
       const option = res.options[0];
       if (!option?.url) throw Error(res.warning || '未获取到直播流，频道可能尚未开播');
       const title = res.title || choice.name;
@@ -429,6 +441,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         setSecUrl(option.url);
       }
       setLoginPlatform(choice.platform);
+      setTab(slot==='primary'?'main':'second');
       return title;
     } finally {
       if (id === importId.current) setImporting(false);
@@ -436,59 +449,99 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   };
 
   const loadNasDir = async (subpath: string) => {
+    if (nasStarting) return;
+    const current = requests.begin('nas');
     setNasLoading(true);
+    setNasError('');setProbing('');setNasItems([]);
     setProbedInfo(null);
     try {
       const resp = await fetch(
         `${serverUrl}/api/nas/browse?subpath=${encodeURIComponent(subpath)}`,
         { headers: { Authorization: `Bearer ${token}` } }
       );
-      const data = await resp.json();
-      if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      if (!current()) return;
+      if (resp.ok && data) {
         setNasPath(data.currentPath || '');
         setNasItems(data.items || []);
+      } else {
+        setNasError(data?.error || '读取电影库目录失败');
       }
+    } catch {
+      if (current()) setNasError('读取电影库目录失败，请检查网络连接');
     } finally {
-      setNasLoading(false);
+      if (current()) setNasLoading(false);
     }
   };
 
   const handleClickNasItem = async (item: NasEntryItem) => {
+    if (nasStarting) return;
     if (item.isDir) {
       await loadNasDir(item.relPath);
       return;
     }
-    const resp = await fetch(
-      `${serverUrl}/api/nas/probe?relPath=${encodeURIComponent(item.relPath)}`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (resp.ok) {
-      const info = (await resp.json()) as ProbedMediaInfo;
-      setProbedInfo(info);
-      setSelectedAudioTrack(0);
+    const current = requests.begin('nas');
+    setProbedInfo(null);
+    setNasError('');setProbing(item.relPath);
+    try {
+      const resp = await fetch(
+        `${serverUrl}/api/nas/probe?relPath=${encodeURIComponent(item.relPath)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (resp.ok) {
+        const info = (await resp.json()) as ProbedMediaInfo;
+        if (!current()) return;
+        setProbedInfo(info);
+        setSelectedAudioTrack(0);
+      } else {
+        const data = await resp.json().catch(() => null);
+        if (current()) setNasError(data?.error || '读取影片信息失败');
+      }
+    } catch {
+      if (current()) setNasError('读取影片信息失败，请检查网络连接');
+    }finally{
+      if(current())setProbing('');
     }
   };
 
   const handleStartNasMovie = async () => {
-    if (!probedInfo) return;
-    const resp = await fetch(`${serverUrl}/api/nas/select`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        relPath: probedInfo.relPath,
-        wanProfile: selectedWanProfile,
-        audioTrackIndex: selectedAudioTrack,
-      }),
-    });
-    if (resp.ok) {
-      setShowMediaModal(false);
+    if (!probedInfo || nasStarting) return;
+    const current = requests.begin('nas');
+    setNasStarting(true);
+    setNasError('');
+    try {
+      const resp = await fetch(`${serverUrl}/api/nas/select`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          relPath: probedInfo.relPath,
+          wanProfile: selectedWanProfile,
+          audioTrackIndex: selectedAudioTrack,
+        }),
+      });
+      if (!current()) return;
+      if (resp.ok) {
+        nav.close();
+      } else {
+        const data = await resp.json().catch(() => null);
+        if (current()) setNasError(data?.error || '启动本地影片放映失败');
+      }
+    } catch {
+      if (current()) setNasError('启动本地影片放映失败，请检查网络连接');
+    } finally {
+      setNasStarting(false);
     }
   };
 
-  const openMediaDialog = () => {
+  const openMedia = () => {
+    requests.reset();
+    setResolvingPrimary(false);
+    setResolvingSec(false);
+    setNasLoading(false);
+    setProbedInfo(null);
     ++importId.current;
     setImporting(false);
     setResolveError(null);
@@ -523,17 +576,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     setUseLocalProxy(unwrappedPrimary.proxied || unwrappedSec.proxied);
 
     if (roomState?.sourceMode === 'nas_movie' && roomState?.deployMode !== 'cloud') {
-      setModalTab('nas');
+      setTab('nas');
       loadNasDir(nasPath);
     } else {
-      setModalTab('external');
+      setTab('main');
     }
-    setShowMediaModal(true);
+    nav.push('media');
   };
 
   const applyExternalStream = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (applyingMedia || importing || resolvingPrimary || resolvingSec) return;
+    if (!mediaOpen || !streamUrl.trim() || (secInputUrl.trim()&&!secUrl.trim()) || applyingMedia || importing || resolvingPrimary || resolvingSec) return;
+    const session=mediaSession.current;
     const proxied = useLocalProxy && !isCloudNode && !e2eePassphrase;
     const finalPrimaryUrl = wrapProxyUrl(streamUrl, referer, proxied);
     const finalPrimaryAudioUrl = wrapProxyUrl(primaryAudioUrl, referer, proxied);
@@ -563,8 +617,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
         primary: primary ? primaryResolved || undefined : undefined,
         secondary: secondary ? secResolved || undefined : undefined,
       })) {
+        if(session!==mediaSession.current)return;
+        const original=primary?primaryResolved?.originalUrl:undefined;
+        setHistory(prev=>rememberSource(prev,{url:original||streamUrl,mode:streamMode,
+          title:streamTitle,platform:original?primaryPlatform:'',direct:!original,pinned:false}));
         setPrimaryCookie('');
-        setShowMediaModal(false);
+        nav.close();
       }
     } finally {
       setApplyingMedia(false);
@@ -595,11 +653,12 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
   );
 
   const stopPlayback = async () => {
+    const session=mediaSession.current;
     setApplyingMedia(true);
     try {
       if (await onStopPlayback()) {
         onNotify('已停止全员播放');
-        setShowMediaModal(false);
+        if(session===mediaSession.current)nav.close();
       }
     } finally {
       setApplyingMedia(false);
@@ -615,7 +674,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     roomState?.sourceMode === 'direct_stream' &&
     roomState.mode === 'live' &&
     Boolean(roomState.streamUrl);
-  const totalDuration = roomState?.nasMovie?.durationSec || mediaDuration || 0;
+  const duration=roomState?.nasMovie?.durationSec||mediaDuration;
+  const totalDuration=Number.isFinite(duration)&&duration>0?duration:0;
   // 乐观保持刚提交的跳转目标，直到播放器实际追上或超时（避免点击/松手瞬间滑块弹回旧位置）
   const effectivePendingSeek =
     pendingSeek &&
@@ -623,51 +683,42 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
     Math.abs(currentMediaTime - pendingSeek.target) > 1.2
       ? pendingSeek.target
       : null;
-  const displayedTime =
-    seekDraft !== null
-      ? seekDraft
-      : effectivePendingSeek !== null
-      ? effectivePendingSeek
-      : currentMediaTime;
+  const displayedTime = effectivePendingSeek ?? currentMediaTime;
   const commitSeek = (val: number) => {
     const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration, val) : val);
-    vodDragRef.current.active = false;
-    setSeekDraft(null);
+    if(!isHost||!isVodOrNas)return;
     setPendingSeek({ target: clamped, until: Date.now() + 900 });
     socket?.emit('player:control', {
       mediaTime: clamped,
       isPlaying: roomState?.isPlaying ?? true,
     });
   };
-  const calcScrubValue = (el: HTMLElement, clientX: number, min: number, max: number) => {
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return min;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return min + ratio * (max - min);
-  };
-
   const liveWindowStart = liveTimeshift.windowStart;
   const liveWindowEnd = liveTimeshift.windowEnd;
   const liveSpan = Math.max(0, liveWindowEnd - liveWindowStart);
-  const liveSliderVal =
-    liveSeekDraft !== null
-      ? Math.max(liveWindowStart, Math.min(liveWindowEnd, liveSeekDraft))
-      : Math.max(liveWindowStart, Math.min(liveWindowEnd, liveTimeshift.currentTime));
+  const liveSliderVal = Math.max(liveWindowStart, Math.min(liveWindowEnd, liveTimeshift.currentTime));
   const liveBehindSec =
     liveSpan > 0 ? Math.max(0, liveWindowEnd - liveSliderVal) : liveTimeshift.behindLiveSec;
   const commitLiveSeek = (val: number) => {
-    liveDragRef.current.active = false;
-    setLiveSeekDraft(null);
+    if(!isLiveDirectStream)return;
     onSeekLiveLocal(val);
   };
 
   const {page, toggle} = nav;
   const {mic, volume} = actions;
-  const micLabel = mic.deafened ? '恢复通话' : !voiceConnected ? '语音未连接' : mic.ptt ? '按住 '+mic.key+' 说话' :
+  const micLabel = mic.deafened ? '恢复通话' : !voiceConnected ? mic.armed&&!mic.ptt?'关麦':'语音未连接' : mic.muted&&!mic.armed?'增益静音':mic.ptt ? '按住 '+mic.key+' 说话' :
     mic.armed || mic.active ? '关麦' : '开麦';
   const playing = isVodOrNas || isLiveDirectStream || roomState?.sourceMode === 'webrtc_screenshare';
   const title = roomState?.sourceMode === 'webrtc_screenshare' ? (roomState.screenSharerName || '成员')+' 的投屏'
-    : playing ? roomState?.streamTitle || (isLiveDirectStream ? '直播' : '正在放映') : '等待放映';
+    : playing ? roomState?.streamTitle || (isLiveDirectStream ? '直播' : '正在放映')
+    : roomState?.encryptedMediaEnvelope ? '加密片源不可用，请检查入场暗语' : '等待放映';
+  const receiver:Receiver|undefined = watch.active && !isScreenSharing && !noMedia &&
+    roomState?.sourceMode==='webrtc_screenshare' && roomState.screenSharerIdentity &&
+    roomState.screenSharerIdentity!==user.userId ? {
+      owner:roomState.screenSharerIdentity, name:roomState.screenSharerName||'成员',
+      watch, relayStatus, video:receiverVideo, decoded:receiverSurface,
+      muted:primaryMuted, toggleMute:onTogglePrimaryMute,
+    } : undefined;
   const quality = (
     <div className="rp-stream">
           {playbackRoom?.sourceMode === 'direct_stream' && (['primary', 'secondary'] as const).map((slot) => {
@@ -679,31 +730,21 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
               primary ? playbackRoom.streamUrl : playbackRoom.secondaryStream?.streamUrl || '',
               primary ? playbackRoom.primaryAudioUrl || '' : undefined);
             return (
-              <label key={slot} className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px]">
-                {label}
-                <select value={selected?.id || ''} onChange={(event) => onSwitchQuality(slot, event.target.value)}
-                  className="max-w-[9rem] truncate bg-zinc-900 text-zinc-100">
-                  {!isHost && <option value="">房主线路</option>}
-                  {result.options.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.lineName && !option.label.includes(option.lineName)
-                        ? option.label + ' · ' + option.lineName : option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <PanelChoice key={slot} label={label} value={selected?.id||''} change={id=>onSwitchQuality(slot,id)}
+                options={[
+                  ...(!isHost?[{value:'',label:'房主线路'}]:[]),
+                  ...result.options.map(option=>({
+                    value:option.id,label:option.lineName&&!option.label.includes(option.lineName)
+                      ?option.label+' · '+option.lineName:option.label
+                  }))
+                ]}/>
             );
           })}
           {roomState?.sourceMode === 'direct_stream' && roomState.secondaryStream?.streamUrl && (
             <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px]">
-              <select aria-label="多屏布局" value={layoutMode}
-                onChange={(event) => onChangeLayout(event.target.value as StageLayoutMode)}
-                className="bg-zinc-900 text-zinc-100">
-                <option value="theater_pip">影院小窗</option>
-                <option value="split_lr">左右分屏</option>
-                <option value="split_tb">上下分屏</option>
-              </select>
-              <button type="button" onClick={onOpenCameraCrop} title="框选摄像头" aria-label="框选摄像头"
+              <PanelChoice label="多屏布局" value={layoutMode} change={value=>onChangeLayout(value as StageLayoutMode)}
+                options={[{value:'theater_pip',label:'影院小窗'},{value:'split_lr',label:'左右分屏'},{value:'split_tb',label:'上下分屏'}]}/>
+              <button type="button" data-cursor onClick={onOpenCameraCrop} title="框选摄像头" aria-label="框选摄像头"
                 className="rounded p-0.5 text-amber-300 hover:bg-zinc-700">
                 <PictureInPicture2 className="h-3.5 w-3.5" />
               </button>
@@ -798,8 +839,11 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
           )}
     </div>
   );
+  // Keep a single network sampler mounted while navigation changes.
+  const [detailTarget,setDetailTarget]=useState<HTMLDivElement|null>(null);
   const diagnostics = <>
-          <PlaybackTools source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
+          {!noMedia&&<div className="sc-network-detail" ref={setDetailTarget}/>}
+          <PlaybackTools inline source={roomState?.sourceMode === 'direct_stream' && !canStopPlayback ? undefined : roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
             error={playbackIssue} label={playbackIssue ? '反馈此问题' : undefined} />
           {!roomCode && !isCloudNode && (
             <span
@@ -823,10 +867,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
             (roomState?.streamUrl || roomState?.nasMovie) && (
               <button
                 type="button"
-                onClick={isLiveDirectStream ? onSyncAllLatest : onSyncNow}
+                onClick={isLiveDirectStream ? (isHost?onSyncAllLatest:onJumpLiveSelf) : onSyncNow}
                 title={
                   isLiveDirectStream
-                    ? '点击刷新：所有人立即同步至最新实时直播画面'
+                    ? (isHost?'全员回实时':'仅本机回实时')
                     : '点击立即校准本机播放进度'
                 }
                 className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-2 py-1 text-xs text-zinc-300 transition"
@@ -879,6 +923,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                               {roomCode ? '批准后协商连接' : k.isLan ? '🏠 局域网' : `🌐 外网 (${k.ipMasked})`}
                             </span>
                           </div>
+                          {k.invitedHandle&&<p className="text-emerald-300 mt-1">定向邀请 · 影院 ID <bdi>{k.invitedHandle}</bdi></p>}
                           {k.joinKey && <KnockHint value={k.joinKey}/>}
                           {k.note && <p className="text-zinc-400 mt-1">备注：{k.note}</p>}
                           <div className="mt-2 flex flex-wrap gap-1.5">
@@ -920,452 +965,152 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
       <header className="rp-controls" aria-label="放映厅控制">
         <div className="rp-top">
           <div className="rp-brand"><span aria-hidden="true"><i/><i/><i/></span>
-            <div>{roomCode ? <InviteMenu room={roomCode} share={copyInviteLink} notify={onNotify}/> : 'SyncStage'} <small><i/>{isHost ? '房主' : '来宾'} · {e2eePassphrase ? '端到端加密' : '私人放映厅'}</small></div>
+            <div>{account.user&&canUseFriends(account)?
+              <RoomSocial key={[account.user.id,account.user.current,account.user.friendActivity,account.user.privateChat].join(':')} account={account} host={isHost} stage={inviteStage}
+                room={roomCode} share={copyInviteLink} notify={onNotify} onGo={onSwitch} noticeOptions={noticeOptions}/>:
+              <InviteMenu room={roomCode} share={copyInviteLink} notify={onNotify}/>} <small
+                data-security={mediaBlocked?'blocked':e2eeMediaActive?'secure':'idle'}
+                title={e2eeMediaActive ? '本端通话与投屏已启用端到端加密'+(fingerprint?' · #'+fingerprint:'') :
+                  mediaBlocked?'加密校验未通过，通话和投屏已阻止':voiceConnected?'未启用端到端加密':'通话和投屏尚未连接'}>
+                <i/>{isHost ? '房主' : '来宾'} · {noMedia?'无音视频':mediaBlocked?'加密受阻':e2eeMediaActive?'端到端加密':
+                  voiceConnected?'仅传输加密':'音视频未连接'}</small></div>
           </div>
           <div className="rp-spacer"/>
-          {isHost && knocks.length>0 && <button type="button" className="rp-knock"
+          {isHost && !noticeOptions.hideSocial && knocks.length>0 && <button type="button" className="rp-knock"
             onClick={()=>toggle('knocks')} aria-expanded={page==='knocks'} aria-controls="room-knock-review">
             <Bell/>有人敲门 · {knocks.length}
           </button>}
-          {!noMedia && <NetworkBadge room={roomState} url={serverUrl} self={user.userId} paths={memberPaths}
+          {!noMedia && <NetworkBadge detailTarget={detailTarget} room={roomState} url={serverUrl} self={user.userId} paths={memberPaths}
             smart={!!roomCode} direct={!!preferDirect} socket={socket} publishing={isScreenSharing} sample={sampleNetwork} path={mediaPath} connected={!!voiceConnected}
             screen={watch.active && watch.mode==='video' && !isScreenSharing} relay={relayStatus}
             assisting={watch.canRelay && watch.volunteer} more={()=>toggle('advanced')}/>}
-          <button type="button" onClick={copyInviteLink}
-            title={e2eePassphrase
-              ? `复制加密邀请链接 · E2EE ${e2eeMediaActive ? '已锁' : '待命'}${fingerprint ? ` · #${fingerprint}` : ''}`
-              : '复制房间邀请链接'}
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
-              e2eePassphrase ? 'border-emerald-600/70 bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/80'
-                : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'}`}>
-            {e2eePassphrase && <Lock className="w-3 h-3" />}
-            <span>分享链接</span>
-            <Share2 className="w-3 h-3 ml-0.5" />
-          </button>
           <button type="button" aria-label="房间" title="房间、成员与个人音量" aria-expanded={page==='room'}
             onClick={()=>toggle('room')}><Users/>房间 · {members.length} 人</button>
           <button type="button" aria-label="退出放映厅" title="退出放映厅" onClick={()=>toggle('leave')}><LogOut/></button>
         </div>
         <div className="rp-bottom">
-          <div className="rp-meta">
-            <strong>{title}</strong>
+          <div className="sc-range">
+          <div role="region" ref={screenControls} className="sc-shelf sc-glass" data-playing={playing} data-rail={isVodOrNas||isLiveDirectStream}
+            data-browsing={!playing&&!roomState?.encryptedMediaEnvelope&&(cameraMode==='overview'||cameraMode==='audience')}
+            data-expanded={moreOpen} aria-label="银幕控制">
+          <div className="rp-meta" id="screen-actions">
+            {(playing||!isHost||roomState?.encryptedMediaEnvelope)&&<strong>{title}</strong>}
             {isScreenSharing && viewers && <span className="rp-viewers" role="status">
               {viewers.standby ? '投屏待机 · 无人观看' : viewers.count + ' 人观看'}
             </span>}
-            {watch.active && watch.canRelay && <>
+            {receiver && watch.canRelay && <>
               {relayStatus && <span className="rp-viewers" role="status">{relayStatus}</span>}
-              <button type="button" data-volunteer aria-pressed={watch.volunteer}
+              <button type="button" data-aim-action data-volunteer aria-pressed={watch.volunteer}
                 title="关闭后会将下游观众切换到其他节点或投屏者直连，不会退出房间"
                 onClick={() => watch.setVolunteer(!watch.volunteer)}>
                 {watch.volunteer ? '停止协助转发' : '允许协助转发'}
               </button>
             </>}
-            {watch.active && roomState?.sourceMode === 'webrtc_screenshare' &&
-              <div role="group" aria-label="本机观看投屏" className="rp-watch">
-                {(['video','audio','off'] as const).map(mode =>
-                  <button type="button" key={mode} data-watch={mode} aria-pressed={watch.mode === mode}
-                    onClick={() => watch.choose(mode)}>
-                    {mode === 'video' ? '观看' : mode === 'audio' ? '仅收听' : '停止观看'}
-                  </button>)}
-              </div>}
+            {receiver && <WatchChoices watch={watch} rail/>}
             {overUploadWarn && !isCloudNode && <small>上行接近上限</small>}
-            {playbackIssue && <button type="button" onClick={()=>toggle('advanced')}>播放诊断</button>}
-            {roomState?.secondaryStream && <button type="button" onClick={()=>toggle('quick')}>双路调整</button>}
+            {playbackIssue && <button type="button" data-aim-action data-playback-issue onClick={()=>toggle('advanced')}>播放诊断</button>}
+            {roomState?.secondaryStream && <button type="button" data-aim-action onClick={()=>toggle('quick')}>双路调整</button>}
             {captureTools}
-          </div>
-          <div className="rp-transport">
-        {isVodOrNas && (
-          <div className="flex items-center gap-2.5 w-full mt-2 pt-2 border-t border-zinc-800/70 text-xs">
-            {isHost ? (
-              <button
-                type="button"
-                onClick={() =>
-                  socket?.emit('player:control', { isPlaying: !roomState?.isPlaying })
-                }
-                title={roomState?.isPlaying ? '暂停全员播放' : '继续全员播放'}
-                className="inline-flex items-center justify-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 p-1.5 text-zinc-100 transition shrink-0"
-              >
-                {roomState?.isPlaying ? (
-                  <Pause className="w-3.5 h-3.5" />
-                ) : (
-                  <Play className="w-3.5 h-3.5" />
-                )}
-              </button>
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 shrink-0">
-                {roomState?.isPlaying ? (
-                  <>
-                    <Play className="w-3 h-3 text-emerald-400" /> 播放中
-                  </>
-                ) : (
-                  <>
-                    <Pause className="w-3 h-3 text-amber-400" /> 已暂停
-                  </>
-                )}
-              </span>
-            )}
-
-            {isHost && totalDuration > 0 && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => commitSeek(displayedTime - 5)}
-                  title="快退 5 秒"
-                  className="rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
-                >
-                  -5s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => commitSeek(displayedTime + 5)}
-                  title="快进 5 秒"
-                  className="rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
-                >
-                  +5s
-                </button>
-              </div>
-            )}
-
-            <span className="text-[11px] font-mono text-zinc-200 tabular-nums shrink-0 min-w-[44px] text-right">
-              {formatDuration(displayedTime)}
-            </span>
-
-            {totalDuration > 0 ? (
-              <div
-                role="slider"
-                tabIndex={isHost ? 0 : -1}
-                aria-label="视频播放进度"
-                aria-valuemin={0}
-                aria-valuemax={Math.round(totalDuration)}
-                aria-valuenow={Math.round(Math.min(totalDuration, Math.max(0, displayedTime)))}
-                onPointerDown={(e) => {
-                  if (!isHost || e.button !== 0) return;
-                  e.preventDefault();
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
-                  vodDragRef.current = { active: true, value: val };
-                  setSeekDraft(val);
-                }}
-                onPointerMove={(e) => {
-                  if (!isHost || !vodDragRef.current.active) return;
-                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
-                  vodDragRef.current.value = val;
-                  setSeekDraft(val);
-                }}
-                onPointerUp={(e) => {
-                  if (!isHost || !vodDragRef.current.active) return;
-                  const val = calcScrubValue(e.currentTarget, e.clientX, 0, totalDuration);
-                  try {
-                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                      e.currentTarget.releasePointerCapture(e.pointerId);
-                    }
-                  } catch {}
-                  commitSeek(val);
-                }}
-                onPointerCancel={() => {
-                  if (!vodDragRef.current.active) return;
-                  commitSeek(vodDragRef.current.value);
-                }}
-                onLostPointerCapture={() => {
-                  if (!vodDragRef.current.active) return;
-                  commitSeek(vodDragRef.current.value);
-                }}
-                onKeyDown={(e) => {
-                  if (!isHost) return;
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    commitSeek(displayedTime - 5);
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault();
-                    commitSeek(displayedTime + 5);
-                  }
-                }}
-                className={`group relative flex-1 min-w-0 h-5 flex items-center select-none touch-none ${
-                  isHost ? 'cursor-pointer' : 'cursor-default opacity-80'
-                }`}
-              >
-                <div className="relative w-full h-1.5 group-hover:h-2 rounded-full bg-zinc-800 overflow-hidden transition-all">
-                  <div
-                    className="h-full bg-sky-500 rounded-full"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, (displayedTime / totalDuration) * 100))}%`,
-                    }}
-                  />
-                </div>
-                {isHost && (
-                  <div
-                    className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 border-sky-500 shadow transition-transform group-hover:scale-110"
-                    style={{
-                      left: `${Math.min(100, Math.max(0, (displayedTime / totalDuration) * 100))}%`,
-                    }}
-                  />
-                )}
-              </div>
-            ) : (
-              <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                <div className="h-full w-1/3 bg-sky-600/60 animate-pulse rounded-full" />
-              </div>
-            )}
-
-            <span className="text-[11px] font-mono text-zinc-400 tabular-nums shrink-0 min-w-[44px]">
-              {totalDuration > 0 ? formatDuration(totalDuration) : '--:--'}
-            </span>
-          </div>
-        )}
-
-        {isLiveDirectStream && (
-          <div className="flex items-center gap-2.5 w-full mt-2 pt-2 border-t border-zinc-800/70 text-xs">
-            <button
-              type="button"
-              onClick={onToggleLocalLivePause}
-              title={liveTimeshift.localPaused ? '继续本机回播' : '暂停本机画面（不影响他人）'}
-              className="inline-flex items-center justify-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 p-1.5 text-zinc-100 transition shrink-0"
-            >
-              {liveTimeshift.localPaused ? (
-                <Play className="w-3.5 h-3.5 text-amber-300" />
-              ) : (
-                <Pause className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                disabled={liveSpan < 2}
-                onClick={() => onSeekLiveLocal(liveSliderVal - 10)}
-                title="本机回看 10 秒"
-                className="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
-              >
-                -10s
-              </button>
-              <button
-                type="button"
-                disabled={liveSpan < 2}
-                onClick={() => onSeekLiveLocal(liveSliderVal + 10)}
-                title="本机快进 10 秒"
-                className="rounded-md bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 border border-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 transition"
-              >
-                +10s
-              </button>
-            </div>
-
-            {liveTimeshift.isTimeshifting ? (
-              <button
-                type="button"
-                onClick={onJumpLiveSelf}
-                title="当前正在本机回播，点击仅让自己回到实时直播"
-                className="inline-flex items-center gap-1 rounded-full bg-amber-950/80 hover:bg-amber-900 border border-amber-500/70 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200 shrink-0 transition"
-              >
-                <span className="w-2 h-2 rounded-full bg-amber-400" />
-                <span>回播 -{formatDuration(liveBehindSec)}</span>
-                <span className="text-[10px] text-amber-300/80 underline ml-0.5">回实时</span>
-              </button>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-950/60 border border-emerald-700/60 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 shrink-0">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                直播
-              </span>
-            )}
-
-            {liveSpan >= 1 ? (
-              <div
-                role="slider"
-                tabIndex={0}
-                aria-label="直播本机回播进度"
-                aria-valuemin={Math.round(liveWindowStart)}
-                aria-valuemax={Math.round(liveWindowEnd)}
-                aria-valuenow={Math.round(liveSliderVal)}
-                title="可自由拖动本机回看已缓存的直播画面（不影响他人）"
-                onPointerDown={(e) => {
-                  if (e.button !== 0) return;
-                  e.preventDefault();
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
-                  liveDragRef.current = { active: true, value: val };
-                  setLiveSeekDraft(val);
-                }}
-                onPointerMove={(e) => {
-                  if (!liveDragRef.current.active) return;
-                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
-                  liveDragRef.current.value = val;
-                  setLiveSeekDraft(val);
-                }}
-                onPointerUp={(e) => {
-                  if (!liveDragRef.current.active) return;
-                  const val = calcScrubValue(e.currentTarget, e.clientX, liveWindowStart, liveWindowEnd);
-                  try {
-                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                      e.currentTarget.releasePointerCapture(e.pointerId);
-                    }
-                  } catch {}
-                  commitLiveSeek(val);
-                }}
-                onPointerCancel={() => {
-                  if (!liveDragRef.current.active) return;
-                  commitLiveSeek(liveDragRef.current.value);
-                }}
-                onLostPointerCapture={() => {
-                  if (!liveDragRef.current.active) return;
-                  commitLiveSeek(liveDragRef.current.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    commitLiveSeek(liveSliderVal - 5);
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault();
-                    commitLiveSeek(liveSliderVal + 5);
-                  }
-                }}
-                className="group relative flex-1 min-w-0 h-5 flex items-center select-none touch-none cursor-pointer"
-              >
-                <div className="relative w-full h-1.5 group-hover:h-2 rounded-full bg-zinc-800 overflow-hidden transition-all">
-                  <div
-                    className={`h-full rounded-full ${
-                      liveTimeshift.isTimeshifting ? 'bg-amber-500' : 'bg-emerald-500'
-                    }`}
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.max(0, ((liveSliderVal - liveWindowStart) / liveSpan) * 100)
-                      )}%`,
-                    }}
-                  />
-                </div>
-                <div
-                  className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 shadow transition-transform group-hover:scale-110 ${
-                    liveTimeshift.isTimeshifting ? 'border-amber-500' : 'border-emerald-500'
-                  }`}
-                  style={{
-                    left: `${Math.min(
-                      100,
-                      Math.max(0, ((liveSliderVal - liveWindowStart) / liveSpan) * 100)
-                    )}%`,
-                  }}
-                />
-              </div>
-            ) : (
-              <div className="flex-1 flex items-center gap-2 min-w-0">
-                <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                  <div className="h-full w-full bg-emerald-500/70 rounded-full" />
-                </div>
-              </div>
-            )}
-
-            <span className="text-[11px] font-mono text-zinc-400 tabular-nums shrink-0">
-              {liveSpan >= 2 ? `可回播 ${formatDuration(liveSpan)}` : '缓存中...'}
-            </span>
-
-            <button
-              type="button"
-              onClick={onSyncAllLatest}
-              title="刷新并通知房间内所有人一起跳到最新实时直播画面"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 px-2.5 py-1 text-[11px] font-semibold text-white shrink-0 transition shadow"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span>全员回实时</span>
-            </button>
-          </div>
-        )}
-          </div>
-          <div className="rp-tools">
-            <div className="rp-start">
-              <button type="button" title={primaryMuted?'恢复影片声音':'静音影片'} aria-label={primaryMuted?'恢复影片声音':'静音影片'}
-                onClick={onTogglePrimaryMute}>{primaryMuted?<VolumeX/>:<Volume2/>}</button>
-              <input aria-label="本机影片音量" type="range" min={0} max={1} step={.01} value={volume.value}
-                onChange={e=>volume.change(e.target.valueAsNumber)}/>
-              {isHost && <button type="button" className={!playing?'rp-primary':''} aria-label="选流与影库" title="选流与影库"
-                onClick={()=>{nav.close();openMediaDialog()}}><Clapperboard/><span>选流</span></button>}
-              {canShare && <button type="button" aria-label={isScreenSharing?'投屏导播':'投屏'}
+            {isLiveDirectStream&&<button type="button" data-aim-action onClick={()=>toggle('quick')}>线路与画质</button>}
+              {isHost && <button type="button" data-aim-action className={!playing?'rp-primary':''} aria-label="选流与影库" title="选流与影库"
+                onClick={openMedia}><Clapperboard/><span>{playing?'选流':'选择影片'}</span></button>}
+              {canShare && <button type="button" data-aim-action aria-label={isScreenSharing?'投屏导播':'投屏'}
                 title={isScreenSharing ? '投屏导播 · '+(screenCaptureInfo?.height||1080)+'p'+(screenCaptureInfo?.fps||60)+' '+(screenCaptureInfo?.codec||'') : '投屏'}
-                aria-pressed={isScreenSharing} onClick={()=>{nav.close();onOpenScreenShareModal()}}>
+                aria-pressed={isScreenSharing} onClick={()=>nav.push('share')}>
                 <MonitorUp/><span>{isScreenSharing?'投屏中':'投屏'}</span></button>}
               {!isHost && <ViewerLoginButton onNotify={onNotify} manage={()=>nav.settings('accounts')}
                 platform={viewerPlatform && viewerPlatform!=='direct' ? viewerPlatform : 'bilibili'}/>}
+          </div>
+          <div className="rp-transport">
+            {isVodOrNas&&<PlaybackRail key={roomState?.nasMovie?.ticket??roomState?.streamUrl} label="视频播放进度" title={title}
+              pauseLabel={roomState?.isPlaying?'暂停全员播放':'继续全员播放'} paused={!roomState?.isPlaying}
+              toggle={isHost?()=>socket?.emit('player:control',{isPlaying:!roomState?.isPlaying}):undefined}
+              start={0} end={totalDuration} time={displayedTime} step={5} commit={commitSeek}
+              before={formatDuration(displayedTime)} after={totalDuration>0?formatDuration(totalDuration):'--:--'}/>}
+            {isLiveDirectStream&&<PlaybackRail key={roomState?.streamUrl} label="直播本机回播进度" title={title} live
+              pauseLabel={liveTimeshift.localPaused?'继续本机回播':'暂停本机画面（不影响他人）'} paused={liveTimeshift.localPaused}
+              toggle={onToggleLocalLivePause} start={liveWindowStart} end={liveSpan>=1?liveWindowEnd:liveWindowStart}
+              time={liveSliderVal} step={10} commit={commitLiveSeek}
+              before={liveTimeshift.isTimeshifting?'−'+formatDuration(liveBehindSec):'直播'}
+              after={liveSpan>=1?formatDuration(liveSpan):'缓存中'}
+              extra={<>
+                <button type="button" title="仅本机回到实时直播" onClick={onJumpLiveSelf}>回实时</button>
+                {isHost&&<button type="button" title="全员回实时" aria-label="全员回实时" onClick={onSyncAllLatest}><RefreshCw/></button>}
+              </>}/>}
+            {(isVodOrNas||isLiveDirectStream)&&<button type="button" className="sc-more" aria-label="更多放映操作"
+              aria-controls="screen-actions" aria-expanded={moreOpen} title={title+' · 更多放映操作'}
+              onClick={()=>setMoreOpen(v=>!v)}><Ellipsis/></button>}
+          </div>
+          </div>
+          </div>
+          <div className="rp-tools sc-glass" role="group" aria-label="影院快捷控制">
+            <div className="rp-start">
+              <button type="button" title={primaryMuted?'恢复影片声音':'静音影片'} aria-label={primaryMuted?'恢复影片声音':'静音影片'}
+                onClick={onTogglePrimaryMute}>{primaryMuted?<VolumeX/>:<Volume2/>}</button>
+              <VolumeRail label="本机影片音量" volume={volume}/>
             </div>
-            <div className="rp-end">
               {!noMedia && <div className="rp-mic">
                 <button type="button" aria-label={micLabel} title={micLabel} aria-pressed={!!voiceConnected && (mic.active || (!mic.ptt && mic.armed && !mic.deafened))}
-                  onClick={()=>mic.deafened ? mic.resume() : !voiceConnected || mic.ptt ? toggle('voice') : mic.toggle()}>
+                  onClick={()=>mic.deafened ? mic.resume() : mic.ptt || (!voiceConnected||mic.muted)&&!mic.armed ? toggle('voice') : mic.toggle()}>
                   {voiceConnected && (mic.active || (mic.armed && !mic.deafened)) ? <Mic/> : <MicOff/>}<span>{micLabel}</span>
                 </button>
                 <button type="button" aria-label="语音通话" title="语音通话与喊话" aria-expanded={page==='voice'}
                   onClick={()=>toggle('voice')}><ChevronUp/></button>
               </div>}
-              <button type="button" aria-label="聊天" title="聊天与弹幕" aria-expanded={page==='chat'} onClick={()=>toggle('chat')}><MessageCircle/><span>聊天</span></button>
-              <button type="button" aria-label="道具" title="道具与音效" aria-expanded={page==='sfx'} onClick={()=>toggle('sfx')}><Smile/><span>道具</span></button>
-              <button type="button" aria-label="快捷调整" title="视角、画质、音量、灯光" aria-expanded={page==='quick'} onClick={()=>toggle('quick')}><SlidersHorizontal/><span>快捷调整</span></button>
-              <button type="button" aria-label="设置" title="个人设置" aria-haspopup="dialog" onClick={()=>nav.settings()}><Settings2/><span>设置</span></button>
-              <button type="button" aria-label={isFullscreen?'退出全屏':'全屏'} title="全屏 · Shift + F" onClick={onToggleFullscreen}>{isFullscreen?<Minimize/>:<Maximize/>}</button>
-            </div>
+            <button type="button" aria-label="混音" title={noMedia?'播放与混音':'影片、好友与空间语音'} aria-expanded={page==='mix'} onClick={()=>toggle('mix')}><Headphones/></button>
+            <button type="button" aria-label="观影视角" title="观影视角与选座" aria-expanded={page==='views'} onClick={()=>toggle('views')}><View/></button>
+            <button type="button" aria-label={houseLightsOn?'关灯 · 全房':'开灯 · 全房'} title={houseLightsOn?'全房关灯':'全房开灯'}
+              aria-pressed={houseLightsOn} onClick={onToggleHouseLights}>{houseLightsOn?<Lightbulb/>:<LightbulbOff/>}</button>
+            <button type="button" className="sc-chat" aria-label="聊天" title="聊天与弹幕" aria-expanded={page==='chat'} onClick={()=>toggle('chat')}><MessageCircle/></button>
+            <button type="button" aria-label="快捷调整" title="控制中心" aria-expanded={page==='quick'} onClick={()=>toggle('quick')}><SlidersHorizontal/></button>
+            <button type="button" className="sc-full" aria-label={isFullscreen?'退出全屏':'全屏'} title="全屏 · Shift + F" onClick={onToggleFullscreen}>{isFullscreen?<Minimize/>:<Maximize/>}</button>
           </div>
         </div>
+        {(isScreenSharing||voiceConnected&&mic.active)&&<div className="sc-live" role="status">
+          {isScreenSharing&&<span><MonitorUp/>投屏中 · {globalStop?'':'窗口内 '}{stopShareKey}</span>}{voiceConnected&&mic.active&&<span><Mic/>麦克风开启</span>}
+        </div>}
       </header>
-      <RoomPanels nav={nav} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
+      <RoomPanels receiver={receiver} nav={nav} actions={actions} host={isHost} cameraMode={cameraMode} changeCamera={onChangeCameraMode}
         houseLightsOn={houseLightsOn} onToggleHouseLights={onToggleHouseLights} onLeaveRoom={onLeaveRoom}
-        quality={quality} diagnostics={diagnostics} review={review} knockCount={knocks.length}>
+        quickTools={{
+          select:isHost?openMedia:undefined,
+          share:canShare?()=>nav.push('share'):undefined,
+          sharing:!!isScreenSharing,fullscreen:isFullscreen,toggleFullscreen:onToggleFullscreen,noMedia:!!noMedia
+        }}
+        quality={quality} diagnostics={diagnostics} review={review} knockCount={knocks.length} noticeOptions={noticeOptions}>
         {children}
-      </RoomPanels>
-
-      {/* Fy1Sync 风格多源选流与本地/NAS 影库弹窗 */}
-      {showMediaModal && (
-        <dialog ref={mediaDialog} aria-label="选流与影库" onClose={() => {setPrimaryCookie(''); setShowMediaModal(false)}}
-          className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-2xl flex-col gap-3 rounded-2xl border border-zinc-700 bg-zinc-900 p-3 text-zinc-100 shadow-2xl backdrop:bg-black/80 open:flex sm:p-5">
-            <div className="flex shrink-0 items-center justify-between gap-2">
-              <div className="flex min-w-0 gap-1 rounded-xl bg-zinc-950 p-1">
-                <button
-                  type="button"
-                  onClick={() => setModalTab('external')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                    modalTab === 'external' ? 'bg-sky-600 text-white' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <Radio className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">{e2eePassphrase ? '🔒 多平台加密选流' : '多平台选流与双源对齐'}</span>
-                  <span className="sm:hidden">{e2eePassphrase ? '加密选流' : '选流'}</span>
-                </button>
-                {!isCloudNode && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setModalTab('nas');
-                      loadNasDir(nasPath);
-                    }}
-                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                      modalTab === 'nas' ? 'bg-amber-600 text-white' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    <HardDrive className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">本地 / NAS 影库</span>
-                    <span className="sm:hidden">影库</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                {canStopPlayback && (
-                  <button type="button" onClick={stopPlayback} disabled={applyingMedia}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-700 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-600 disabled:opacity-50">
-                    <Square className="w-3.5 h-3.5 fill-current" /> 停止播放
-                  </button>
-                )}
-                <button type="button" onClick={() => setShowMediaModal(false)} aria-label="关闭选流"
-                  className="text-zinc-400 hover:text-white">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {modalTab === 'external' ? (
-              <form onSubmit={applyExternalStream} className="flex min-h-0 flex-col gap-3">
-                <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1 [overflow-wrap:anywhere]">
-                {e2eePassphrase && (
-                  <div className="rounded-lg bg-emerald-950/40 border border-emerald-800/60 px-3 py-2 text-[11px] text-emerald-200">
-                    🔒 零知识保护已生效：直播间解析在本地桌面端完成，最终流地址与解说源在本地 AES-256-GCM 加密后同步，云服务器 100% 不可见。
-                  </div>
-                )}
-
+        {page==='picture'&&<QuickPicture sharing={!!isScreenSharing} more={()=>nav.settings('picture')}/>}
+        {mediaOpen&&<section className="media-deck md-media" aria-label="选流与影库">
+          <DeckTabs label="选择片源" items={[
+            ['main','主画面'],['live','直播'],...(!isCloudNode?[['nas','影库'] as const]:[]),['second','副路'],['history','最近']
+          ]} value={tab} disabled={nasStarting||applyingMedia||importing} change={next=>{
+            setTab(next);
+            if(next==='nas')void loadNasDir(nasPath);
+          }}/>
+          <div className="md-info">
+            <small>{e2eePassphrase?'本地解析 · 加密同步':'确认后同步到全房'}</small>
+            {canStopPlayback&&<button type="button" onClick={stopPlayback} disabled={applyingMedia||nasStarting}>
+              <Square size={12}/>停止播放</button>}
+          </div>
+          {tab==='history'&&<SourceShelf items={history} change={setHistory} choose={item=>{
+            setTab('main');
+            requests.begin('primary');setResolvingPrimary(false);
+            setPrimaryCookie('');setPrimaryResolved(null);setPrimaryAudioUrl('');
+            setPrimaryPlatform(item.platform);setLoginPlatform(item.platform);
+            setPrimaryInputUrl(item.url);setStreamTitle(item.title);setStreamMode(item.mode);
+            setStreamUrl(item.direct?item.url:'');setReferer('');
+            setResolveError(null);
+          }}/>}
+          <div className="md-content" hidden={tab!=='live'}>
                 <LiveDiscovery onImport={importChannel} busy={importing || resolvingPrimary || resolvingSec || applyingMedia} />
-                <fieldset className="min-w-0 space-y-3" disabled={importing}>
+          </div>
+          {tab!=='nas'&&tab!=='history'&&<>
+          <form className="md-content" onSubmit={applyExternalStream} onKeyDown={event=>{
+            // Enter resolves the focused source, never submits the whole room while editing.
+            if(event.key==='Enter'&&event.target instanceof HTMLInputElement&&!event.nativeEvent.isComposing)event.preventDefault();
+          }}>
+            <fieldset className="md-fields" disabled={importing||applyingMedia}>
+            {(tab==='main'||tab==='second')&&<>
                 <PlatformLoginBar preferredPlatform={loginPlatform} manage={()=>nav.settings('accounts')} onChange={platform => {
                   // Refresh only resolved draft sources. Never submit a changed URL or
                   // replace a manually entered one-shot cookie without user action.
@@ -1376,16 +1121,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     && secResolved.originalUrl === formatRoomInput(secInputUrl, secondaryPlatform, true))
                     void handleResolveSecondary();
                 }} />
-
-                {/* 主画面：多平台直播间智能解析 */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-sky-300">
-                      1. 主画面源（支持直接粘贴 B站/斗鱼/虎牙/抖音/Twitch/YouTube 直播间或直链）
-                    </span>
-                  </div>
+            </>}
+            {tab==='main'&&<div className="md-source">
+              <h3><Radio size={16}/>网络视频或直播间</h3>
                   <div className="flex flex-wrap gap-1.5">
                     <PlatformSelector value={primaryPlatform} onChange={(value) => {
+                      requests.begin('primary');
+                      setResolvingPrimary(false);
                       setPrimaryPlatform(value);
                       setLoginPlatform(value);
                     }} />
@@ -1393,11 +1135,21 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       type="text"
                       value={primaryInputUrl}
                       onChange={(e) => {
+                        requests.begin('primary');
+                        setResolvingPrimary(false);
+                        setPrimaryResolved(null);
                         setPrimaryInputUrl(e.target.value);
+                        setStreamUrl('');setPrimaryAudioUrl('');
                         setLoginPlatform(platformFromRoomUrl(e.target.value)??primaryPlatform);
                         if (/\.(m3u8|flv|ts|mp4|webm)(\?|$)/i.test(e.target.value)) {
                           setStreamUrl(e.target.value);
                           setPrimaryAudioUrl('');
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && primaryInputUrl.trim() && !resolvingPrimary) {
+                          e.preventDefault();
+                          void handleResolvePrimary();
                         }
                       }}
                       placeholder="房间 ID、https://live.bilibili.com/6 或直链"
@@ -1427,7 +1179,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                         </span>
                         <span>选择清晰度 / CDN 线路：</span>
                       </div>
-                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      <div className="flex flex-wrap gap-1.5">
                         {primaryResolved.options.map((opt) => (
                           <button
                             key={opt.id}
@@ -1449,13 +1201,20 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       </div>
                     </div>
                   )}
-
-                  <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-0.5">同步类型</label>
+                      <DeckSelect aria-label="同步类型" value={streamMode}
+                        onValue={next=> setStreamMode(next as StreamMode)}>
+                        <option value="live">实时直播 (Live)</option>
+                        <option value="vod">网络点播 (VOD)</option>
+                      </DeckSelect>
+                    </div>
+              <details className="md-more">
+                <summary>直链与高级设置</summary>
                     <div className="sm:col-span-2">
                       <label className="block text-[11px] text-zinc-400 mb-0.5">当前选用流直链</label>
                       <input
                         type="text"
-                        required
                         value={streamUrl}
                         onChange={(e) => {
                           setStreamUrl(e.target.value);
@@ -1466,23 +1225,10 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       />
                       {primaryAudioUrl && (
                         <p className="text-[10px] text-emerald-400 mt-0.5">
-                          🔊 已自动配对独立高清音轨（音画双轨同步播放）
+                          已自动配对独立高清音轨（音画双轨同步播放）
                         </p>
                       )}
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-0.5">同步类型</label>
-                      <select
-                        value={streamMode}
-                        onChange={(e) => setStreamMode(e.target.value as StreamMode)}
-                        className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-[11px] text-white"
-                      >
-                        <option value="live">实时直播 (Live)</option>
-                        <option value="vod">网络点播 (VOD)</option>
-                      </select>
-                    </div>
-                  </div>
-
                   <div className="grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-3">
                     <div>
                       <label className="block text-zinc-400 mb-0.5">节目标题</label>
@@ -1511,7 +1257,11 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       <input
                         type="password"
                         value={primaryCookie}
-                        onChange={(e) => setPrimaryCookie(e.target.value)}
+                        onChange={(e) => {
+                          requests.begin('primary');
+                          setResolvingPrimary(false);
+                          setPrimaryCookie(e.target.value);
+                        }}
                         placeholder="留空使用平台账号" autoComplete="off"
                         className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-2 py-1 text-white"
                       />
@@ -1521,13 +1271,11 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
                     <div className="flex flex-wrap items-center gap-2 text-zinc-400">
                       <span>防剧透缓冲延迟 ({targetLatency}s):</span>
-                      <input
-                        type="range"
+                      <DeckRange label="防剧透缓冲" unit="s"
                         min={3}
                         max={25}
                         value={targetLatency}
-                        onChange={(e) => setTargetLatency(Number(e.target.value))}
-                        className="w-28"
+                        onValue={v=> setTargetLatency(v)}
                       />
                     </div>
                     {!isCloudNode && !e2eePassphrase && (
@@ -1537,19 +1285,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                           checked={useLocalProxy}
                           onChange={(e) => setUseLocalProxy(e.target.checked)}
                         />
-                        🛡️ 经本机防盗链代理转发（解决浏览器跨域/403）
+                        经本机防盗链代理转发（解决浏览器跨域/403）
                       </label>
                     )}
                   </div>
-                </div>
-
-                {/* 副路解说源 + 偏移对时 + 主播摄像头小窗 (Fy1Sync 核心能力) */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
-                  <span className="text-xs font-semibold text-amber-300 block">
-                    2. 可选副路解说 / 主播视角（支持独立解析 + 自动/手动对时 + 主播摄像头裁剪小窗）
-                  </span>
+              </details>
+            </div>}
+            {tab==='second'&&<div className="md-source">
+              <h3><PictureInPicture2 size={16}/>副路解说与主播视角</h3>
                   <div className="flex flex-wrap gap-1.5">
                     <PlatformSelector value={secondaryPlatform} onChange={(value) => {
+                      requests.begin('secondary');
+                      setResolvingSec(false);
                       setSecondaryPlatform(value);
                       setLoginPlatform(value);
                     }} />
@@ -1557,10 +1304,20 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       type="text"
                       value={secInputUrl}
                       onChange={(e) => {
+                        requests.begin('secondary');
+                        setResolvingSec(false);
+                        setSecResolved(null);
                         setSecInputUrl(e.target.value);
+                        setSecUrl('');
                         setLoginPlatform(platformFromRoomUrl(e.target.value)??secondaryPlatform);
                         if (!e.target.value.trim() || /\.(m3u8|flv|ts|mp4|mp3)(\?|$)/i.test(e.target.value)) {
                           setSecUrl(e.target.value);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && secInputUrl.trim() && !resolvingSec) {
+                          e.preventDefault();
+                          void handleResolveSecondary();
                         }
                       }}
                       placeholder="链接或房间 ID，留空关闭副路"
@@ -1582,7 +1339,7 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   </div>
 
                   {secResolved && secResolved.options.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
+                    <div className="flex flex-wrap gap-1.5">
                       {secResolved.options.map((opt) => (
                         <button
                           key={opt.id}
@@ -1612,19 +1369,24 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                             <button
                               key={d}
                               type="button"
-                              onClick={() => setSecOffset((v) => Number((v + d).toFixed(2)))}
+                              onClick={() => setSecOffset((v) => Math.max(-90,Math.min(90,Number((v + d).toFixed(2)))))}
                               className="rounded bg-zinc-800 hover:bg-zinc-700 px-1.5 py-0.5 text-zinc-200"
                             >
                               {d > 0 ? `+${d}s` : `${d}s`}
                             </button>
                           ))}
-                          <input
+                          <input aria-label="副路偏移秒数"
                             type="number"
-                            step="0.5"
-                            min={-60}
-                            max={60}
+                            step="any"
+                            min={-90}
+                            max={90}
                             value={secOffset}
-                            onChange={(e) => setSecOffset(Number(e.target.value))}
+                            onChange={(e) => {
+                              const parsed = Number(e.target.value);
+                              if (Number.isFinite(parsed)) {
+                                setSecOffset(Math.max(-90, Math.min(90, parsed)));
+                              }
+                            }}
                             className="w-16 rounded bg-zinc-900 border border-zinc-700 px-1.5 py-0.5 text-white font-mono"
                           />
                         </div>
@@ -1693,81 +1455,70 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                             </div>
                             <div className="flex items-center gap-1.5">
                               <span className="text-zinc-400">角落:</span>
-                              <select
-                                value={secPip.corner}
-                                onChange={(e) =>
+                              <DeckSelect aria-label="小窗位置" value={secPip.corner}
+                                onValue={next=>
                                   setSecPip((p) => ({
                                     ...p,
-                                    corner: e.target.value as SecondaryPipConfig['corner'],
+                                    corner: next as SecondaryPipConfig['corner'],
                                   }))
-                                }
-                                className="rounded bg-zinc-950 border border-zinc-700 px-1.5 py-0.5 text-white"
-                              >
+                                }>
                                 <option value="br">右下角</option>
                                 <option value="bl">左下角</option>
                                 <option value="tr">右上角</option>
                                 <option value="tl">左上角</option>
-                              </select>
+                              </DeckSelect>
                             </div>
                           </div>
 
                           <div className="grid grid-cols-2 gap-2 text-zinc-400 sm:grid-cols-4">
                             <label>
                               裁上 ({Math.round(secPip.cropTop * 100)}%)
-                              <input
-                                type="range"
+                              <DeckRange label="副路裁上"
                                 min={0}
                                 max={80}
                                 value={Math.round(secPip.cropTop * 100)}
-                                onChange={(e) =>
-                                  setSecPip((p) => ({ ...p, cropTop: Number(e.target.value) / 100 }))
+                                onValue={v=>
+                                  setSecPip((p) => ({ ...p, cropTop: v / 100 }))
                                 }
-                                className="w-full"
                               />
                             </label>
                             <label>
                               裁下 ({Math.round(secPip.cropBottom * 100)}%)
-                              <input
-                                type="range"
+                              <DeckRange label="副路裁下"
                                 min={0}
                                 max={80}
                                 value={Math.round(secPip.cropBottom * 100)}
-                                onChange={(e) =>
+                                onValue={v=>
                                   setSecPip((p) => ({
                                     ...p,
-                                    cropBottom: Number(e.target.value) / 100,
+                                    cropBottom: v / 100,
                                   }))
                                 }
-                                className="w-full"
                               />
                             </label>
                             <label>
                               裁左 ({Math.round(secPip.cropLeft * 100)}%)
-                              <input
-                                type="range"
+                              <DeckRange label="副路裁左"
                                 min={0}
                                 max={80}
                                 value={Math.round(secPip.cropLeft * 100)}
-                                onChange={(e) =>
-                                  setSecPip((p) => ({ ...p, cropLeft: Number(e.target.value) / 100 }))
+                                onValue={v=>
+                                  setSecPip((p) => ({ ...p, cropLeft: v / 100 }))
                                 }
-                                className="w-full"
                               />
                             </label>
                             <label>
                               裁右 ({Math.round(secPip.cropRight * 100)}%)
-                              <input
-                                type="range"
+                              <DeckRange label="副路裁右"
                                 min={0}
                                 max={80}
                                 value={Math.round(secPip.cropRight * 100)}
-                                onChange={(e) =>
+                                onValue={v=>
                                   setSecPip((p) => ({
                                     ...p,
-                                    cropRight: Number(e.target.value) / 100,
+                                    cropRight: v / 100,
                                   }))
                                 }
-                                className="w-full"
                               />
                             </label>
                           </div>
@@ -1776,18 +1527,18 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     </div>
                   )}
                 </div>
-
-                </fieldset>
+            }
+            </fieldset>
                 {resolveError && (
                   <div className="rounded-lg bg-rose-950/70 border border-rose-800 px-3 py-2 text-xs text-rose-200">
                     {resolveError}
-                    <PlaybackTools source={roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
+                    <PlaybackTools inline source={roomState?.sourceMode} drift={driftMs} connected={voiceConnected}
                       error={resolveError} label="反馈此问题" />
                   </div>
                 )}
-
-                </div>
-                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-zinc-800 pt-2">
+            {tab!=='main'&&<div className="md-note">{streamUrl?'主画面 · '+(streamTitle||'已选择'):'请先选择主画面'}
+              {secUrl&&'　＋　'+(secTitle||'副路解说')}</div>}
+            <div className="md-actions">
                   <button
                     type="button"
                     onClick={() =>
@@ -1797,17 +1548,13 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                   >
                     {roomState?.curtainOpen ? '拉上影院幕布' : '拉开影院幕布'}
                   </button>
-                  <button
-                    type="submit"
-                    disabled={applyingMedia || importing || resolvingPrimary || resolvingSec}
-                    className="rounded-xl bg-sky-600 hover:bg-sky-500 px-5 py-2 text-xs font-semibold text-white disabled:opacity-50"
-                  >
-                    {e2eePassphrase ? '全员加密切换并同步' : '全员切换并开始同步放映'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain text-xs">
+              <button className="md-go" type="submit" disabled={!streamUrl.trim()||!!(secInputUrl.trim()&&!secUrl.trim())||applyingMedia||importing||resolvingPrimary||resolvingSec}>
+                {applyingMedia?'切换中…':e2eePassphrase?'加密同步放映':'全员同步放映'}
+              </button>
+            </div>
+          </form>
+          </>}
+          {tab==='nas'&&!isCloudNode&&<div className="md-content">
                 <div className="flex items-center justify-between rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5">
                   <span className="text-zinc-400 truncate">目录: /nas/{nasPath || ''}</span>
                   {nasPath && (
@@ -1825,11 +1572,66 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     </button>
                   )}
                 </div>
+            {nasError&&<p className="md-error" role="alert">{nasError} <button type="button" onClick={()=>void loadNasDir(nasPath)}>重试</button></p>}
+            {probing&&<p role="status" className="md-note">正在读取影片信息…</p>}
+                {probedInfo && (
+                  <div className="rounded-xl border border-amber-700/60 bg-amber-950/20 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-amber-200 truncate">
+                        已选：{probedInfo.filename}
+                      </span>
+                      <span className="text-[11px] text-zinc-400">
+                        {formatDuration(probedInfo.durationSec)} · {probedInfo.videoCodec.toUpperCase()}
+                      </span>
+                    </div>
 
-                <div className="max-h-52 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/70 divide-y divide-zinc-800/70">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          外网画质 · 局域网保留原画
+                        </label>
+                        <DeckSelect aria-label="外网画质" value={selectedWanProfile}
+                          onValue={next=> setSelectedWanProfile(next as NasWanProfile)}>
+                          <option value="wan_4m">4 Mbps 1080p (推荐 2~4 外网好友)</option>
+                          <option value="wan_8m">8 Mbps 1080p (1~2 外网好友)</option>
+                          <option value="wan_2m">2.5 Mbps 720p (多人极省上行)</option>
+                          <option value="original">原盘直出 (纯局域网观影)</option>
+                        </DeckSelect>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">音轨选择</label>
+                        <DeckSelect aria-label="音轨选择" value={selectedAudioTrack}
+                          onValue={next=> setSelectedAudioTrack(Number(next))}>
+                          {probedInfo.audioTracks.length === 0 ? (
+                            <option value={0}>默认音轨</option>
+                          ) : (
+                            probedInfo.audioTracks.map((a) => (
+                              <option key={a.index} value={a.index}>
+                                音轨 #{a.index + 1} ({a.codec.toUpperCase()})
+                              </option>
+                            ))
+                          )}
+                        </DeckSelect>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end pt-1">
+                      <button
+                        type="button"
+                        disabled={nasStarting}
+                        onClick={handleStartNasMovie}
+                        className="rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 px-5 py-2 text-xs font-semibold text-white"
+                      >
+                        {nasStarting ? '正在启动放映...' : '全员同步放映此影片'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+            <div className="md-library">
                   {nasLoading ? (
                     <p className="py-8 text-center text-zinc-500">正在读取本地 / NAS 影库目录...</p>
-                  ) : nasItems.length === 0 ? (
+                  ) : nasError&&!nasItems.length ? null : nasItems.length === 0 ? (
                     <p className="py-8 text-center text-zinc-500">
                       当前电影库目录为空（可在登录页本机开服面板点「更换目录」选择电脑电影文件夹）
                     </p>
@@ -1838,7 +1640,8 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                       <button
                         key={item.relPath}
                         type="button"
-                        onClick={() => handleClickNasItem(item)}
+                        onClick={() => handleClickNasItem(item)} aria-pressed={probedInfo?.relPath===item.relPath}
+                        disabled={nasStarting}
                         className={`w-full flex items-center justify-between px-3 py-2 text-left hover:bg-zinc-800/70 transition ${
                           probedInfo?.relPath === item.relPath ? 'bg-amber-600/20' : ''
                         }`}
@@ -1865,70 +1668,9 @@ export const HostApprovalBar: React.FC<HostApprovalBarProps> = ({
                     ))
                   )}
                 </div>
-
-                {probedInfo && (
-                  <div className="rounded-xl border border-amber-700/60 bg-amber-950/20 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-amber-200 truncate">
-                        已选：{probedInfo.filename}
-                      </span>
-                      <span className="text-[11px] text-zinc-400">
-                        {formatDuration(probedInfo.durationSec)} · {probedInfo.videoCodec.toUpperCase()}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <div>
-                        <label className="block text-[11px] text-zinc-400 mb-1">
-                          外网省流防 PCDN 档位（内网始终原画）
-                        </label>
-                        <select
-                          value={selectedWanProfile}
-                          onChange={(e) => setSelectedWanProfile(e.target.value as NasWanProfile)}
-                          className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-white"
-                        >
-                          <option value="wan_4m">🛡️ 4 Mbps 1080p (推荐 2~4 外网好友)</option>
-                          <option value="wan_8m">✨ 8 Mbps 1080p (1~2 外网好友)</option>
-                          <option value="wan_2m">🍃 2.5 Mbps 720p (多人极省上行)</option>
-                          <option value="original">🔥 原盘直出 (纯局域网观影)</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-[11px] text-zinc-400 mb-1">音轨选择</label>
-                        <select
-                          value={selectedAudioTrack}
-                          onChange={(e) => setSelectedAudioTrack(Number(e.target.value))}
-                          className="w-full rounded-lg bg-zinc-950 border border-zinc-700 px-2 py-1.5 text-white"
-                        >
-                          {probedInfo.audioTracks.length === 0 ? (
-                            <option value={0}>默认音轨</option>
-                          ) : (
-                            probedInfo.audioTracks.map((a) => (
-                              <option key={a.index} value={a.index}>
-                                音轨 #{a.index + 1} ({a.codec.toUpperCase()})
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-end pt-1">
-                      <button
-                        type="button"
-                        onClick={handleStartNasMovie}
-                        className="rounded-xl bg-amber-600 hover:bg-amber-500 px-5 py-2 text-xs font-semibold text-white"
-                      >
-                        全员同步放映此影片
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-        </dialog>
-      )}
+          </div>}
+        </section>}
+      </RoomPanels>
     </>
   );
 };

@@ -7,6 +7,38 @@ const SEATS: [u8; 21] = [
 ];
 const CROPS: [&str; 4] = ["cropTop", "cropBottom", "cropLeft", "cropRight"];
 
+fn valid_art(text: &str) -> bool {
+    let Some(data) = text.strip_prefix("1:") else {
+        return false;
+    };
+    text.len() <= 6144 && data.split('.').enumerate().all(|(i, stroke)| {
+        let b = stroke.as_bytes();
+        i < 64 && b.len() >= 14 && (b.len() - 10) % 4 == 0
+            && matches!(b[0], b'0'..=b'4')
+            && (b[1] == b'0' || (b[1] == b'1' && b.len() >= 22))
+            && matches!(b[2], b'0'..=b'4')
+            && matches!(b[3], b'1'..=b'4')
+            && b[4..].iter().all(|v| matches!(v,b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn valid_doodle(text: &str) -> bool {
+    if text.is_empty() || text.len() > 1024 {
+        return false;
+    }
+    text.split('.').enumerate().all(|(i, stroke)| {
+        let bytes = stroke.as_bytes();
+        i < 24
+            && bytes.len() >= 6
+            && (bytes.len() - 2) % 4 == 0
+            && matches!(bytes[0], b'0'..=b'7')
+            && matches!(bytes[1], b'0'..=b'2')
+            && bytes[2..]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 // Same allowlist and patch semantics as applyAvatar in server/src/roomStore.ts.
 // Missing traits are unchanged. Explicit null restores a nickname-based trait.
 fn merge_avatar(base: &mut Value, patch: &Value) {
@@ -50,6 +82,14 @@ fn merge_avatar(base: &mut Value, patch: &Value) {
                 }
                 continue;
             }
+            "art" | "doodle" => {
+                if value.is_null() {
+                    base.remove(key);
+                } else if (key == "art" && valid_art(text)) || (key == "doodle" && valid_doodle(text)) {
+                    base.insert(key.clone(), value.clone());
+                }
+                continue;
+            }
             "eyewear" | "headwear" => {
                 if value.is_null() {
                     base.remove(key);
@@ -62,10 +102,18 @@ fn merge_avatar(base: &mut Value, patch: &Value) {
                 }
                 continue;
             }
-            "hairStyle" => 0..=7,
+            "hairStyle" => 0..=8,
             "faceShape" | "eyes" | "brows" | "mouth" => 0..=3,
-            "skinTone" | "hairColor" => 0..=5,
-            "eyeSpacing" | "eyeHeight" => -2..=2,
+            "headForm" | "faceCut" | "beard" => 0..=3,
+            "skinTone" | "hairColor" | "irisColor" => 0..=5,
+            "faceWidth" | "faceLength" | "chin" | "cheek" | "eyeAspect" | "eyeTilt"
+            | "irisSize" | "lidOffset" | "browWidth" | "browWeight" | "browTilt" | "browHeight"
+            | "browCurve" | "noseSize" | "mouthWidth" => -2..=2,
+            "eyeCut" | "irisShade" | "lid" | "freckles" | "beautyMark" => 0..=2,
+            "shine" | "upperLash" | "lowerLash" | "eyeShadow" | "nose" | "lipColor" | "blush" => {
+                0..=3
+            }
+            "eyeSpacing" | "eyeHeight" | "eyeSize" | "mouthHeight" | "glassesSize" => -2..=2,
             _ => continue,
         };
         if key != "hairStyle" && value.is_null() {
@@ -298,7 +346,12 @@ impl RoomStore {
         let s = self.sessions.iter_mut().find(|s| s.user.user_id == user)?;
         s.user.can_screen_share = s.host() || can_share;
         if !s.user.can_screen_share && self.state.screen_sharer_identity.as_deref() == Some(user) {
-            self.state.source_mode = "direct_stream".into();
+            self.state.source_mode = if self.state.nas_movie.is_some() {
+                "nas_movie"
+            } else {
+                "direct_stream"
+            }
+            .into();
             self.state.screen_sharer_identity = None;
             self.state.screen_sharer_name = None;
         }
@@ -552,13 +605,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_avatar_protocol_v1() {
+        let spec: Value = serde_json::from_str(include_str!("../../../tests/fixtures/avatar-v1.json")).unwrap();
+        for (key, bounds) in spec["ranges"].as_object().unwrap() {
+            let lo = bounds[0].as_i64().unwrap();
+            let hi = bounds[1].as_i64().unwrap();
+            for n in [lo - 1, lo, 0, hi, hi + 1] {
+                let old = if n == lo { hi } else { lo };
+                let mut current = json!({(key):old});
+                merge_avatar(&mut current, &json!({(key):n}));
+                let expected = if (lo..=hi).contains(&n) { n } else { old };
+                assert_eq!(current[key], expected, "{key} = {n}");
+                merge_avatar(&mut current, &json!({(key):null}));
+                assert!(current.get(key).is_none(), "{key} reset");
+            }
+        }
+        for (name, sample) in spec["samples"].as_object().unwrap() {
+            let mut current = json!({});
+            merge_avatar(&mut current, sample);
+            assert_eq!(&current, sample, "{name}");
+            for key in ["invalid", "future"] {
+                merge_avatar(&mut current, &spec[key]);
+                assert_eq!(&current, sample, "{name}/{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn layered_art_preserves_legacy_drawings_and_ignores_invalid_updates() {
+        let mut base = json!({"doodle":"12ff00"});
+        let art = "1:2114aaff33001122334455.3002ffffff1122";
+        merge_avatar(&mut base, &json!({"art":art,"headForm":1,"faceCut":3}));
+        for invalid in ["", "1:2114ff00001122", "1:5014ccff550000", "1:0014zzffff1122", "1:0014ffffff0000."] {
+            merge_avatar(&mut base, &json!({"art":invalid,"headForm":4}));
+            assert_eq!(base["art"], art);
+            assert_eq!(base["headForm"], 1);
+        }
+        merge_avatar(&mut base, &json!({"art":null}));
+        assert!(base.get("art").is_none());
+        assert_eq!(base["doodle"], "12ff00");
+        assert_eq!(base["faceCut"], 3);
+    }
+
+    #[test]
+    fn paint_is_bounded_and_only_explicit_null_clears_it() {
+        let mut base = json!({});
+        merge_avatar(&mut base, &json!({"doodle":"12ff00.020000ffff"}));
+        for invalid in [
+            "",
+            "120000.",
+            "820000",
+            "130000",
+            "00zzzz",
+            &["010000"; 25].join("."),
+            &format!("00{}", "abcd".repeat(256)),
+        ] {
+            merge_avatar(&mut base, &json!({"doodle":invalid}));
+            assert_eq!(base["doodle"], "12ff00.020000ffff");
+        }
+        merge_avatar(&mut base, &json!({"doodle":null}));
+        assert!(base.get("doodle").is_none());
+    }
+
+    #[test]
     fn avatar_traits_survive_approval_and_support_partial_resets() {
         let mut store = RoomStore::new("home_hybrid", false, 30., 60);
         let choices = json!({
-            "hairStyle":7, "accessory":"glasses", "teamId":"tyloo",
+            "hairStyle":8, "accessory":"glasses", "teamId":"tyloo",
             "skinTone":0, "hairColor":5, "faceShape":3, "eyes":0,
+            "irisColor":5, "beard":2, "eyeSize":-2, "mouthHeight":1, "glassesSize":0,
             "brows":1, "mouth":2, "eyeSpacing":-2, "eyeHeight":2,
-            "eyewear":"square", "headwear":"beanie", "unknown":true
+            "eyeCut":2, "eyeTilt":-2, "irisShade":2, "browWeight":0, "nose":3, "lipColor":2, "beautyMark":1,
+            "eyewear":"square", "headwear":"beanie", "doodle":"020000", "unknown":true
         });
         let knock = store.knock(Sid::new(), "A".into(), "".into(), &choices, "127.0.0.1");
         assert!(knock.avatar.get("unknown").is_none());
@@ -574,7 +692,9 @@ mod tests {
         assert!(store.update_avatar(
             id,
             &json!({
-                "hairStyle":8, "eyes":0.5, "brows":-1, "eyeHeight":3, "eyeSpacing":-3,
+                "nose":4, "irisShade":3, "beautyMark":-1, "eyeTilt":2.5, "browWeight":"0",
+                "hairStyle":9, "eyes":0.5, "brows":-1, "eyeHeight":3, "eyeSpacing":-3,
+                "irisColor":6, "beard":4, "eyeSize":-3, "mouthHeight":2.5, "glassesSize":"1",
                 "eyewear":"invalid","headwear":"sun","skinTone":6,"hairColor":"1"
             })
         ));
@@ -582,7 +702,7 @@ mod tests {
         assert!(store.update_avatar(
             id,
             &json!({
-                "eyewear":null, "skinTone":null, "teamId":null, "hairStyle":0, "accessory":"none"
+                "eyeTilt":null, "nose":0, "eyewear":null, "skinTone":null, "teamId":null, "hairStyle":0, "accessory":"none"
             })
         ));
         let current = &store.snapshot((0., 0)).members[0].user.avatar;
@@ -592,6 +712,15 @@ mod tests {
         assert_eq!(current["accessory"], "none");
         assert_eq!(current["headwear"], "beanie");
         assert_eq!(current["eyeSpacing"], -2);
+        assert_eq!(current["irisColor"], 5);
+        assert_eq!(current["beard"], 2);
+        assert_eq!(current["eyeSize"], -2);
+        assert_eq!(current["mouthHeight"], 1);
+        assert_eq!(current["glassesSize"], 0);
+        assert_eq!(current["doodle"], "020000");
+        assert!(current.get("eyeTilt").is_none());
+        assert_eq!(current["nose"], 0);
+        assert_eq!(current["beautyMark"], 1);
     }
 
     #[test]
@@ -639,6 +768,20 @@ mod tests {
         store.share(&guest.user, true);
         store.set_permission(&guest.user.user_id, false).unwrap();
         assert_eq!(store.state.source_mode, "direct_stream");
+        store.movie(NasMovie {
+            ticket: "t1".into(),
+            filename: "a.mkv".into(),
+            duration_sec: 120.,
+            wan_profile: "original".into(),
+            needs_remux: false,
+            has_subtitle: false,
+            audio_track_index: 0,
+        });
+        store.set_permission(&guest.user.user_id, true).unwrap();
+        store.share(&guest.user, true);
+        assert_eq!(store.state.source_mode, "webrtc_screenshare");
+        store.set_permission(&guest.user.user_id, false).unwrap();
+        assert_eq!(store.state.source_mode, "nas_movie");
         store.unbind(&host.session_id, socket);
         store.unbind(&guest.session_id, second);
         store.prune(now() + 61_000);

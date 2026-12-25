@@ -1,8 +1,10 @@
 # SyncStage 3D 技术总览与维护指南
 
+[空间界面设计](spatial-interface.md)记录 UI1～UI7 的空间布局、动效和观影交互。大厅与房内的社交入口共享 [悬浮窗口](../web/src/components/SpatialPanel.tsx) 和 [侧栏](../web/src/components/FriendsCenter.tsx)。UI7 有同机验收记录，[UI8～UI9 与 AV1～AV2](spatial-stage.md)扩展场景控制与回望。后续本地开发包括[影院提醒](cinema-notifications.md)、[语音增益](voice-controls.md)、[投屏和选流](spatial-media.md)以及[新版人物与头像](audience-design.md)。[座椅](../web/src/utils/theaterSeats.ts)和[场景设施](../web/src/utils/hallFixtures.ts)共用座位布局，后者负责右扶手与出口标记。全房灯光统一从面板控制。[影院控制](../web/src/components/HostApprovalBar.tsx)与[场景锚点](../web/src/utils/sceneAnchors.ts)分开处理观影和播放操作。[鼠标环视](../web/src/utils/seatLook.ts)仅在座位视角默认启用，Windows 使用[前台相对鼠标输入](../desktop/src/webview/seat_mouse.rs)支持连续水平旋转。
+
 [文档中心](README.md) · [功能台账](features.md) · [发布手册](release-runbook.md) · [已发布版本](../CHANGELOG.md)
 
-本页对应 Windows 5.3.0。[影院账号](accounts.md)与[升级和授权迁移](account-rollout.md)单独维护。更新内容见[更新日志](../CHANGELOG.md)。早期实验报告中的版本与数据保留原始测试口径，实际分发以正式构建为准。
+发布基线为 Windows 5.3.0，代码入口指向当前工作区。新功能的交付条件见[当前交付状态与待办](release-readiness.md)。[影院账号](accounts.md)与[升级和授权迁移](account-rollout.md)单独维护。更新内容见[更新日志](../CHANGELOG.md)。早期实验报告中的版本与数据保留原始测试口径，实际分发以正式构建为准。
 
 ## 1　修改入口与职责
 
@@ -21,10 +23,14 @@
 | 智能房 | [部署目录](../deploy/room-lab/)、[直连](../web/src/utils/pairMedia.ts)、[网络策略](../web/src/utils/roomNetwork.ts) | 协调服务负责授权与发现。真实媒体路径按成员确认。服务器能被访问不代表 UDP 或中继可用 |
 | 投屏发送 | [窗口列表](../web/src/utils/captureCatalog.ts)、[采集](../desktop/src/capture/)、[编码](../desktop/src/hevc/encoder.rs) | 获取窗口、选择采集模式、编码与主动降载。修改时检查模式切换、权限差异和前台游戏帧时间 |
 | 播放与影院 | [观众播放](../web/src/hooks/useViewerStream.ts)、[解码](../web/src/utils/webcodecsScreen.ts)、[影院场景](../web/src/components/Theater3DStage.tsx) | 画面和字幕根据本地视角合成。发送时的分辨率、接收时的帧数、显示时的分辨率分别记录 |
-| 人物与队服 | [编辑器](../web/src/components/LobbySettings.tsx)、[外观合成](../web/src/utils/favoriteTeams.ts)、[角色动作](../web/src/utils/theaterAvatar.ts)、[协议](audience-design.md) | 便装和主队分开保存。成员快照携带外观，队服、背号与动作由各端生成 |
-| 本机更新 | [更新器](../desktop/src/updater.rs)、[打包](../scripts/build-desktop-win.ps1) | 原生二进制和 Web 静态资源保持配套。独立 AI 组件按完整包规则处理，单独核验清单和组件授权 |
+| 人物与队服 | [编辑器](../web/src/components/LobbySettings.tsx)、[分层画板和造型存档](avatar-studio.md)、[存档协议](../server/src/wardrobe.ts)、[外观合成](../web/src/utils/favoriteTeams.ts)、[角色动作](../web/src/utils/theaterAvatar.ts)、[协议](audience-design.md) | 便装和主队分开保存。账号存档独立同步，应用后才更新当前外观。成员快照携带外观，队服、背号与动作由各端生成 |
+| 本机更新 | [版本准入、后台更新与恢复](update-policy.md)、[资料检查点](../desktop/src/sys/recovery.rs)、[更新器](../desktop/src/updater.rs)、[打包](../scripts/build-desktop-win.ps1) | 原生二进制和 Web 静态资源保持配套。独立 AI 组件按完整包规则处理，单独核验清单和组件授权 |
 
 ## 2　从用户动作追到实现
+
+好友系统的调研结论、账号关系、隐私规则、跨设备同步与回归入口见 [B1～B4 好友系统](friends.md)。设备身份、长连接、离线密文、私聊隐私和多设备同步见 [B5～B9 好友私聊](private-messages.md)。管理端注册邀请、影院好友申请和入房邀请是三个独立流程。
+
+排查[影院敲门与私信提醒](cinema-notifications.md)时，先核对房间连接首份快照、观影免打扰、选源与投屏状态。私信提醒以原生端确认的实时收件为准，重新同步或角标变化不会单独触发。
 
 ### 开房与入场
 
@@ -35,12 +41,16 @@
 
 ### 实时语音与投屏
 
+[AUDIO1 与 AUDIO2](voice-controls.md)记录设备增益、校准、自动增益、空间距离衰减和本机临时账号试用方法。
+
 - 输入设备、降噪、语音触发和按键说话从[语音输入](../web/src/hooks/useVoiceInput.ts)进入。对端实听、静音、暂停通话和本地监听分别验证。普通与空间语音共用同一份远端音频，复测时确认单次播放，避免叠加两个监听路径。
 - 投屏要区分媒体轨道与按编码访问单元传输的画面。后者接收时先完成分片、认证、补包和调度，再交给解码器。不要在转发节点套用本地超分、HDR 映射或画面滤镜。
 - 编码能力取[实际试编和试解](smart-encoding.md)，结合[内容与带宽](adaptive-video.md)调整。AV1、HEVC、H.264 都要测，保留不能解码的旧设备用例。发生低帧时先比较发送、接收、解码、银幕四处计数，再决定是否调整网络。
 - 房主退出、节点断开、最小化或退出房间后分别检查通话、投屏、子进程、映射和定时器。游戏性能结论按[CS2 验收](cs2-screen-share.md)记录，浏览器回放数据不能替代游戏帧时间。
 
 ### 选流、播放与渲染
+
+[UI12 与 UI13 空间媒体面板](spatial-media.md)记录房内控制中心的媒体入口、准心与系统窗口的切换、临时记录范围和回归步骤。
 
 - [平台解析](../desktop/src/stream_resolver/)和[访客本地播放](../web/src/hooks/useViewerStream.ts)决定每端可用的清晰度。跨平台搜索、登录和切换线路要覆盖访客未登录的情况。只同步必要的媒体标识与时间，排障时不收集完整带签名地址。
 - [播放同步](../web/src/hooks/useSyncPlayer.ts)与投屏队列分别调试。测试快进、暂停、切源、时移、迟到加入和恢复。暂停时仍应保留最后可用的影片画面。
@@ -51,7 +61,11 @@
 ### 外观、主队与房间同步
 
 - 在[个人设置](personal-settings.md)编辑外观。先区分便装、当前主队覆盖后的造型、服务端返回的成员快照和查看者本地渲染。发型为 0、勾选主队时戴眼镜、取消主队后恢复原帽、分组清空都要覆盖。
+- [局部预设与撤销](../web/src/utils/avatarEdits.ts)只提交发生变化的外观字段。试用与按住对比留在预览层。检查[手绘曲面](../web/src/utils/theaterAvatar.ts)时，分别验证本人的存档、好友头像和影院查看者的「隐藏他人手绘」。
+- 新增或调整人物参数前对照[兼容与验收记录](avatar-compatibility.md)及[跨端样例](../tests/fixtures/avatar-v1.json)。区分账号整份资料、房间局部补丁、文件完整替换和单个存档版本。不要复用展示顺序作为新存储编号。
 - 维护[字段约定](audience-design.md)时同时检查 Rust 内置房间和 TypeScript 常规服务、协调服务。旧版协调服务可能丢弃新字段。先在新版内置房间做同版对照，再排查智能房。同步外观不需要改动 LiveKit。
+- [PERF3](perf3.md)将房间点击解锁和远端语音混音分离。测控制中心时要区分底栏点击、右键、首次左键操作和返回，分别记录设备查询、布局与绘制等待。
+- [PERF2](perf2.md)区分渲染帧、视频纹理变化与显示器实呈。改手绘或座位时同时检查首次转身着色器、批量更新预算、换座和手绘清除优先级。主体不在视野时仍须保持投掷动作和坐标。
 - 只改造型时核对打包后的 Web 资源。涉及房间状态还要核对房主 EXE 或独立服务构建。外观与昵称的显示选项由查看方控制。
 
 ## 3　开发与验证
@@ -80,7 +94,9 @@ git diff --check
 | 画面与 HDR | SDR、PQ、HLG、暂停、切源、原生解码回退、黑场、减少闪烁 | 多显示器、不同驱动、长时 4K、真实 HDR 源与游戏并发 |
 | 采集与编码 | 模式枚举、窗口退出、动态切换、停止释放 | CS2 前台、不同 GPU、不同刷新率与带宽 |
 | 信令与传输 | 双端授权、断网、恢复、旧协议、切换路径 | 异地 NAT、受限网络、不同路由器和多端长时负载 |
-| 人物与队服 | [编辑器](../web/src/components/LobbySettings.tsx)、[外观合成](../web/src/utils/favoriteTeams.ts)、[角色动作](../web/src/utils/theaterAvatar.ts)、[协议](audience-design.md) | 便装和主队分开保存。成员快照携带外观，队服、背号与动作由各端生成 |
+| 账号与社交 | 模拟邮箱、临时库、离线恢复、屏蔽、隐身、设备审批与撤销 | 真实通行密钥、代理 WebSocket、异机恢复、私聊独立评审 |
+| 空间界面与提醒 | 小窗、缩放、准心操作、返回与失焦、投屏隐私 | 真实鼠标、满座播放慢帧与接收端隐私核对 |
+| 语音 | 静音、增益、虚拟设备、回环收听 | 双机普通与空间语音无重声、热插拔、外放回声与游戏快捷键 |
 | 本机更新 | 旧副本安装、启动、检查关键资源、故障回滚 | 经授权的测试更新通道与正式通道分别验收 |
 
 ## 4　记录与维护

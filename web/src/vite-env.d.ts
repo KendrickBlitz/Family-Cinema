@@ -35,12 +35,15 @@ interface LocalServerStatus {
 }
 
 interface DesktopUpdateInfo {
+  notice?: string;
   ok: true;
   available: boolean;
   currentVersion: string;
   latestVersion: string;
   minSupportedVersion: string;
   forceUpdate: boolean;
+  automatic?: boolean;
+  packageId?: string;
   notes: string;
   publishedAt: string;
   packageKind: 'patch' | 'full';
@@ -64,7 +67,11 @@ interface Window {
     isDesktop?: boolean;
     appVersion?: string;
     windowsDisplayCapture?: boolean;
+    seatMouse?: (action: 'start' | 'renew' | 'stop', session: string) => Promise<boolean>;
+    onSeatMouse?: (callback: (event: {session:string;dx?:number;dy?:number;closed?:boolean}) => void) => () => void;
     configureVoiceKey?: (key: number | null) => Promise<void>;
+    shareHotkey?: (enabled:boolean) => Promise<void>;
+    onStopShare?: (callback:()=>void) => ()=>void;
     onVoiceKey?: (callback: (key: number, down: boolean) => void) => () => void;
     probeHevcEncoder?: () => Promise<string | null>;
     openDisplaySettings?: () => Promise<void>;
@@ -168,6 +175,8 @@ interface Window {
     roomInvitation?: (action:'enable'|'disable'|'status'|'take'|'clipboard') =>
       Promise<{enabled?:boolean;invite?:string;code?:number}>;
     cinemaAccount?: (params:import('./hooks/useCinemaAccount').AccountRequest)=>Promise<import('./hooks/useCinemaAccount').AccountReply>;
+    cinemaFriends?: (params:import('./hooks/useCinemaFriends').FriendRequest)=>Promise<import('./hooks/useCinemaFriends').FriendReply>;
+    cinemaChat?: (params:import('./hooks/useCinemaChat').ChatRequest)=>Promise<import('./hooks/useCinemaChat').ChatReply>;
     roomDevice?: (params: {
       origin:string; action:'status'|'create'|'createAccountRoom'|'forget'; nickname?:string;
       avatar?: import('./types').FanAvatar; keyCheck?:string; invitation?:string;
@@ -182,11 +191,16 @@ interface Window {
       customPublicHost?: string;
     }) => Promise<LocalServerStatus>;
     stopLocalServer?: () => Promise<LocalServerStatus>;
+    recoveryMode?: boolean;
+    profileUpgrade?: (action: 'migration' | 'read', values?: Record<string,string>) =>
+      Promise<{values: Record<string,string>; version: string} | null>;
     checkForUpdate?: () => Promise<DesktopUpdateCheck>;
     downloadAndInstallUpdate?: () => Promise<{ ok: true }>;
-    confirmStartup?: () => Promise<void>;
-    prepareUpdate?: (version: string) => Promise<{ ok: true; version: string }>;
-    installPreparedUpdate?: (version: string, reopen: boolean) => Promise<{ ok: true }>;
+    confirmStartup?: () => Promise<void | {updated:boolean}>;
+    updateChannel?: "stable" | "pilot" | "preview";
+    reportUpdate?: (version:string,result:"ok"|"failed")=>Promise<void>;
+    prepareUpdate?: (version: string, packageId?: string, background?: boolean, fresh?: boolean) => Promise<{ ok: true; version: string; reused?: boolean; automatic?: boolean }>;
+    installPreparedUpdate?: (version: string, reopen: boolean, automatic?: boolean, snapshot?: Record<string,string>) => Promise<{ ok: true }>;
     onUpdateProgress?: (callback: (event: DesktopUpdateProgress) => void) => () => void;
     networkProfile?: () => Promise<{lan:boolean;ipv6Route:boolean;gateway:boolean;publicWan:boolean|null}>;
     detectPublicIp?: () => Promise<{ ip: string }>;

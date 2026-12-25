@@ -3,7 +3,7 @@ import {StandbyBudget} from './resonanceLight';
 import {createResonance,resonanceDuration} from './resonance';
 import {createKinetic,kineticDuration} from './kinetic';
 import * as THREE from 'three';
-import {idleSurface} from './theaterSurfaces';
+import {idleSurface,receiverSurface} from './theaterSurfaces';
 import type {MotionOptions} from './animationSettings';
 
 // Each slice is the incident light for a single emitter behind a slotted iris.
@@ -139,7 +139,16 @@ export function createStandby(){
     uniforms.atmosphere.value=reduceFlashes ? .76 : 1-.29*Math.cos(turn);
     return idle;
   }
-  return {idle,waiting,present,sleep,
+  const receiverScreens=new Map<string,THREE.MeshBasicMaterial>();
+  function receiver(mode:'audio'|'off'){
+    let material=receiverScreens.get(mode);
+    if(!material){
+      material=new THREE.MeshBasicMaterial({map:receiverSurface(mode==='audio'),fog:false,toneMapped:false});
+      receiverScreens.set(mode,material);
+    }
+    return material;
+  }
+  return {idle,waiting,present,sleep,receiver,
     get kineticMaterial(){return kinetic?.material},
     get phase(){return kinetic?kineticTime:seconds},
     dispose(){
@@ -150,6 +159,11 @@ export function createStandby(){
       uniforms.poster.value.dispose();
       idle.dispose();
       waiting.dispose();
+      for(const screen of receiverScreens.values()){
+        screen.map?.dispose();
+        screen.dispose();
+      }
+      receiverScreens.clear();
     }
   };
 }

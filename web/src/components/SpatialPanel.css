@@ -1,0 +1,192 @@
+/* Shared material. Keep blur on the outside of a window, never on list rows. */
+.sp-window,.sp-tools {
+  --sp-ease:cubic-bezier(.2,.8,.22,1);
+  --sp-glass:rgb(29 32 38 / .78);
+  --sp-edge:rgb(255 255 255 / .16);
+  --sp-highlight:rgb(255 255 255 / .19);
+  --sp-shadow:0 18px 55px #05091438,0 3px 10px #05091416;
+  --sp-radius:28px;
+}
+.lobby-home[data-themed=true] :is(.sp-window,.sp-tools) {
+  --sp-glass:rgb(247 249 252 / .82);
+  --sp-edge:rgb(255 255 255 / .76);
+  --sp-highlight:rgb(255 255 255 / .6);
+  --sp-shadow:0 18px 48px #16203121,0 2px 10px #1620310e;
+}
+.sp-glass {
+  background:radial-gradient(ellipse 85% 48% at 4% 0%,#d9ecff19,transparent),linear-gradient(142deg,#ffffff08,transparent 45%),var(--sp-glass);
+  box-shadow:inset 0 1px 0 var(--sp-highlight),var(--sp-shadow);
+  border:1px solid var(--sp-edge);
+  border-radius:var(--sp-radius);
+  backdrop-filter:blur(26px) saturate(1.25);
+}
+@supports not (backdrop-filter:blur(1px)) {
+  .sp-glass {background:var(--ac-bg,#21242a)}
+  .lobby-home[data-themed=true] .sp-glass {background:#f8f9fb}
+}
+@media (prefers-reduced-transparency:reduce) {
+  .sp-glass {backdrop-filter:none;background:#21242a}
+  .lobby-home[data-themed=true] .sp-glass {background:#f8f9fb}
+}
+
+/* A dialog owns focus. Its transparent grid keeps the dock and content separate. */
+dialog.ac-panel.fc-panel.sp-window {
+  --sp-width:min(360px,calc(100vw - 24px));
+  --sp-space:20px;
+  --sp-bar:66px;
+  position:fixed;inset:auto;margin:0;padding:0;border:0;
+  width:var(--sp-width);max-width:none;height:min(660px,calc(100dvh - 24px));max-height:none;
+  overflow:visible;background:none;box-shadow:none;backdrop-filter:none;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr) auto 24px;
+  pointer-events:auto;container:sp-frame / inline-size;
+}
+.sp-window[open] {display:grid}
+.sp-window.ac-panel::backdrop {background:rgb(7 10 18 / .18);backdrop-filter:none}
+.sp-window.ac-panel.fc-room::backdrop {background:transparent}
+.sp-window.fc-room {--selection:#ffffff25;--line:#ffffff24;--ac-bg:#202329}
+.sp-glass.sp-surface,.sp-conversation {
+  min-width:0;min-height:0;grid-row:1;grid-column:-2;
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.sp-title,.sp-actions,.sp-dock,.sp-tools {display:flex;align-items:center}
+.sp-title,.sp-grip {touch-action:none;user-select:none;cursor:grab}
+.sp-title {height:var(--sp-bar);flex:none;padding:6px 14px 0 var(--sp-space);gap:6px}
+.sp-window .sp-title h2 {flex:1;min-width:0;font-size:21px;line-height:1.25;margin:0;font-weight:650;letter-spacing:-.025em}
+.sp-actions {gap:5px}
+.sp-window .sp-actions button,.sp-window .dm-head>button:not(.dm-invite) {
+  width:35px;height:35px;border-radius:50%;position:relative;background:var(--field);
+}
+.sp-actions button i {position:absolute;right:0;top:0;width:8px;height:8px;border-radius:50%;background:#40bf9a}
+.sp-content,.sp-page,.sp-window .dm,.sp-conversation {
+  min-width:0;min-height:0;display:flex;flex-direction:column;flex:1;
+}
+.sp-content,.sp-conversation {
+  overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;
+  padding:0 var(--sp-space) var(--sp-space);
+}
+.sp-conversation {padding-top:var(--sp-space)}
+.sp-content .sp-page,.sp-content .dm {flex:1 0 auto}
+.sp-window .sp-page:has(>.fc-list),.sp-window .sp-page:has(>.dm>.fc-list),
+.sp-window .sp-page>.dm:has(>.fc-list) {flex:1 1 auto}
+.sp-window :is(.sp-content,.fc-list,.dm-lines,.sp-conversation) {scrollbar-color:var(--line) transparent}
+.sp-window .sp-page>.fc-list,.sp-window .dm>.fc-list {
+  max-height:none;flex:1;min-height:110px;margin-top:7px;
+}
+.sp-window .fc-foot {margin:8px 0 0;padding-top:12px}
+.sp-window .sp-dock {
+  grid-row:2;grid-column:-2;justify-self:center;max-width:100%;
+  gap:3px;padding:5px;margin-top:10px;border-radius:32px;
+}
+.sp-window .sp-dock button {
+  border-radius:24px;min-height:40px;gap:6px;padding:0 15px;white-space:nowrap;
+  color:var(--muted);font-weight:550;
+}
+.sp-window .sp-dock button[aria-pressed=true] {
+  background:var(--selection);color:var(--text);
+  box-shadow:inset 0 1px 0 var(--sp-highlight),0 1px 5px #090e160f;
+}
+.sp-window button.sp-grip {
+  grid-column:-2;grid-row:3;justify-self:center;
+  width:112px;height:24px;cursor:grab;touch-action:none;
+}
+.sp-window .sp-grip::after {
+  content:"";height:5px;width:72px;border-radius:9px;background:#fffc;
+  box-shadow:0 1px 6px #0006,0 0 0 1px #0002;
+}
+.sp-window button.sp-grip:hover {background:none}
+.sp-window .sp-grip:hover::after,.sp-window .sp-grip:focus-visible::after {background:white;width:84px}
+.sp-window[data-moving] :is(.sp-title,.sp-grip) {cursor:grabbing}
+.sp-window .sp-search {position:relative;margin:3px 0 4px}
+.sp-window .sp-search svg {position:absolute;left:13px;top:12px;color:var(--muted);pointer-events:none}
+.sp-window .sp-search input {margin:0;background:var(--recess);padding-left:38px;border-radius:16px}
+.sp-window .sp-alerts h3,.sp-window .fc-list h3 {font-size:13px;color:var(--muted);margin:10px 0 5px}
+.sp-window .sp-alerts .fc-list {max-height:none;overflow:visible}
+.sp-window .sp-alerts>p {padding:6px 0 12px;text-align:center}
+.sp-window .sp-alerts>.fc-row {border:0}
+.sp-window .sp-alerts .ac-access {width:100%;margin-top:10px}
+.sp-window .fc-detail {grid-template-columns:1fr;gap:12px;margin-top:0}
+.sp-window .fc-detail .av-preview {height:180px}
+.sp-window .fc-list .fc-row {border:0;padding:2px 0;gap:5px}
+.sp-window .fc-identity {padding:8px;min-height:60px;border-radius:16px;gap:12px}
+.sp-window .fc-identity[aria-pressed=true] {background:var(--selection)}
+.sp-window .fc-identity strong {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.sp-window .fc-list .fc-identity:hover,.sp-window .sp-actions button:hover,
+.sp-window .dm-head>button:not(.dm-invite):hover,.sp-window .sp-thread-close:hover {background:var(--hover)}
+.sp-window .fc-identity small {font-size:12px;line-height:1.45;font-family:inherit}
+.sp-window .fc-row>button.fc-talk {padding:0;border-radius:50%;min-height:36px;width:36px}
+.sp-window .fc-identity .dm-meta {display:flex;align-items:flex-end;flex:0 0 auto;gap:4px;flex-direction:column}
+.sp-window .dm-meta small {font-size:11px}
+.sp-window .dm-caption {flex:none;margin:6px 0 0}
+.sp-window .dm-thread {flex:1 0 auto}
+.sp-window .dm-thread:has(.dm-lines) {flex:1 1 0}
+.sp-window .sp-conversation:has(.dm-lines) {overflow-y:auto}
+.sp-window .dm-thread > :not(.dm-lines) {flex-shrink:0}
+.sp-window .dm-thread .dm-head {min-height:38px}
+.sp-window .dm-thread .dm-head>button {flex-shrink:0}
+.sp-window .dm-thread .dm-lines {
+  flex:1 1 0;min-height:120px;height:auto;margin:10px 0;scrollbar-gutter:auto;gap:8px;
+}
+.sp-window .dm-thread .dm-head {gap:6px;margin-bottom:2px}
+.sp-window .dm-thread .dm-head>div {min-width:86px}
+.sp-window .dm-thread .dm-head strong {display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.sp-window .dm-thread .dm-head small {font-size:11px}
+.sp-window .dm-compose {background:var(--field)}
+.sp-window .dm-compose:focus-within {box-shadow:0 0 0 2px var(--line)}
+.sp-window .dm-line small button {color:var(--muted)}
+.sp-window .dm-line small button:hover {color:var(--text)}
+.sp-window .dm-settings fieldset {gap:12px}
+.sp-window .dm-settings .fc-row {gap:6px}
+.sp-window .dm-settings .fc-row .fc-actions {width:auto}
+.sp-window .dm-settings .fc-identity {padding-inline:0}
+.sp-window .dm-settings .fc-identity span {overflow-wrap:anywhere}
+
+@media(min-width:820px) {
+  dialog.ac-panel.sp-window:not(.fc-room)[data-expanded=true] {
+    width:min(872px,calc(100vw - 24px));grid-template-columns:minmax(0,1fr) var(--sp-width);column-gap:12px;
+  }
+  .sp-window:not(.fc-room) .sp-conversation {grid-column:1}
+}
+.sp-window .sp-thread-close {display:none}
+@container sp-frame (width < 600px) {
+  .sp-window[data-expanded=true] .sp-surface {display:none}
+  .sp-window .sp-thread-close {
+    display:flex;position:absolute;top:calc(var(--sp-space) + 2px);right:var(--sp-space);
+    z-index:2;width:35px;height:35px;border-radius:50%;background:var(--field);
+  }
+  .sp-window .dm-thread .dm-head {padding-right:40px;gap:4px;flex-wrap:nowrap}
+  .sp-window .dm-thread .dm-head>div {min-width:0}
+  .sp-window .dm-thread .dm-head small {text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+  .sp-window .dm-thread .dm-invite {width:35px;height:35px;padding:0;border-radius:50%}
+  .sp-window .dm-invite span {display:none}
+}
+@container sp-frame (width < 330px) {
+  .sp-window .dm-thread .dm-head>button:not(.dm-invite),.sp-window .dm-thread .dm-invite {width:30px;height:30px}
+}
+@media(max-width:390px),(max-height:580px) {
+  dialog.ac-panel.fc-panel.sp-window {--sp-space:14px;--sp-bar:55px;--sp-radius:22px}
+  .sp-window .sp-dock button {padding-inline:10px;min-height:36px;gap:4px}
+  .sp-window .sp-dock {margin-top:6px}
+}
+@media(max-width:350px) {
+  .sp-window .sp-dock button svg {display:none}
+  .sp-window .sp-title h2 {font-size:18px}
+  .sp-window .sp-actions {gap:3px}
+  .sp-window .sp-actions button {width:32px;height:32px}
+}
+
+.sp-window[data-motion=true] .sp-surface {animation:sp-arrive 240ms var(--sp-ease);transform-origin:90% 12%}
+.sp-window[data-motion=true] .sp-page,.sp-window[data-motion=true] .sp-dock {animation:sp-rise 190ms var(--sp-ease)}
+.sp-window[data-motion=true] .sp-conversation {animation:sp-expand 210ms var(--sp-ease)}
+.sp-window[data-motion=true] .dm-line {animation:sp-rise 150ms var(--sp-ease)}
+.sp-window[data-motion=true] button,.sp-tools button,.sp-grip::after {transition:background-color 120ms,color 120ms,transform 95ms,width 120ms}
+.sp-window[data-motion=true] button:active:not(:disabled,.sp-grip),.sp-tools button:active {transform:scale(.95)}
+.sp-window[data-closing=true] {animation:sp-leave 160ms ease-out both;pointer-events:none}
+@keyframes sp-arrive {from {opacity:0;transform:perspective(950px) translateY(-8px) rotateY(-3deg) scale(.97)}}
+@keyframes sp-expand {from {opacity:0;transform:translateX(20px) scale(.98)}}
+@keyframes sp-rise {from {opacity:0;transform:translateY(6px)}}
+@keyframes sp-leave {to {opacity:0;transform:translateY(6px) scale(.985)}}
+@media(prefers-reduced-motion:reduce) {
+  .sp-window,.sp-window *,.sp-tools * {animation:none!important;transition:none!important}
+}
+[data-ui-motion=false] :is(.sp-window,.sp-window *,.sp-tools *) {animation:none!important;transition:none!important}

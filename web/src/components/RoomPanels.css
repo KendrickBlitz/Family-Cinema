@@ -19,7 +19,6 @@
   animation:rp-enter 210ms var(--rp-ease);
 }
 .rp-sheet[hidden] { display:none; }
-.room-ui-top:has(.rp-transport > div) .rp-sheet { bottom:134px; }
 @keyframes rp-enter { from { transform:translateX(17px);opacity:0; } }
 .rp-heading {
   display:flex;
@@ -110,20 +109,12 @@
 .rp-sheet .grid-cols-5 button { font-size:11px; }
 .rp-sheet .w-36 { max-width:47%; }
 .rp-sheet .rp-scroll .h-full.flex-col { min-height:265px; }
-.room-shell .room-ui-top > dialog, .room-shell [data-room-modal] > div,
-body:has(.room-shell) dialog[aria-labelledby=voice-settings-title] {
-  border-radius:19px; border-color:#ffffff1f; background:#191a20; accent-color:#ffcb99;
-}
-body:has(.room-shell) dialog[aria-labelledby=voice-settings-title] {
-  margin:auto var(--rp-edge,16px) auto auto; max-width:410px; max-height:calc(100dvh - 34px);
-  overflow:auto; animation:rp-enter 200ms ease-out;
-}
+
 @media(max-width:650px) {
   .rp-sheet { top:60px; bottom:86px; }
-  .room-ui-top:has(.rp-transport > div) .rp-sheet { bottom:155px; }
 }
 @media(max-width:470px),(max-height:460px) {
-  .room-ui-top .rp-sheet,.room-ui-top:has(.rp-transport > div) .rp-sheet { top:8px; bottom:8px; right:8px; width:min(362px,calc(100vw - 16px)); }
+  .room-ui-top .rp-sheet { top:8px; bottom:8px; right:8px; width:min(362px,calc(100vw - 16px)); }
 }
 @media(prefers-reduced-motion:reduce){
   .rp-sheet,.rp-controls *,.rp-sheet * { transition:none!important; animation:none!important; }

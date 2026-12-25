@@ -1,6 +1,7 @@
-import {requireClient,supportsClient,upgradeReply} from './clientVersion.js';
+import {minimumClient,requireClient,supportsClient,upgradeReply} from './clientVersion.js';
 import Fastify, { type FastifyRequest, type FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
+import {privateResponses} from './httpPrivacy.js';
 import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import { Server as SocketIOServer } from 'socket.io';
@@ -13,6 +14,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import { TheaterRoomStore } from './roomStore.js';
+import { resolveSocketIp, trustedProxy } from './clientIp.js';
+import { openUpstream, playlistText, TargetDenied } from './proxyGuard.js';
 import {
   createLivekitParticipantToken,
   kickFromLivekitRoom,
@@ -43,9 +46,11 @@ const CLOUD_FORCE_E2EE =
     ? process.env.CLOUD_FORCE_E2EE.trim() === 'true'
     : DEPLOY_MODE === 'cloud';
 const HOME_UPLOAD_LIMIT_MBPS = Number(process.env.HOME_UPLOAD_LIMIT_MBPS || 30);
-const HOST_PASSWORD = process.env.HOST_PASSWORD || 'change_this_host_secret_2026';
+const HOST_PASSWORD = process.env.HOST_PASSWORD || '';
 const RECONNECT_GRACE_SEC = Number(process.env.RECONNECT_GRACE_SEC || 60);
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret_change_me';
+const configuredJwt=process.env.JWT_SECRET?.trim();
+const JWT_SECRET = configuredJwt && !['dev_secret_change_me','replace_with_random_jwt_secret'].includes(configuredJwt)
+  ? process.env.JWT_SECRET! : crypto.randomBytes(32).toString('hex');
 const LIVEKIT_PUBLIC_WS_URL = process.env.LIVEKIT_PUBLIC_WS_URL || '';
 const DATA_DIR = process.env.DATA_DIR || path.resolve('./data');
 const NAS_CONTAINER_DIR = process.env.NAS_CONTAINER_DIR || path.join(DATA_DIR, 'nas_movies');
@@ -103,8 +108,13 @@ function inferLivekitWsUrl(
 }
 
 async function main() {
-  // 云服务器零知识隐私增强：生产云模式下可关闭详细 URL 请求日志，避免落盘访问轨迹
-  const app = Fastify({ logger: DEPLOY_MODE !== 'cloud', trustProxy: true });
+  if(!HOST_PASSWORD.trim()||HOST_PASSWORD.trim()==='change_this_host_secret_2026'){
+    console.error('Room server requires a private HOST_PASSWORD.');
+    process.exitCode=1;
+    return;
+  }
+  const app = Fastify({ logger:false, trustProxy: (address,hop) => hop===0 && trustedProxy(address) });
+  privateResponses(app);
   const roomStore = new TheaterRoomStore({
     reconnectGraceSec: RECONNECT_GRACE_SEC,
     deployMode: DEPLOY_MODE,
@@ -192,9 +202,10 @@ async function main() {
     status: 'ok',
     service: 'SyncStage-3D',
     version: '5.0.0-e2ee',
+    minSupportedVersion: minimumClient,
     deployMode: DEPLOY_MODE,
     e2eeRequired: CLOUD_FORCE_E2EE,
-    clientIsLan: isLanAddress(req.ip),
+    clientIsLan: isLanAddress(resolveSocketIp(req.raw.socket.remoteAddress,req.headers['x-forwarded-for'])),
     approvalRequired: true,
     hostOnline: roomStore.hasOnlineHost(),
     time: Date.now(),
@@ -211,7 +222,7 @@ async function main() {
       return reply.code(401).send({ error: '房主管理口令错误' });
     }
 
-    const clientLan = isLanAddress(req.ip);
+    const clientLan = isLanAddress(resolveSocketIp(req.raw.socket.remoteAddress,req.headers['x-forwarded-for']));
     const session = roomStore.createApprovedSession({
       nickname,
       role: 'host',
@@ -244,7 +255,7 @@ async function main() {
       livekitUrl: inferLivekitWsUrl(
         req.headers.host,
         req.headers.origin,
-        req.headers['x-forwarded-proto'] as string | undefined
+        req.protocol
       ),
       livekitToken,
     };
@@ -260,7 +271,7 @@ async function main() {
     try {
       return await nasManager.browse(req.query.subpath || '');
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : '读取目录失败' });
+      return reply.code(400).send({ error: '读取目录失败，请检查媒体目录设置' });
     }
   });
 
@@ -273,7 +284,7 @@ async function main() {
     try {
       return await nasManager.probeMedia(req.query.relPath || '');
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : '探测媒体失败' });
+      return reply.code(400).send({ error: '探测媒体失败，请检查文件是否可读' });
     }
   });
 
@@ -287,7 +298,8 @@ async function main() {
     }
     try {
       const info = await nasManager.probeMedia(req.body?.relPath || '');
-      const audioIdx = Number(req.body?.audioTrackIndex || 0);
+      const requested = Number(req.body?.audioTrackIndex ?? 0);
+      const audioIdx = Number.isInteger(requested) && requested >= 0 && requested < info.audioTracks.length ? requested : 0;
       const wanProfile: NasWanProfile = req.body?.wanProfile || 'wan_4m';
       const ticket = nasManager.issueActiveMovieTicket(info, audioIdx);
 
@@ -296,7 +308,7 @@ async function main() {
         filename: info.filename,
         durationSec: info.durationSec,
         wanProfile,
-        needsRemux: info.needsAudioRemux,
+        needsRemux: info.needsAudioRemux || audioIdx !== 0,
         hasSubtitle: Boolean(info.externalSubRelPath || info.embeddedSubCount > 0),
         audioTrackIndex: audioIdx,
       });
@@ -305,7 +317,7 @@ async function main() {
       io.emit('room:state', snap);
       return { ok: true, movie: snap.nasMovie };
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : '选片失败' });
+      return reply.code(400).send({ error: '选片失败，请重新选择影片' });
     }
   });
 
@@ -319,7 +331,7 @@ async function main() {
     const snap = snapshotNow();
     const wanProfile: NasWanProfile = snap.nasMovie?.wanProfile || 'wan_4m';
     const startSec = Math.max(0, Number(req.query.start || 0));
-    const clientLan = isLanAddress(req.ip);
+    const clientLan = isLanAddress(resolveSocketIp(req.raw.socket.remoteAddress,req.headers['x-forwarded-for']));
 
     return await nasManager.streamMovie({
       req,
@@ -358,7 +370,7 @@ async function main() {
       const result = await resolveStreamUrl(req.body?.url || '', req.body?.cookie);
       return result;
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : '解析流地址失败' });
+      return reply.code(400).send({ error: '解析流地址失败，请检查片源' });
     }
   });
 
@@ -375,21 +387,14 @@ async function main() {
     if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
       return reply.code(400).send({ error: '缺少有效代理目标地址' });
     }
-    try {
-      const parsedTarget = new URL(targetUrl);
-      if (
-        parsedTarget.pathname.startsWith('/api/stream/proxy') ||
-        parsedTarget.hostname === '169.254.169.254'
-      ) {
-        return reply.code(400).send({ error: '禁止代理递归或元数据地址' });
-      }
-    } catch {
-      return reply.code(400).send({ error: '无效的代理目标 URL' });
-    }
+    const ip = resolveSocketIp(req.raw.socket.remoteAddress, req.headers['x-forwarded-for']);
+    const scope = session.role==='host' && !('x-forwarded-for' in req.headers) && (ip==='127.0.0.1'||ip==='::1') ? 'local'
+      : isLanAddress(ip) ? 'lan' : 'public';
 
     const referer = (req.query.referer || '').trim();
     const token = extractTokenFromReq(req);
     const headers: Record<string, string> = {
+      'Accept-Encoding': 'identity',
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     };
@@ -403,33 +408,21 @@ async function main() {
       headers['Range'] = String(req.headers.range);
     }
 
-    const abortController = new AbortController();
-    let streamReadable: import('node:stream').Readable | null = null;
-    const onClientClose = () => {
-      if (!reply.raw.writableEnded) {
-        abortController.abort();
-        streamReadable?.destroy();
-      }
-    };
-    req.raw.on('close', onClientClose);
-
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    const onClientClose = () => controller.abort();
+    reply.raw.once('close', onClientClose);
+    let streaming = false;
     try {
-      const upstream = await fetch(targetUrl, {
-        headers,
-        redirect: 'follow',
-        signal: abortController.signal,
-      });
-      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-      const isM3u8 =
-        targetUrl.toLowerCase().includes('.m3u8') ||
-        contentType.toLowerCase().includes('mpegurl');
-
+      const {url, response} = await openUpstream(new URL(targetUrl), scope, headers, controller.signal);
+      const contentType = response.headers['content-type'] || 'application/octet-stream';
+      const status = response.statusCode!;
+      const isM3u8 = url.pathname.toLowerCase().endsWith('.m3u8') || contentType.toLowerCase().includes('mpegurl');
       reply.header('Access-Control-Allow-Origin', '*');
-      reply.header('Cache-Control', 'no-cache');
-
-      if (isM3u8 && upstream.ok) {
-        const text = await upstream.text();
-        const base = upstream.url || targetUrl;
+      reply.header('Cache-Control', 'no-store');
+      if (isM3u8 && status >= 200 && status < 300) {
+        const text = await playlistText(response);
+        const base = url.href;
         const makeProxyUrl = (rel: string) => {
           const abs = new URL(rel, base).toString();
           const qs = new URLSearchParams({ url: abs, token });
@@ -447,34 +440,24 @@ async function main() {
             return makeProxyUrl(trimmed);
           })
           .join('\n');
-        req.raw.off('close', onClientClose);
         reply.type('application/vnd.apple.mpegurl; charset=utf-8');
         return reply.send(rewritten);
       }
-
-      reply.code(upstream.status);
+      reply.code(status);
       reply.type(contentType);
-      const cl = upstream.headers.get('content-length');
-      const cr = upstream.headers.get('content-range');
-      if (cl) reply.header('Content-Length', cl);
-      if (cr) reply.header('Content-Range', cr);
-
-      if (!upstream.body) {
-        req.raw.off('close', onClientClose);
-        return reply.send();
+      for (const key of ['content-length','content-range','accept-ranges','content-encoding']) {
+        const value = response.headers[key];
+        if (value) reply.header(key,value);
       }
-      const { Readable } = await import('node:stream');
-      streamReadable = Readable.fromWeb(upstream.body as never);
-      streamReadable.on('error', () => {
-        abortController.abort();
-      });
-      return reply.send(streamReadable);
+      streaming = true;
+      return reply.send(response);
     } catch (err) {
-      req.raw.off('close', onClientClose);
-      if (abortController.signal.aborted || reply.raw.writableEnded) {
-        return;
-      }
-      return reply.code(502).send({ error: err instanceof Error ? err.message : '上游流代理失败' });
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
+      if (err instanceof TargetDenied) return reply.code(400).send({error:'不允许的代理目标'});
+      return reply.code(502).send({error:'上游流代理失败，请检查片源'});
+    } finally {
+      clearTimeout(timer);
+      if (!streaming) reply.raw.off('close', onClientClose);
     }
   });
 
@@ -616,8 +599,10 @@ async function main() {
           lobbySocket.emit('lobby:error', { message: '请输入昵称后再敲门' });
           return;
         }
-        const xff = (lobbySocket.handshake.headers['x-forwarded-for'] as string | undefined) || '';
-        const rawIp = xff || lobbySocket.handshake.address;
+        const rawIp = resolveSocketIp(
+          lobbySocket.handshake.address,
+          lobbySocket.handshake.headers['x-forwarded-for']
+        );
         const item = roomStore.enqueueKnock({
           lobbySocketId: lobbySocket.id,
           nickname,
@@ -681,8 +666,9 @@ async function main() {
 
   io.on('connection', (socket) => {
     const session = socket.data.session as ApprovedSession;
-    const xff = (socket.handshake.headers['x-forwarded-for'] as string | undefined) || '';
-    const clientLan = isLanAddress(xff || socket.handshake.address);
+    const clientLan = isLanAddress(
+      resolveSocketIp(socket.handshake.address, socket.handshake.headers['x-forwarded-for'])
+    );
     roomStore.bindSocket(session.sessionId, socket.id, clientLan);
 
     socket.emit('room:state', snapshotNow());
@@ -755,7 +741,7 @@ async function main() {
           livekitUrl: inferLivekitWsUrl(
             hostHdr,
             originHdr,
-            guestLobbySock.handshake.headers['x-forwarded-proto'] as string | undefined
+            trustedProxy(guestLobbySock.handshake.address) ? String(guestLobbySock.handshake.headers['x-forwarded-proto'] || '') : undefined
           ),
           livekitToken,
         });
@@ -896,7 +882,9 @@ async function main() {
     });
 
     socket.on('screenshare:announce', (payload: { active: boolean }) => {
-      if (!session.canScreenShare && session.role !== 'host') return;
+      if ((!session.canScreenShare && session.role !== 'host') || typeof payload?.active!=='boolean') return;
+      const owner = snapshotNow().screenSharerIdentity;
+      if (owner && owner !== session.userId || !payload.active && !owner) return;
       roomStore.setScreenShareState({
         active: Boolean(payload?.active),
         sharerIdentity: session.userId,
@@ -1103,7 +1091,7 @@ async function main() {
   await app.listen({ port: PORT, host: '0.0.0.0' });
 }
 
-main().catch((err) => {
-  console.error(err);
+main().catch(() => {
+  console.error('Room server startup failed. Check configuration, storage and listener.');
   process.exit(1);
 });

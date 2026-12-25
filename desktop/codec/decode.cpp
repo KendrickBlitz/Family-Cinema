@@ -54,6 +54,8 @@ struct Decoder {
            c.w<128||c.h<128||c.w>2560||c.h>2560||c.w*c.h>3686400||((c.w|c.h)&1))return false;
         mem=static_cast<uint8_t*>(MapViewOfFile(reinterpret_cast<HANDLE>(c.mapping),
             FILE_MAP_READ|FILE_MAP_WRITE,0,0,capacity+16+3*c.w*c.h));
+        CloseHandle(reinterpret_cast<HANDLE>(c.mapping));
+        c.mapping=0;
         if(!mem)return false;
         const auto codec=avcodec_find_decoder(c.codec==1?AV_CODEC_ID_AV1:AV_CODEC_ID_HEVC);
         if(!codec)return false;

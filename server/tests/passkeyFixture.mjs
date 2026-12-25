@@ -7,9 +7,9 @@ import {DatabaseSync,backup} from 'node:sqlite';
 import {createCoordinator} from '../dist/coordinator.js';
 const rand=()=>randomBytes(32).toString('hex');
 const digest=s=>createHash('sha256').update(s).digest('hex');
-export async function setup(t,site='http://localhost:3407'){
+export async function setup(t,site='http://localhost:3407',social={}){
   const root=mkdtempSync(join(tmpdir(),'cinema-keys-')),path=join(root,'accounts.sqlite');
-  const letters=[],params={deviceDb:path,passkeyOrigin:site,access:rand(),accountMode:'closed',
+  const letters=[],params={...social,deviceDb:path,passkeyOrigin:site,access:rand(),accountMode:'closed',
     accountMail:{key:randomBytes(32),send:async m=>{letters.push(m)}}};
   let app=await createCoordinator(params);
   let db=new DatabaseSync(path);

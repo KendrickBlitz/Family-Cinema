@@ -34,7 +34,7 @@ use socketioxide::SocketIo;
 use soundboard::{SoundboardStore, Upload};
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -99,6 +99,39 @@ impl Drop for Server {
 type App = Arc<Shared>;
 type Params = HashMap<String, String>;
 
+// Client pools must not reuse a connection established under a more permissive policy.
+struct ProxyClients {
+    public: Client,
+    lan: Client,
+    local: Client,
+}
+
+impl ProxyClients {
+    fn build() -> Result<Self> {
+        let make = |policy| {
+            Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(policy))
+                .build()
+        };
+        Ok(Self {
+            public: make(ProxyDns::Public)?,
+            lan: make(ProxyDns::Lan)?,
+            local: make(ProxyDns::Local)?,
+        })
+    }
+
+    fn select(&self, policy: ProxyDns) -> &Client {
+        match policy {
+            ProxyDns::Public => &self.public,
+            ProxyDns::Lan => &self.lan,
+            ProxyDns::Local => &self.local,
+        }
+    }
+}
+
 struct Shared {
     cfg: Settings,
     e2ee: bool,
@@ -106,7 +139,7 @@ struct Shared {
     sound_limit: usize,
     sound_cooldown: u64,
     client: Client,
-    proxy_client: Client,
+    proxy_clients: ProxyClients,
     room: Mutex<RoomStore>,
     nas: NasLibrary,
     sounds: SoundboardStore,
@@ -162,12 +195,7 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         sounds,
         io,
         stop: stop.clone(),
-        proxy_client: Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(ProxyDns))
-            .build()?,
+        proxy_clients: ProxyClients::build()?,
         sound_cooldown: setting("SOUND_COOLDOWN_MS", 3000),
     });
     socket_events::register(&app);
@@ -220,6 +248,14 @@ pub async fn start(listener: TcpListener, cfg: Settings, client: Client) -> Resu
         }))
         .layer(layer)
         .layer(cors)
+        .layer(middleware::from_fn(|mut request: Request, next: middleware::Next| async move {
+            let trusted = request.extensions().get::<ConnectInfo<SocketAddr>>()
+                .is_some_and(|peer| trusted_proxies().contains(&peer.0.ip().to_canonical()));
+            if !trusted {
+                request.headers_mut().remove("x-forwarded-proto");
+            }
+            next.run(request).await
+        }))
         .with_state(app.clone());
 
     let io = app.io.clone();
@@ -342,13 +378,28 @@ fn param<'a>(query: &'a Params, field: &str) -> &'a str {
     query.get(field).map(String::as_str).unwrap_or_default()
 }
 
+fn trusted_proxies() -> &'static [IpAddr] {
+    static PROXIES: std::sync::OnceLock<Vec<IpAddr>> = std::sync::OnceLock::new();
+    PROXIES.get_or_init(|| {
+        std::env::var("SYNCSTAGE_TRUSTED_PROXIES").unwrap_or_default().split(',')
+            .filter_map(|v| v.trim().parse::<IpAddr>().ok()).map(|ip| ip.to_canonical()).collect()
+    })
+}
+
 fn raw_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    let forwarded = header_text(headers, "x-forwarded-for");
-    if forwarded.is_empty() {
-        peer.map(|p| p.ip().to_string()).unwrap_or_default()
-    } else {
-        forwarded.into()
+    client_ip(headers, peer, trusted_proxies())
+}
+
+fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trusted: &[IpAddr]) -> String {
+    let Some(peer) = peer else { return String::new() };
+    let ip = peer.ip().to_canonical();
+    if !trusted.contains(&ip) {
+        return if headers.contains_key("x-forwarded-for") { String::new() } else { ip.to_string() };
     }
+    // One trusted hop. Never take a caller-supplied prefix from the chain.
+    headers.get_all("x-forwarded-for").iter().last()
+        .and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok())
+        .map(|v| v.to_canonical().to_string()).unwrap_or_default()
 }
 
 fn livekit_url(port: u16, headers: &HeaderMap) -> String {
@@ -357,8 +408,7 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
     let local_port =
         |value: Option<u16>| value.is_some_and(|p| p == 3001 || p == 5173 || p == port);
     let parsed_host = Url::parse(&format!("http://{host}")).ok();
-    let https = header_text(headers, "x-forwarded-proto") == "https"
-        || (origin.starts_with("https:") && !local_port(parsed_host.as_ref().and_then(Url::port)));
+    let forwarded_https = header_text(headers, "x-forwarded-proto").eq_ignore_ascii_case("https");
     let basis = if host.is_empty() {
         Url::parse(origin).ok()
     } else {
@@ -371,7 +421,7 @@ fn livekit_url(port: u16, headers: &HeaderMap) -> String {
             .unwrap_or_else(|| format!("ws://localhost:{port}/livekit"));
     };
     let hostname = url.host_str().unwrap_or("localhost");
-    let scheme = if https && !local_port(url.port()) {
+    let scheme = if forwarded_https || (origin.starts_with("https:") && !local_port(url.port())) {
         "wss"
     } else {
         "ws"
@@ -484,13 +534,15 @@ async fn health(
     headers: HeaderMap,
 ) -> Json<Value> {
     Json(
-        json!({"status":"ok","service":"SyncStage-3D","version":"5.0.0-e2ee",
+        json!({"status":"ok","service":"SyncStage-3D","version":"5.0.0-e2ee","minSupportedVersion":crate::updater::minimum_client(),
         "deployMode":app.cfg.deploy_mode,"e2eeRequired":app.e2ee,"clientIsLan":is_lan_address(&raw_ip(&headers,Some(peer))),
         "approvalRequired":true,"hostOnline":app.room.lock().unwrap().host_online(),"time":now()}),
     )
 }
 
-const CLIENT_UPGRADE: &str = "请先更新 SyncStage 至 5.3.0 或更高版本，再进入影院。";
+static CLIENT_UPGRADE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("请先更新 SyncStage 至 {} 或更高版本，再进入影院。", crate::updater::minimum_client())
+});
 
 async fn auth_host(
     State(app): State<App>,
@@ -500,7 +552,7 @@ async fn auth_host(
 ) -> ApiResult<Json<Value>> {
     let version = headers.get("x-syncstage-version").and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !crate::updater::supports_client_version(version) {
-        return Err(ApiError(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE.into()));
+        return Err(ApiError(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE.to_string()));
     }
     let nickname = text_limit(str_value(&body["nickname"]).trim(), 24);
     if nickname.is_empty() {
@@ -635,32 +687,63 @@ async fn resolve(
     ))
 }
 
-fn forbidden_target(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    host.is_empty()
-        || url.path().starts_with("/api/stream/proxy")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(is_metadata)
+#[derive(Clone, Copy, PartialEq)]
+enum ProxyDns {
+    Public,
+    Lan,
+    Local,
 }
 
-fn is_metadata(ip: IpAddr) -> bool {
-    ip.to_canonical() == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
-}
+impl ProxyDns {
+    fn for_url(self, url: &Url) -> Self {
+        if url.port_or_known_default() == Some(7880) { Self::Public } else { self }
+    }
 
-struct ProxyDns;
+    fn allowed(self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() {
+            return self == Self::Local;
+        }
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, ..] = v4.octets();
+                if a == 0 || a >= 240 || v4.is_link_local() {
+                    return false;
+                }
+                self != Self::Public || !(v4.is_private() || (a == 100 && (64..=127).contains(&b)))
+            }
+            IpAddr::V6(v6) => {
+                !v6.is_unicast_link_local() && (self != Self::Public || !v6.is_unique_local())
+            }
+        }
+    }
+
+    fn permits(self, url: &Url) -> bool {
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).trim_end_matches('.');
+        if host.is_empty() || url.path().starts_with("/api/stream/proxy") {
+            return false;
+        }
+        let policy = self.for_url(url);
+        if host.eq_ignore_ascii_case("localhost") {
+            return policy == Self::Local;
+        }
+        host.parse::<IpAddr>().map_or(true, |ip| policy.allowed(ip))
+    }
+}
 impl reqwest::dns::Resolve for ProxyDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = *self;
         Box::pin(async move {
             let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|address| !is_metadata(address.ip()))
                 .collect();
-            if addresses.is_empty() {
+            if addresses.is_empty() || !addresses.iter().all(|address| policy.allowed(address.ip())) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "禁止代理元数据地址",
+                    "禁止代理元数据、内网或 LiveKit 内部地址",
                 )
                 .into());
             }
@@ -671,10 +754,11 @@ impl reqwest::dns::Resolve for ProxyDns {
 
 async fn proxy(
     State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<Params>,
 ) -> ApiResult<Response> {
-    app.authorize(&headers, &query, None)?;
+    let session = app.authorize(&headers, &query, None)?;
     if app.e2ee {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -691,27 +775,40 @@ async fn proxy(
     {
         return Err(bad("缺少有效代理目标地址"));
     }
+    let ip = raw_ip(&headers, Some(peer));
+    let policy = if session.host() && !headers.contains_key("x-forwarded-for")
+        && ip.parse::<IpAddr>().is_ok_and(|p| p.is_loopback()) {
+        ProxyDns::Local
+    } else if is_lan_address(&ip) {
+        ProxyDns::Lan
+    } else {
+        ProxyDns::Public
+    };
     let url = crate::relay::http_url(raw).map_err(|_| bad("无效的代理目标 URL"))?;
-    if forbidden_target(&url) {
-        return Err(bad("禁止代理递归或元数据地址"));
+    if !policy.permits(&url) {
+        return Err(bad("禁止代理递归、元数据或内网地址"));
     }
     let referer = param(&query, "referer").trim();
     let token = request_token(&headers, &query);
-    proxy_upstream(&app.proxy_client, url, referer, token, &headers)
+    proxy_upstream(&app.proxy_clients, url, referer, token, &headers, policy)
         .await
-        .map_err(|err| ApiError(StatusCode::BAD_GATEWAY, err.to_string()))
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "上游流代理失败，请检查片源".into()))
 }
 
 async fn proxy_upstream(
-    client: &Client,
+    clients: &ProxyClients,
     mut url: Url,
     referer: &str,
     token: &str,
     headers: &HeaderMap,
+    policy: ProxyDns,
 ) -> Result<Response> {
-    let playlist_url = url.as_str().to_ascii_lowercase().contains(".m3u8");
     for _ in 0..=20 {
-        ensure!(!forbidden_target(&url), "禁止代理递归或元数据地址");
+        ensure!(
+            policy.permits(&url),
+            "禁止代理递归、元数据或内网地址"
+        );
+        let client = clients.select(policy.for_url(&url));
         let mut request = client.get(url.clone()).header(header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         if !referer.is_empty() {
@@ -735,6 +832,7 @@ async fn proxy_upstream(
             .get(header::CONTENT_TYPE)
             .and_then(|s| s.to_str().ok())
             .unwrap_or("application/octet-stream");
+        let playlist_url = url.path().to_ascii_lowercase().ends_with(".m3u8");
         let mut response = Response::builder()
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::CACHE_CONTROL, "no-cache");
@@ -912,6 +1010,10 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.0 == StatusCode::UPGRADE_REQUIRED {
+            return (self.0, Json(json!({"error":self.1,"reason":"update",
+                "minSupportedVersion":crate::updater::minimum_client()}))).into_response();
+        }
         error(self.0, &self.1)
     }
 }

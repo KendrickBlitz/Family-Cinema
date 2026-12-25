@@ -21,18 +21,33 @@ use windows::{
                 WTSUnRegisterSessionNotification,
             },
         },
-        UI::{HiDpi::*, Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::{
+            GetAsyncKeyState, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, RegisterHotKey,
+            UnregisterHotKey, VK_F9,
+        }, WindowsAndMessaging::*},
     },
     core::{HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
 use super::bridge::{Event, Queue, dispatch};
+use super::seat_mouse;
 use crate::relay::is_private_lan_host;
 use crate::{relay::Loopback, sys::dialogs};
 
 pub const CLASS: PCWSTR = w!("SyncStage3D.WebView2");
 const VOICE_KEY_TIMER: usize = 0x5343;
 const CLOSE_TIMER: usize = 0x5344;
+const STOP_SHARE: i32 = 0x5345;
+
+pub(super) fn share_hotkey(hwnd: HWND, enabled: bool) -> Result<()> {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), STOP_SHARE);
+        if enabled {
+            RegisterHotKey(Some(hwnd), STOP_SHARE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F9.0 as u32)?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 struct VoiceKey {
@@ -131,7 +146,15 @@ fn poll_voice_key() {
         return;
     }
     let down = unsafe { GetAsyncKeyState(binding.key) < 0 };
-    if binding.wait_for_release {
+    if binding.key == VK_F9.0 as i32 && down
+        && unsafe { GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x10) < 0 }
+    {
+        if binding.pressed {
+            send_voice_key(binding.key, false);
+        }
+        binding.pressed = false;
+        binding.wait_for_release = true;
+    } else if binding.wait_for_release {
         binding.wait_for_release = down;
     } else if down != binding.pressed {
         binding.pressed = down;
@@ -258,9 +281,21 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            WM_INPUT => {
+                seat_mouse::input(hwnd, lparam);
+                // Foreground WM_INPUT still needs DefWindowProcW below.
+            }
+            WM_TIMER if wparam.0 == seat_mouse::TIMER => {
+                seat_mouse::tick(hwnd);
+                return LRESULT(0);
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => seat_mouse::release(),
+            WM_ACTIVATE if wparam.0 & 0xffff == 0 => seat_mouse::release(),
+            WM_CANCELMODE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => seat_mouse::release(),
             WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
                 WTS_SESSION_LOCK => {
                     SESSION_LOCKED.set(true);
+                    seat_mouse::release();
                     if let Some(mut binding) = VOICE_KEY.get() {
                         if binding.pressed {
                             send_voice_key(binding.key, false);
@@ -273,7 +308,17 @@ unsafe extern "system" fn window_proc(
                 WTS_SESSION_UNLOCK => SESSION_LOCKED.set(false),
                 _ => {}
             },
+            WM_HOTKEY if wparam.0 == STOP_SHARE as usize => {
+                PUMP.with(|pump| {
+                    if let Some(pump) = pump.borrow().as_ref() {
+                        let _ = pump.view.PostWebMessageAsJson(&HSTRING::from(r#"{"kind":"stopShare"}"#));
+                        pump.sessions.borrow_mut().stop_all(&pump.view, "Capture stopped");
+                    }
+                });
+                return LRESULT(0);
+            }
             WM_CLOSE => {
+                seat_mouse::release();
                 // Give the WebView one turn to send the explicit leave event
                 // while the embedded server and its WebSockets are still alive.
                 if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
@@ -311,6 +356,7 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_EXITSIZEMOVE => {
+                seat_mouse::release();
                 if let Some(c) = CONTROLLER.with(|c| c.borrow().clone())
                     && let Ok(view) = c.CoreWebView2()
                 {
@@ -318,6 +364,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_SIZE | WM_MOVE | WM_SETFOCUS => {
+                if msg != WM_SETFOCUS { seat_mouse::release(); }
                 if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
                     match msg {
                         WM_SIZE => {
@@ -365,6 +412,8 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = share_hotkey(hwnd, false);
+                seat_mouse::release();
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -494,9 +543,11 @@ fn navigation(view: &ICoreWebView2, origin: String, capture: Rc<RefCell<Sessions
         let nav_origin = origin.clone();
         view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                seat_mouse::release();
                 if let Some(view) = sender {
                     drop(vsr.borrow_mut().take());
                     drop(decode.borrow_mut().take());
+                    let _ = share_hotkey(HWND(window as _), false);
                     capture.borrow_mut().navigating(&view);
                 }
                 if let Some(args) = args {
@@ -579,9 +630,11 @@ pub fn run(
     let decode = Rc::new(RefCell::new(None));
     navigation(&view, app.origin.clone(), sessions.clone(), vsr.clone(), decode.clone(),hwnd.0 as usize)?;
     intercept_media(&view, app.clone())?;
+    let recovery_mode = std::env::args_os().skip(1).any(|a| a=="--safe-mode" || a=="--recovered")
+        || unsafe { GetAsyncKeyState(0x10) < 0 }; // Hold Shift during startup.
     let script = include_str!("../../resources/preload.js").replace(
         "__SYNCSTAGE_SETTINGS__",
-        &json!({"origin":app.origin,"token":app.token,"mediaBase":app.media_base(),"appVersion":env!("CARGO_PKG_VERSION")}).to_string(),
+        &json!({"origin":app.origin,"token":app.token,"mediaBase":app.media_base(),"updateChannel":crate::updater::update_channel(),"appVersion":env!("CARGO_PKG_VERSION"),"recoveryMode":recovery_mode}).to_string(),
     );
     let script_view = view.clone();
     AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
@@ -613,6 +666,7 @@ pub fn run(
                     let mut kind=COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                     args.ProcessFailedKind(&mut kind)?;
                     if matches!(kind,COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED|COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                        seat_mouse::release();
                         super::hdr_guard::cleanup(guard_window);
                     }
                 }
@@ -624,12 +678,25 @@ pub fn run(
                     && trusted(&com_string(|p| args.Source(p))?, &origin)
                 {
                     let raw = com_string(|p| args.WebMessageAsJson(p))?;
-                    if raw.len() <= 256 * 1024
+                    if raw.len() <= 768 * 1024
                         && let Ok(call) = serde_json::from_str::<super::bridge::Call>(&raw)
-                        && (raw.len() <= 64 * 1024 || call.method == "savePlatformCookie")
                         && let Some(view) = sender
                     {
-                        if call.method=="viewerHdr" {
+                        let limit = match call.method.as_str() {
+                            "ocrHudImage" => 768 * 1024,
+                            "savePlatformCookie" => 256 * 1024,
+                            "profileUpgrade" | "installPreparedUpdate" => 600 * 1024,
+                            _ => 64 * 1024,
+                        };
+                        if raw.len() > limit {
+                            calls.send(Event::Reply(json!({"id":call.id,"error":"Desktop message too large"})));
+                        } else if call.method == "seatMouse" {
+                            // Act in this trusted document's callback, before any queued navigation.
+                            let action = call.params["action"].as_str().unwrap_or("");
+                            let session = call.params["session"].as_str().unwrap_or("");
+                            let ok = !SESSION_LOCKED.get() && seat_mouse::command(&calls, action, session);
+                            calls.send(Event::Reply(json!({"id":call.id, "result":ok})));
+                        } else if call.method=="viewerHdr" {
                             let action=call.params["action"].as_str().unwrap_or("");
                             if matches!(action,"acquire"|"status"|"release") {
                                 super::hdr_guard::request(calls.hwnd,action,Some((calls.clone(),call.id)));
@@ -702,6 +769,7 @@ pub fn run(
                 }
             }
         }
+        seat_mouse::release();
         PUMP.with(|cell| cell.take());
         super::hdr_guard::cleanup(guard_window);
         sessions.borrow_mut().clear();

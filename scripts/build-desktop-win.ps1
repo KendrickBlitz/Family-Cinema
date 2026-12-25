@@ -229,7 +229,9 @@ try {
         [void][IO.Directory]::CreateDirectory($decoderDir)
         foreach ($file in @('SyncStageDecode.exe','avcodec-63.dll','avutil-61.dll','COPYING.LGPLv2.1.txt','FFmpeg.txt','build-codec-libs.sh')) {
             $src = Join-Path $CodecDirectory $file
-            if ((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash -ne $pin.files.$file) {
+            $digest = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+            if ($digest -ne $pin.files.$file -and
+                !($file -eq 'SyncStageDecode.exe' -and $digest -eq $pin.bundledWorkerSha256)) {
                 throw "Decoder component differs from codec-lock.json: $file"
             }
             Copy-Item -LiteralPath $src -Destination $decoderDir
@@ -287,6 +289,11 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory(
         $bundle, $pendingZip, [IO.Compression.CompressionLevel]::Optimal, $true
     )
+
+    $webVersion = (Get-Content -Raw -LiteralPath (Join-Path $repo 'web/package.json') | ConvertFrom-Json).version
+    $nativeVersion = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $desktop 'Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if (-not $nativeVersion -or $nativeVersion -cne $webVersion) {throw 'Player and Web source versions differ.'}
+    $null = Get-ClientArchiveEntries $pendingZip 'SyncStage3D/' $webVersion $MaxUnpackedBytes
 
     if (Test-Path -LiteralPath $OutDir) {
         Assert-OutputPath $OutDir

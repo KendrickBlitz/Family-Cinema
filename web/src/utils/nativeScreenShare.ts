@@ -288,7 +288,11 @@ export function publishNativeScreen(
           if (started && !closed) onEnded(Error(reason || 'Capture ended'));
         }
       );
-      if (closed) throw Error('Capture cancelled');
+      if (closed) {
+        // A cancellation can reach the host before its asynchronous start completes.
+        await bridge.stopEncodedCapture!(sessionId).catch(()=>{});
+        throw Error('Capture cancelled');
+      }
       started = true;
       if(!capture.lowUplink && current!=='h264' && !adaptive && bridge.setCaptureHdr &&
           await bridge.hdrExperiment?.().catch(()=>false) && !closed){

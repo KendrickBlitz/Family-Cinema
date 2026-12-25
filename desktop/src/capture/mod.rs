@@ -263,6 +263,7 @@ trait VideoSink {
     fn idle(&mut self, _start: Instant) -> Result<()> {
         Ok(())
     }
+    fn reset_device(&mut self) {}
     fn paused(&self) -> bool;
     fn stopped(&self) -> bool;
     fn video(
@@ -371,10 +372,13 @@ impl Sessions {
         self.active.clear();
     }
     pub fn navigating(&mut self, view: &ICoreWebView2) {
+        self.stop_all(view, "Navigation started");
+    }
+    pub fn stop_all(&mut self, view: &ICoreWebView2, reason: &str) {
         self.prepared = None;
         // A canceled navigation leaves the current JS document alive.
         while let Some(id) = self.active.keys().next().cloned() {
-            let _ = self.end(view, &id, "Navigation started");
+            let _ = self.end(view, &id, reason);
         }
     }
     pub fn handle(
