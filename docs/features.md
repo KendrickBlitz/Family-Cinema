@@ -9,7 +9,7 @@
 | 模块 | 入口与行为 | 主实现 | 验收说明 |
 | --- | --- | --- | --- |
 | A12 | 签名、隐私、信任登录与设备记录 | [账号面板](../web/src/components/AccountCenter.tsx) · [会话](../desktop/src/sys/device_access.rs) | [账号协议](accounts.md) |
-| M3.1～6 | 用户与权限、注册邀请、实时房间。M3.6 已安装并部署 | [私有管理中心](private-console.md) | [存储和恢复](storage-backup.md) |
+| M3.1～7 | 用户与权限、注册邀请、实时房间、版本管理。M3.7 已安装并部署 | [私有管理中心](private-console.md) | [存储和恢复](storage-backup.md) |
 | B1～4 | 好友、在线、观影邀请 | [界面](../web/src/components/FriendsCenter.tsx) · [关系](../server/src/friends.ts) · [活动](../server/src/friendActivity.ts) | [好友](friends.md) |
 | B5～9 | 文字私聊、引用、撤回、设备同步 | [会话](../web/src/components/PrivateChat.tsx) · [原生处理](../desktop/src/sys/chat.rs) · [投递](../server/src/privateMessages.ts) | [私聊](private-messages.md) |
 | UI1～9、AV1～2 | 玻璃面板、播放条、座椅、原生环视与人物转向 | [面板](../web/src/components/SpatialPanel.tsx) · [场景](../web/src/components/Theater3DStage.tsx) · [鼠标](../desktop/src/webview/seat_mouse.rs) | [空间界面](spatial-interface.md) · [场景交互](spatial-stage.md) |
@@ -22,6 +22,8 @@
 | FIX6～7 | 社交模块开关、私聊代理、跨版外观保存 | [协调服务](../server/src/coordinator.ts) · [账号](../server/src/accounts.ts) · [客户端](../web/src/hooks/useCinemaAccount.ts) | [隔离测试与回退](fix6-fix7.md) |
 
 ## 已发布基线和专项实验
+
+**5.4.0**　空间控制、第一人称环视、语音增益、投屏接收与隐私操作、新版人物与存档、基础好友、智能房换钥和分批更新已交付。见[正式发布与旧版升级实测](qa1-rc1.md)。
 
 **5.3.0**　[影院账号](accounts.md)支持邀请码注册、固定影院 ID、通行密钥、资料同步、设备管理、账号恢复和开房名额迁移。
 
@@ -37,7 +39,7 @@
 
 [M2.1～M2.7 安全中心](management-identity.md) 已提供 TPM 签名登录、手机动态码、服务端白名单、操作分级、AI 只读摘要、设备撤销和管理恢复码。首次绑定需管理员本人完成。现有独立运维及发版通道保持原权限。
 
-台账按用户操作定位代码。默认以 Windows 5.3.0 为发布基线。标有预览、隔离的能力单独验收。源码路径可点击，验收列同时涵盖自动测试和真机操作。
+台账按用户操作定位代码。默认以 Windows 5.4.0 为发布基线。标有预览、隔离的能力单独验收。源码路径可点击，验收列同时涵盖自动测试和真机操作。
 
 | 编号 | 入口与行为 | 主实现 | 最小验收 |
 | --- | --- | --- | --- |

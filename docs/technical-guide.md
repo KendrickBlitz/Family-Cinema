@@ -1,10 +1,10 @@
 # SyncStage 3D 技术总览与维护指南
 
-[空间界面设计](spatial-interface.md)记录 UI1～UI7 的空间布局、动效和观影交互。大厅与房内的社交入口共享 [悬浮窗口](../web/src/components/SpatialPanel.tsx) 和 [侧栏](../web/src/components/FriendsCenter.tsx)。UI7 有同机验收记录，[UI8～UI9 与 AV1～AV2](spatial-stage.md)扩展场景控制与回望。后续本地开发包括[影院提醒](cinema-notifications.md)、[语音增益](voice-controls.md)、[投屏和选流](spatial-media.md)以及[新版人物与头像](audience-design.md)。[座椅](../web/src/utils/theaterSeats.ts)和[场景设施](../web/src/utils/hallFixtures.ts)共用座位布局，后者负责右扶手与出口标记。全房灯光统一从面板控制。[影院控制](../web/src/components/HostApprovalBar.tsx)与[场景锚点](../web/src/utils/sceneAnchors.ts)分开处理观影和播放操作。[鼠标环视](../web/src/utils/seatLook.ts)仅在座位视角默认启用，Windows 使用[前台相对鼠标输入](../desktop/src/webview/seat_mouse.rs)支持连续水平旋转。
+[空间界面设计](spatial-interface.md)记录 UI1～UI7 的空间布局、动效和观影交互。大厅与房内的社交入口共享 [悬浮窗口](../web/src/components/SpatialPanel.tsx) 和 [侧栏](../web/src/components/FriendsCenter.tsx)。UI7 有同机验收记录，[UI8～UI9 与 AV1～AV2](spatial-stage.md)扩展场景控制与回望。5.4.0 还包括[影院提醒](cinema-notifications.md)、[语音增益](voice-controls.md)、[投屏和选流](spatial-media.md)以及[新版人物与头像](audience-design.md)。[座椅](../web/src/utils/theaterSeats.ts)和[场景设施](../web/src/utils/hallFixtures.ts)共用座位布局，后者负责右扶手与出口标记。全房灯光统一从面板控制。[影院控制](../web/src/components/HostApprovalBar.tsx)与[场景锚点](../web/src/utils/sceneAnchors.ts)分开处理观影和播放操作。[鼠标环视](../web/src/utils/seatLook.ts)仅在座位视角默认启用，Windows 使用[前台相对鼠标输入](../desktop/src/webview/seat_mouse.rs)支持连续水平旋转。
 
 [文档中心](README.md) · [功能台账](features.md) · [发布手册](release-runbook.md) · [已发布版本](../CHANGELOG.md)
 
-发布基线为 Windows 5.3.0，代码入口指向当前工作区。新功能的交付条件见[当前交付状态与待办](release-readiness.md)。[影院账号](accounts.md)与[升级和授权迁移](account-rollout.md)单独维护。更新内容见[更新日志](../CHANGELOG.md)。早期实验报告中的版本与数据保留原始测试口径，实际分发以正式构建为准。
+发布基线为 Windows 5.4.0，代码入口指向当前工作区。新功能的交付条件见[当前交付状态与待办](release-readiness.md)。[影院账号](accounts.md)与[升级和授权迁移](account-rollout.md)单独维护。更新内容见[更新日志](../CHANGELOG.md)。早期实验报告中的版本与数据保留原始测试口径，实际分发以正式构建为准。
 
 ## 1　修改入口与职责
 
