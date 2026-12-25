@@ -8,6 +8,7 @@ import {request} from 'node:http';
 import {setup} from './passkeyFixture.mjs';
 import Fastify from 'fastify';
 import {Rollout} from '../dist/rollout.js';
+import {supportsClient,upgradeReply,applyClientMinimum,baselineClient} from '../dist/clientVersion.js';
 
 const {privateKey,publicKey}=generateKeyPairSync('ed25519');
 function ticket(version='5.4.0',floor='5.3.0',sha256='ab'.repeat(32)){
@@ -15,6 +16,44 @@ function ticket(version='5.4.0',floor='5.3.0',sha256='ab'.repeat(32)){
   return {version,minSupportedVersion:floor,patch:{size:56,sha256,signature:signature(Buffer.from(sha256,'hex'))},
     policySignature:signature(Buffer.from(['SyncStage-Update-v1',version,floor,'patch',56,sha256].join('\n')))};
 }
+test('one confirmation promotes signed bytes atomically and protects admission on restart',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'ss-batch-'));
+  const open=()=>new Rollout(join(dir,'test.db'),publicKey,true);
+  let s=open();
+  t.after(()=>{s.close();applyClientMinimum(baselineClient);rmSync(dir,{recursive:true,force:true})});
+  const request=(action='promote',candidate=ticket())=>({action,channel:'stable',revision:s.lane('stable').revision,
+    revisions:s.status().channels.map(l=>l.revision),ticket:candidate,ackFloor:candidate.minSupportedVersion});
+  assert.throws(()=>s.change({...request(),ackFloor:'5.4.0'}),/floor/);
+  assert.throws(()=>s.change({...request(),ticket:{...ticket(),minSupportedVersion:'5.4.0'}}),/signature/);
+  const original=request();
+  s.change({channel:'pilot',revision:0,action:'stage',ticket:ticket()});
+  assert.throws(()=>s.change(original),/stale/);
+  const before=s.status();
+  assert.throws(()=>s.change(request()),/unfinished/);
+  assert.deepEqual(s.status(),before);
+  s.change({action:'stage',channel:'preview',revision:0,ticket:ticket()});
+  s.change({action:'publish',channel:'preview',revision:1,percent:100});
+  s.change({action:'publish',channel:'pilot',revision:1,percent:100});
+  s.change(request());
+  assert.deepEqual(s.status().history.map(x=>x.action),['publish','stage','publish','publish','stage','stage']);
+  assert.throws(()=>s.change(request()),/unchanged/);
+  const raised=ticket('5.4.0','5.4.0');
+  assert.throws(()=>s.change(request('minimum',ticket('5.4.0','5.4.0','ff'.repeat(32)))),/prior/);
+  s.change(request('minimum',raised));
+  s.close();s=open();
+  assert.equal(supportsClient('5.3.0'),false);
+  assert.equal(upgradeReply.minSupportedVersion,'5.4.0');
+  assert.throws(()=>s.change(request('promote',ticket('5.5.0'))),/floor/);
+  s.change(request('minimum'));
+  assert.ok(supportsClient('5.3.0'));
+  s.change(request('promote',ticket('5.5.0')));
+  assert.deepEqual(s.status().history.slice(0,6).map(x=>x.channel+'/'+x.action),
+    ['stable/publish','stable/stage','pilot/publish','pilot/stage','preview/publish','preview/stage']);
+  assert.ok(s.status().channels.every(l=>l.previous.version==='5.4.0'&&l.percent===100));
+  s.change({action:'pauseAll',channel:'stable',revision:s.lane('stable').revision});
+  assert.throws(()=>s.change(request('promote',ticket('5.6.0'))),/unfinished/);
+  assert.throws(()=>s.change(request('minimum',ticket('5.5.0','5.4.0'))),/prior/);
+});
 test('staged promotion, authenticated metadata, pause, stale writes and rollback survive restart',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'ss-rollout-'));
   const open=()=>new Rollout(join(dir,'test.db'),publicKey);

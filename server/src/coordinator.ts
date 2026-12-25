@@ -200,7 +200,7 @@ export async function createCoordinator({ managementSocket='', graceMs = 60000, 
     codec?:string;width?:number;height?:number;fps?:number};
   const samples=new WeakMap<ApprovedSession,Sample>();
   if(managementSocket){
-    const rollout=deviceDb&&!accountPilot?new Rollout(deviceDb+'.updates'):undefined;
+    const rollout=deviceDb&&!accountPilot?new Rollout(deviceDb+'.updates',undefined,true):undefined;
     rollout?.routes(app,accountProxy);
     app.addHook('onClose',async()=>{rollout?.close()});
     const admin=createServer((req,res)=>{

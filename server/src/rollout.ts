@@ -3,7 +3,7 @@ import {DatabaseSync} from 'node:sqlite';
 import type {FastifyInstance} from 'fastify';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import {canonicalIp} from './clientIp.js';
-import {minimumClient,supportsClient} from './clientVersion.js';
+import {applyClientMinimum,baselineClient,supportsBaseline} from './clientVersion.js';
 
 const channels=['preview','pilot','stable'];
 const publicKey=createPublicKey({type:'spki',format:'der',key:Buffer.concat([
@@ -21,7 +21,7 @@ function newer(a:string,b:string){
 function requireState(ok:unknown,reason:string):asserts ok{if(!ok)throw Error(reason)}
 function ticket(input:Ticket,key:KeyObject):Ticket{
   const {version,minSupportedVersion,policySignature,patch:{sha256,size,signature}}=input;
-  requireState(supportsClient(version)&&supportsClient(minSupportedVersion)&&!newer(minSupportedVersion,version),'version');
+  requireState(supportsBaseline(version)&&supportsBaseline(minSupportedVersion)&&!newer(minSupportedVersion,version),'version');
   requireState(typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)&&Number.isSafeInteger(size)&&size>0&&size<=128*1024*1024,'artifact');
   const message=['SyncStage-Update-v1',version,minSupportedVersion,'patch',size,sha256].join('\n');
   requireState(typeof signature==='string'&&typeof policySignature==='string'&&
@@ -31,20 +31,29 @@ function ticket(input:Ticket,key:KeyObject):Ticket{
   return {version,minSupportedVersion,policySignature,patch:{sha256,size,signature}};
 }
 
+type Change={channel:string;action:string;revision:number;percent:number;ticket?:Ticket;ackFloor?:string;revisions?:number[]};
 export class Rollout {
   private db:DatabaseSync;
   private reports=new Set<string>();
   private clearReports?: NodeJS.Timeout;
   private minute=0;
-  constructor(path:string,private key=publicKey){
+  private minimum=baselineClient;
+  constructor(path:string,private key=publicKey,private live=false){
     this.db=new DatabaseSync(path);
     this.db.exec(`PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS lanes(channel TEXT PRIMARY KEY,state TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS artifacts(version TEXT PRIMARY KEY,sha TEXT NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS admission(id INTEGER PRIMARY KEY CHECK(id=1),policy TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,channel TEXT NOT NULL,
         rev INTEGER NOT NULL,action TEXT NOT NULL,version TEXT NOT NULL,floor TEXT NOT NULL,percent INTEGER NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS results(channel TEXT,version TEXT,ok INTEGER NOT NULL,failed INTEGER NOT NULL,
         PRIMARY KEY(channel,version)) STRICT;`);
+    const saved=this.db.prepare('SELECT policy FROM admission WHERE id=1').get();
+    if(saved){
+      const approved=JSON.parse(String(saved.policy));
+      if(!newer(baselineClient,approved.minSupportedVersion))this.minimum=ticket(approved,this.key).minSupportedVersion;
+    }
+    if(live)applyClientMinimum(this.minimum);
   }
   close(){clearTimeout(this.clearReports);this.reports.clear();this.db.close()}
   lane(channel:string):Lane{
@@ -53,7 +62,7 @@ export class Rollout {
     return row?JSON.parse(String(row.state)):empty();
   }
   status(){
-    return {enabled:true,minimumClient,channels:channels.map(channel=>{
+    return {enabled:true,quickRelease:true,baselineClient,minimumClient:this.minimum,channels:channels.map(channel=>{
       const lane=this.lane(channel);
       const stats=this.db.prepare('SELECT ok,failed FROM results WHERE channel=? AND version=?').get(channel,lane.target?.version??'');
       return {channel,...lane,ok:Number(stats?.ok??0),failed:Number(stats?.failed??0)};
@@ -65,9 +74,53 @@ export class Rollout {
     this.db.prepare('INSERT INTO changes(at,channel,rev,action,version,floor,percent) VALUES(?,?,?,?,?,?,?)')
       .run(Date.now(),channel,lane.revision,action,lane.target?.version??'',lane.target?.minSupportedVersion??'',lane.percent);
   }
-  change(p:{channel:string;action:string;revision:number;percent:number;ticket?:Ticket;ackFloor?:string}){
+  change(p:Change){
     this.db.exec('BEGIN IMMEDIATE');
+    let floor=this.minimum;
     try{
+      if(p.action==='promote'||p.action==='minimum')floor=this.batch(p);
+      else this.step(p);
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e}
+    this.minimum=floor;
+    if(this.live)applyClientMinimum(floor);
+    return this.status();
+  }
+  private batch(p:Change){
+    requireState(p.channel==='stable'&&Array.isArray(p.revisions)&&p.revisions.length===3&&
+      p.revision===p.revisions[2]&&channels.every((c,i)=>this.lane(c).revision===p.revisions![i]),'stale');
+    requireState(p.ticket,'artifact');
+    const next=ticket(p.ticket,this.key);
+    requireState(next.minSupportedVersion===p.ackFloor,'floor');
+    const adjust=p.action==='minimum';
+    let changed=false;
+    for(const channel of channels){
+      const lane=this.lane(channel);
+      const target=lane.target;
+      if(adjust){
+        requireState(!lane.paused&&lane.percent===100&&target?.version===next.version&&
+          target.patch.sha256===next.patch.sha256&&target.patch.size===next.patch.size&&
+          target.policySignature===this.lane('stable').target?.policySignature,'prior');
+        requireState(next.minSupportedVersion!==this.minimum||target.policySignature!==next.policySignature,'unchanged');
+        lane.target=next;
+        this.save(channel,lane,'minimum');
+        changed=true;
+        continue;
+      }
+      requireState(!newer(this.minimum,next.minSupportedVersion),'floor');
+      // Never resume a stopped rollout or override a partial experiment.
+      requireState(!lane.paused&&(!target||lane.percent===100),'unfinished');
+      if(target?.policySignature===next.policySignature)continue;
+      this.step({...p,channel,revision:lane.revision,action:'stage',ticket:next});
+      this.step({...p,channel,revision:lane.revision+1,action:'publish',percent:100});
+      changed=true;
+    }
+    requireState(changed,'unchanged');
+    if(!adjust)return this.minimum;
+    this.db.prepare('INSERT OR REPLACE INTO admission VALUES(1,?)').run(JSON.stringify(next));
+    return next.minSupportedVersion;
+  }
+  private step(p:Change){
       const {channel,action,revision,percent}=p;
       const lane=this.lane(channel);
       requireState(revision===lane.revision,'stale');
@@ -84,6 +137,7 @@ export class Rollout {
       }else if(action==='stage'){
         requireState(p.ticket,'artifact');
         const next=ticket(p.ticket,this.key);
+        requireState(!newer(this.minimum,next.minSupportedVersion),'floor');
         const existing=this.db.prepare('SELECT sha FROM artifacts WHERE version=?').get(next.version);
         requireState(!existing||existing.sha===next.patch.sha256,'immutable');
         requireState(!lane.target||newer(next.version,lane.target.version),'version');
@@ -96,12 +150,14 @@ export class Rollout {
         lane.paused=true;
       }else if(action==='rollback'){
         requireState(lane.previous,'noPrevious');
+        requireState(!newer(this.minimum,lane.previous.minSupportedVersion),'floor');
         lane.target=lane.previous;lane.previous=null;lane.percent=100;lane.paused=false;
       }else{
         requireState(action==='publish'&&lane.target,'action');
         requireState(Number.isInteger(percent)&&percent>=1&&percent<=100&&percent>=lane.percent&&
           (lane.paused||percent!==lane.percent),'percent');
-        if(!lane.percent&&newer(lane.target.minSupportedVersion,lane.previous?.minSupportedVersion??minimumClient)){
+        requireState(!newer(this.minimum,lane.target.minSupportedVersion),'floor');
+        if(!lane.percent&&newer(lane.target.minSupportedVersion,lane.previous?.minSupportedVersion??this.minimum)){
           requireState(percent===100&&p.ackFloor===lane.target.minSupportedVersion,'floor');
           event='raiseMinimum';
         }
@@ -112,9 +168,6 @@ export class Rollout {
         lane.percent=percent;lane.paused=false;
       }
       if(action!=='pauseAll')this.save(channel,lane,event);
-      this.db.exec('COMMIT');
-    }catch(e){this.db.exec('ROLLBACK');throw e}
-    return this.status();
   }
   // This endpoint is registered only on the private management socket.
   manage(req:IncomingMessage,res:ServerResponse){
