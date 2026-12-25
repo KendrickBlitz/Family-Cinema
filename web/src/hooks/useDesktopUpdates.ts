@@ -62,6 +62,8 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
   const [progress, setProgress] = useState<DesktopUpdateProgress | null>(null);
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
+  const lastCheck = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [deferred, defer] = useState(false);
   const [draft, setDraft] = useState(false);
@@ -117,6 +119,7 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
     if (!bridge?.checkForUpdate || running.current) return;
     try {
       if (!request.current) {
+        lastCheck.current = Date.now();
         setChecking(true);
         request.current = Promise.resolve().then(bridge.checkForUpdate).finally(() => {
           setChecking(false);
@@ -125,6 +128,7 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
       }
       const result = await request.current;
       if (running.current) return;
+      setCheckFailed(!result.ok);
       const interactive = manual && !active.current.visiting;
       if (manual && active.current.visiting) {
         setRoomNotice(!result.ok ? '检查失败 · 重试' : result.available ? '' : result.notice || '已是最新版本');
@@ -144,6 +148,7 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
         if (interactive) notify(result.notice || '当前已是最新版本 v' + result.currentVersion);
       } else if (interactive) setOpen(true);
     } catch (err) {
+      setCheckFailed(true);
       if (manual && active.current.visiting) setRoomNotice('检查失败 · 重试');
       if (manual && !active.current.visiting) notify(err instanceof Error ? err.message : '检查更新失败，请重试。');
     }
@@ -158,6 +163,28 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
       window.clearInterval(interval);
     };
   }, [bridge, check]);
+
+  // Refresh a stale lobby on return, including after a failed offline launch.
+  // Keep startup and the regular timer independent of room/focus changes.
+  useEffect(() => {
+    if (!bridge?.checkForUpdate || visiting) return;
+    function refresh(event?: Event) {
+      if (document.visibilityState !== 'visible' || lastCheck.current === null || request.current) return;
+      const age = Date.now() - lastCheck.current;
+      if (age >= (checkFailed ? 60_000 : 15 * 60_000) || (checkFailed && event?.type === 'online')) {
+        void check();
+      }
+    }
+    refresh();
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [bridge, check, visiting, checkFailed]);
 
   const start = useCallback(async (target: DesktopUpdateInfo, reopen = true, automatic = false, fresh = false) => {
     const state = active.current;
@@ -239,7 +266,7 @@ export function useDesktopUpdates(inRoom: boolean, entering: boolean, editing: b
     ? '下载中 ' + (progress?.percent || 0) + '%' : phase === 'installing' ? '安装中'
     : error ? '更新失败 · 重试' : update?.forceUpdate ? '入场前需更新' : '';
   const button = bridge?.checkForUpdate ? {
-    version: update?.latestVersion, checking, status, disabled: visiting && !!update, onLobbyState, canEnter,
+    version: update?.latestVersion, checking, checkFailed, status, disabled: visiting && !!update, onLobbyState, canEnter,
     onClick() {
       if (visiting) {
         if (inRoom && !update) void check(true);

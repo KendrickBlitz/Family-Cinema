@@ -5,6 +5,7 @@ import { ArrowDownToLine } from 'lucide-react';
 export interface UpdateButtonProps {
   version?: string;
   checking: boolean;
+  checkFailed?: boolean;
   status?: string;
   disabled?: boolean;
   onClick: () => void;

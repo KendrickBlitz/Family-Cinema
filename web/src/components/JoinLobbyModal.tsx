@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } fro
 import { io, type Socket } from 'socket.io-client';
 import {
   ArrowRight, ChevronDown, Cloud, Dices, DoorOpen, Film, Home, Loader2, Lock,
-  Plus, RefreshCw, Settings2, Wifi,
+  ArrowDownToLine, Plus, RefreshCw, Settings2, Wifi,
 } from 'lucide-react';
 import { LobbyConnectionDetails, LobbyDeployGuide } from './LobbyConnectionDetails';
 import { RoomLabEntry, coordinator } from './RoomLabEntry';
@@ -13,7 +13,7 @@ import { LobbyAsciiWordmark } from './LobbyAsciiWordmark';
 import { AccountCenter } from './AccountCenter';
 import type { AccountModel } from '../hooks/useCinemaAccount';
 import { FavoriteTeamPullCord, LobbyTeamBackdrop } from './LobbyTeamTheme';
-import { UpdateButton, type UpdateButtonProps } from './UpdateModal';
+import type { UpdateButtonProps } from './UpdateModal';
 import type { AuthSessionBundle, FanAvatar } from '../types';
 import { computeE2eeFingerprint, generateRandomPassphrase } from '../utils/e2eeCrypto';
 import { applyFavoriteTeam, type FavoriteTeam } from '../utils/favoriteTeams';
@@ -474,8 +474,17 @@ export function JoinLobbyModal({
       <LobbyAsciiWordmark anchor={wordmarkAnchor} animated={lobby} accent={favoriteTeam?.jacketColor} logoUrl={favoriteTeam?.logoUrl} hue={favoriteTeam?.accentColor} />
       <header className="lobby-header">
         <span className="lobby-brand"><Film size={20} aria-hidden="true" /><span>SyncStage 3D</span></span>
+        {(update?.version || update?.checkFailed) && (
+          <button type="button" className="lobby-update-notice" aria-haspopup={update.version ? 'dialog' : undefined}
+            disabled={connecting || entryExiting || update.disabled || update.checking}
+            onClick={update.onClick}>
+            {update.version ? <ArrowDownToLine size={16} aria-hidden="true"/> : <RefreshCw size={15} aria-hidden="true"/>}
+            <span>{update.version ? `新版本 v${update.version}` : '检查更新失败'}</span>
+            <span>{update.checking ? '检查中…' : update.version ? update.status || '查看更新' : '重试'}</span>
+            <ArrowRight size={14} aria-hidden="true"/>
+          </button>
+        )}
         <div className="lobby-header__actions">
-          {update?.version && <span className="lobby-update-notice"><UpdateButton {...update} /></span>}
           {account.available && <AccountCenter model={account} nickname={nickname} disabled={connecting||entryExiting}
             onGo={intent=>{setLab(true);setDirected(intent)}}/>}
           <button type="button" className="lobby-toolbar-button" aria-label="设置" aria-haspopup="dialog" onClick={onOpenSettings}>

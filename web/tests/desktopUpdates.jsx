@@ -25,6 +25,7 @@ export async function verifyUpdates() {
   };
   window.clearInterval = id=>{ if(id===countdown?.id) countdown=null; };
   performance.now=()=>now;
+  Date.now=()=>now;
   document.hasFocus=()=>focus;
   const tick=async (seconds=30)=>{
     for(let i=0;i<seconds;i++){now+=1000;countdown?.fn();}
@@ -54,7 +55,7 @@ export async function verifyUpdates() {
         calls.prepared.push(args);
         if(options.fail) throw Error('offline');
         if(options.download) await options.download;
-        return {ok:true,version:version.latestVersion,automatic:!options.attempted,reused:options.cached};
+        return {ok:true,version:args[0],automatic:!options.attempted,reused:options.cached};
       },
       async installPreparedUpdate(...args){calls.installed.push(args);return {ok:true};}
     };
@@ -67,7 +68,27 @@ export async function verifyUpdates() {
     return calls;
   }
   const mandatory={...target,forceUpdate:true,minSupportedVersion:'99.0.0'};
-  let calls=await setup({release:mandatory},{room:true});
+  let calls=await setup({release:{ok:false,error:'offline'}});
+  check(state.button.checkFailed && !state.show && state.button.canEnter(),'silent offline check lost retry');
+  window.syncstageDesktop.checkForUpdate=async()=>{calls.checks++;return target};
+  window.dispatchEvent(new Event('online'));
+  window.dispatchEvent(new Event('focus'));
+  // Checking and preparing are separate React commits.
+  for(let i=0;i<10 && state.phase!=='ready';i++)await settle();
+  check(calls.checks===2 && !state.button.checkFailed && state.button.version==='99.0.0' &&
+    state.phase==='ready' && !state.show,'reconnect did not surface prepared update');
+  window.dispatchEvent(new Event('focus'));
+  await settle();
+  check(calls.checks===2,'focus caused duplicate update check');
+  await render({room:true});
+  now+=16*60_000;
+  window.dispatchEvent(new Event('focus'));
+  await settle();
+  check(calls.checks===2,'focus in theater caused lobby refresh');
+  await render();
+  check(calls.checks===3 && !state.show,'stale lobby did not refresh on return');
+
+  calls=await setup({release:mandatory},{room:true});
   check(!state.show && !calls.prepared.length,'prompt or download inside theater');
   await render({entering:true});
   check(!calls.prepared.length,'entry interrupted');

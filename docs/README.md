@@ -41,7 +41,7 @@
 
 | 范围 | 维护状态 |
 | --- | --- |
-| Windows 正式版 | 5.4.0。自建更新源和 [GitHub Release](https://github.com/KendrickBlitz/Family-Cinema/releases/tag/v5.4.0) 已发布 |
+| Windows 正式版 | 5.4.1 为本次修复目标，上一版为 5.4.0。当前公开版本见 [GitHub Release](https://github.com/KendrickBlitz/Family-Cinema/releases/latest) |
 | 联合发布 | [5.4.0 制品和验收](qa1-rc1.md)。协调服务已更新，最低版本保留 5.3.0 |
 | 兼容性 | 最低支持 5.3.0，升级到 5.4.0 为可选更新。旧版通过公开清单获取更新 |
 | 可选画质 | HDR 增强、自动管理和联合超分按设备与用户选择启用，保留普通 SDR 回退 |

@@ -1133,19 +1133,27 @@ export default function App() {
       }}/>
   );
 
-  const entryOverlay = (
-    <RoomEntryTransition
-      phase={entryPhase}
-      animationEnabled={roomEntryAnimation}
-      wordmarkRect={entryWordmarkRect}
-      wakeProgressRef={entryWakeRef}
-      onPhaseChange={setEntryPhase}
-      onMountTheater={handleMountTheater}
-      onAudioGain={setEntryAudioGain}
-      onComplete={handleEntryComplete}
-    />
+  // Keep the transition mounted when authentication swaps the lobby for the
+  // theater. A lobby-only sibling used to shift its slot and restart the dive.
+  const renderStage = (stage: React.ReactNode) => (
+    <>
+      {updateDialog}
+      {!auth && transfer.seconds !== null && <UpdateCountdown seconds={transfer.seconds} later={transfer.later} />}
+      {personalSettings}
+      {favoriteTeamDialog}
+      {stage}
+      <RoomEntryTransition
+        phase={entryPhase}
+        animationEnabled={roomEntryAnimation}
+        wordmarkRect={entryWordmarkRect}
+        wakeProgressRef={entryWakeRef}
+        onPhaseChange={setEntryPhase}
+        onMountTheater={handleMountTheater}
+        onAudioGain={setEntryAudioGain}
+        onComplete={handleEntryComplete}
+      />
+    </>
   );
-
 
   useEffect(()=>{
     if(auth||!window.syncstageDesktop?.videoIdle)return;
@@ -1154,32 +1162,25 @@ export default function App() {
   },[auth]);
   if (!auth) {
     const appVersion = window.syncstageDesktop?.appVersion;
-    return (
-      <>
-        {updateDialog}
-        {transfer.seconds !== null && <UpdateCountdown seconds={transfer.seconds} later={transfer.later} />}
-        {personalSettings}
-        {favoriteTeamDialog}
-        <div>
-          {entryPhase==='idle'&&<PanelMaterials/>}
-          <JoinLobbyModal account={cinemaAccount} onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
-            initialInvite={nextInvite.current} clearInvite={()=>{nextInvite.current=undefined}}
-            entryPhase={entryPhase} avatar={casualAvatar} onOpenSettings={()=>openSettings()}
-            onOpenTeam={() => setShowFavoriteTeam(true)} />
-          {exitNotice && (
-            <div role="alert" data-room-exit className="fixed top-5 left-1/2 z-[100] flex max-w-[92vw] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/20 bg-zinc-900/95 px-4 py-3 text-sm text-white shadow-xl">
-              <span>{exitNotice}</span>
-              <button type="button" className="shrink-0 text-amber-200" onClick={() => setExitNotice('')}>知道了</button>
-            </div>
-          )}
-          {toastBanner && (
-            <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
-              {toastBanner}
-            </p>
-          )}
-        </div>
-        {entryOverlay}
-      </>
+    return renderStage(
+      <div key="lobby">
+        {entryPhase==='idle'&&<PanelMaterials/>}
+        <JoinLobbyModal account={cinemaAccount} onAuthenticated={handleStartRoomEntry} favoriteTeam={favoriteTeam} appVersion={appVersion} update={updateButton}
+          initialInvite={nextInvite.current} clearInvite={()=>{nextInvite.current=undefined}}
+          entryPhase={entryPhase} avatar={casualAvatar} onOpenSettings={()=>openSettings()}
+          onOpenTeam={() => setShowFavoriteTeam(true)} />
+        {exitNotice && (
+          <div role="alert" data-room-exit className="fixed top-5 left-1/2 z-[100] flex max-w-[92vw] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/20 bg-zinc-900/95 px-4 py-3 text-sm text-white shadow-xl">
+            <span>{exitNotice}</span>
+            <button type="button" className="shrink-0 text-amber-200" onClick={() => setExitNotice('')}>知道了</button>
+          </div>
+        )}
+        {toastBanner && (
+          <p role="status" className="fixed bottom-4 left-1/2 z-[51] max-w-[90vw] -translate-x-1/2 break-words rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200">
+            {toastBanner}
+          </p>
+        )}
+      </div>
     );
   }
 
@@ -1495,5 +1496,5 @@ export default function App() {
       </div>
     </div>
   );
-  return <>{updateDialog}{personalSettings}{favoriteTeamDialog}{room}{entryOverlay}</>;
+  return renderStage(room);
 }
